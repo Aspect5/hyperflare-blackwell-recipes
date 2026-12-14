@@ -332,7 +332,6 @@ class PreparedGdnL2Ring:
         tokens: int,
         max_seqs: int,
         conv_state: torch.Tensor,
-        recurrent_state: torch.Tensor,
         gate_row_stride: int,
         norm_eps: float,
         round_normalized: bool,
@@ -615,6 +614,8 @@ class PreparedGdnL2Ring:
         num_seqs, num_tokens, conv_state, recurrent_state, workspace,
         gathered_conv, conv_ring, o_ring, out_values, out_scale_rows, out_scale_mma,
     ) -> None:
+        if self._prep_hist_compiled is None or self._upd_state_compiled is None:
+            raise RuntimeError("PreparedGdnL2Ring.run requires a prewarmed parent-process instance")
         # 1. Gather initial conv history and commit updated conv_state ONCE (tiny: <= max_seqs x 3 rows)
         ch_grid = triton.cdiv(self.channels, 128)
         in_rs = int(projected.stride(0))

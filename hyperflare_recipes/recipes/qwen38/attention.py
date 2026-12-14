@@ -652,14 +652,10 @@ class PreparedAttention:
                         f"and fit within layout size ({total_bytes})"
                     )
                 self._qsa_topk_offset_bytes = offset
-                selected_example = (
-                    scratch.selected_positions.view(-1)[: self.tokens * _BQ4_GROUP_BUDGET].view(
-                        self.tokens, _BQ4_GROUP_BUDGET
-                    )
-                    if scratch.selected_positions.is_contiguous()
-                    else torch.zeros(
-                        (self.tokens, _BQ4_GROUP_BUDGET), dtype=torch.int32, device=source.device
-                    )
+                if not scratch.selected_positions.is_contiguous():
+                    raise ValueError("QSA selected_positions scratch must be contiguous for direct-group BQ=4 attention")
+                selected_example = scratch.selected_positions.view(-1)[: self.tokens * _BQ4_GROUP_BUDGET].view(
+                    self.tokens, _BQ4_GROUP_BUDGET
                 )
             else:
                 selected_example = scratch.selected_positions

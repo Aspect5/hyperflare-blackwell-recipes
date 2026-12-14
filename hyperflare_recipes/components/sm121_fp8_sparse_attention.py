@@ -568,7 +568,10 @@ class PreparedFp8SparseAttention:
             or selected.stride(1) != 1
             or block_table.stride(1) != 1
         ):
-            raise ValueError("FP8 sparse attention requires BF16 [rows,heads,256] query/gate/output and paged FP8 KV")
+            raise ValueError(
+                "FP8 sparse attention requires BF16 [rows,heads,256] query/gate/output, paged FP8 KV, "
+                "contiguous int32/int64 requests/positions, 2D int32 selected/block_table, and scalar k_descale/v_descale"
+            )
         self.rows = rows
         self.query = query
         self.selected = selected

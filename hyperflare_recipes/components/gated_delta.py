@@ -909,7 +909,6 @@ class PreparedGDN:
                         tokens=self.tokens,
                         max_seqs=self.sequences,
                         conv_state=self.state.convolution,
-                        recurrent_state=self.state.recurrent,
                         gate_row_stride=self.scratch.z.stride(0),
                         norm_eps=self.module.norm.variance_epsilon,
                         round_normalized=True,
