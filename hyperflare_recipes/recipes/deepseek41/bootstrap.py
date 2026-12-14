@@ -29,6 +29,7 @@ from ignition.components.capacity import (
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.parameters import (
@@ -48,8 +49,14 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
-from ignition.preparation.host_memory import virtual_device_memory, release_unused
+from ignition.preparation.host_memory import (
+    device_memory_info,
+    release_unused,
+    tuning_growth_bytes_override,
+    virtual_device_memory,
+)
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
@@ -67,6 +74,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -160,11 +168,13 @@ class PreparationConfig(BasePreparationConfig):
     # An explicit cache capacity makes memory comparisons independent of automatic sizing.
     kv_pages: int | None = None
     draft_checkpoint: str | None = None
+    draft_is_embedded: bool = False
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
+    is_exl3: bool = False
 
     @property
     def native_dense_activations(self) -> bool:
@@ -335,11 +345,23 @@ class PreparationConfig(BasePreparationConfig):
 
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
+        if self.is_exl3:
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
+            if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                (1, 2, 3, 6) if self.is_exl3
+                else (
+                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                    else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+                )
             )
         )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
@@ -348,7 +370,8 @@ class PreparationConfig(BasePreparationConfig):
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
-                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
+                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, TP1/TP2/TP3/TP6 with EXL3, "
+                "or explicit SM103 TP1 preparation"
             )
         if self.is_dfly2 and len(self.devices) < 2:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
@@ -797,38 +820,37 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 device.index, config.sm103.dynamic_mover.worker_sm_count
             )
             deep_gemm.set_num_sms(compute_sm_count)
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             parameters = ReferenceParameters(checkpoint)
             parameters.load_ordinary(device)
-            with core_storage.transient():
-                sequence = torch.zeros(1, dtype=torch.int64, device=device)
-                frame = torch.zeros(1, dtype=torch.int32, device=device)
-                delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
-                    capacity=max(config.prefill_chunk_size, config.decode_tokens),
-                    sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
-                verification_samples = (config.request_capacity * max(config.speculative_widths)
-                                        if config.packed_verification else config.decode_tokens)
-                execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
-                    yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
-                    index_memory_limit=max(256 << 20, config.context * 1024),
-                    sampler_topk=0, confidence_temperature=1.)
-                model = ReferenceModel(parameters, None, delivery, execution=execution,
-                    context=config.context, request_capacity=config.request_capacity,
-                    prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
-                    yoco_keep_tokens=yoco_keep_tokens)
-            del parameters
-            gc.collect()
-            release_unused()
-            with core_storage.transient():
-                _bind_reference_draft_heads(model, config)
-                if config.sm103.host_embed_tokens:
-                    from .reference_model import relocate_embed_tokens_to_host
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
+            capacity=max(config.prefill_chunk_size, config.decode_tokens),
+            sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate)
+        verification_samples = (config.request_capacity * max(config.speculative_widths)
+                                if config.packed_verification else config.decode_tokens)
+        execution = ExecutionSettings(draft_tokens=config.draft_tokens, batch_invariant=False,
+            yoco_prefill_truncation="compact" if yoco_keep_tokens is not None else "off",
+            index_memory_limit=max(256 << 20, config.context * 1024),
+            sampler_topk=0, confidence_temperature=1.)
+        model = ReferenceModel(parameters, None, delivery, execution=execution,
+            context=config.context, request_capacity=config.request_capacity,
+            prefill_tokens=config.prefill_chunk_size, verification_tokens=verification_samples,
+            yoco_keep_tokens=yoco_keep_tokens)
+        del parameters
+        gc.collect()
+        release_unused()
+        with core_storage.transient():
+            _bind_reference_draft_heads(model, config)
+            if config.sm103.host_embed_tokens:
+                from .reference_model import relocate_embed_tokens_to_host
 
-                    relocate_embed_tokens_to_host(model, core_storage)
+                relocate_embed_tokens_to_host(model, core_storage)
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
                 target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
                 kernel_cache=config.kernel_cache, session=session,
@@ -879,9 +901,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     dspark_loaded = config.dspark and config.draft_tokens > 0
     modes = serving_modes(config.dspark, config.mtp_only)
 
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    _bind_reference_draft_heads(model, config)
+    with core_storage.transient():
+        _bind_reference_draft_heads(model, config)
     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
 
     target_small_rows = sorted({
@@ -1134,7 +1155,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
 
-    transient.close()
     release_unused()
     torch.cuda.empty_cache()
     if progress is not None:
@@ -1166,9 +1186,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        # Materialized serving plan bindings and preparation workspaces intentionally survive
-        # tuning pool retirement until arena.release_preparation() and serving teardown.
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
@@ -1186,7 +1204,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         _hc = int(getattr(model.cfg, "hc_mult", 4))
         _e = 64
         _k = 1
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
             _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
             _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
@@ -1286,8 +1304,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.empty_cache()
     release_unused()
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
@@ -1493,7 +1510,7 @@ def _capture_w4a8_resident_repack(
 
     # Materialize every kernel before graph capture while repack_needed == 0 so live prepared GPU
     # weights stay untouched and stream capture never triggers lazy module loading.
-    transient_ctx = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    transient_ctx = transient_storage_context(core_storage)
     with torch.cuda.device(device), transient_ctx:
         caller_stream = torch.cuda.current_stream(device)
         stream.wait_stream(caller_stream)
@@ -1586,18 +1603,42 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
+    from hyperflare_recipes.components.sm103 import is_sm103
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
+    is_exl3 = config.is_exl3
+    if not is_exl3:
+        cfg_file = metadata_path / "config.json"
+        if cfg_file.is_file():
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3:
+        if is_sm103(device):
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+            )
+        if config.tiered_moe_offload.uses_shared_extents:
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+            )
     tmx_source = (
-        config.trellismx_source
-        if config.trellismx_source is not None
-        else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        None
+        if is_exl3
+        else (
+            config.trellismx_source
+            if config.trellismx_source is not None
+            else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+        )
     )
     model_tag = trellismx_predictor_model_tag(tmx_source)
     offload_params = config.tiered_moe_offload
     if tmx_source is not None and offload_params.enabled:
-        offload_params = replace(offload_params, default_predictor_model=model_tag)
+        offload_params = replace(
+            offload_params,
+            default_predictor_model=model_tag,
+            default_multi_gpu_predictor="none",
+        )
     tiered = TieredMoeAttachment.configure(
         offload_params,
         model_tag=model_tag,
@@ -1610,7 +1651,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         manifest=manifest,
         group=group,
         checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
-        s_active_decode=96,
+        s_active_decode=128,
         s_active_prefill=128,
         router_score_mode="sqrtsoftplus",
         k_dma=1,
@@ -1620,8 +1661,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         lcm_shards=lcm_shards,
     )
     dfly_identity = None
-    # Weight loading retains CSF scale scratch and decoder buffers alongside temporary staging.
-    with core_storage.transient(allow_pinned=True):
+    with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                     dspark=config.dspark and not config.is_dfly2,
                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
@@ -1637,7 +1677,25 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     lcm_shards=lcm_shards,
                                     trellismx_source=tmx_source)
         if config.is_dfly2:
-            dfly_snapshot = Path(config.draft_checkpoint).resolve()
+            from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+            from .config import (
+                DFLY2_ALLOW_PATTERNS,
+                DFLY2_DRAFT_DIRECTORY,
+                DFLY2_REPOSITORY,
+                DFLY2_REVISION,
+            )
+
+            dfly_snapshot = resolve_draft_snapshot(
+                config.draft_checkpoint,
+                repository=DFLY2_REPOSITORY,
+                revision=DFLY2_REVISION,
+                rank=rank,
+                hosts=config.hosts,
+                allow_patterns=DFLY2_ALLOW_PATTERNS,
+                allow_sharded=True,
+                local_subdir=snapshot / DFLY2_DRAFT_DIRECTORY,
+                expect_local_subdir=config.draft_is_embedded,
+            ).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
@@ -1669,9 +1727,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
-    transient = contextlib.ExitStack()
-    # Model state construction retains serving buffers while retiring construction temporaries.
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
@@ -1816,6 +1871,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=use_vp_sampling,
+                vocabulary_filter_targets=sampling_policy_uses_filters(RECIPE.sampling_defaults),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -1995,13 +2051,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         capacity=capacity, admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    transient.close()
     release_unused()
     torch.cuda.empty_cache()
     if progress is not None:
         progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB reserved, "
-                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
+                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free, "
+                 f"{device_memory_info(device)[0] >> 20} MiB available")
         progress(f"Graph operand allocation by operation: {catalog_bytes}")
     def materialize():
         if feature_pool is not None:
@@ -2011,9 +2067,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        # Materialized serving plan bindings and preparation workspaces intentionally survive
-        # tuning pool retirement until arena.release_preparation() and serving teardown.
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
+        growth_scope = (
+            tuning_growth_bytes_override(0)
+            if (
+                weights.config.is_exl3
+                and torch.cuda.get_device_properties(device).is_integrated
+            )
+            else contextlib.nullcontext()
+        )
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(), growth_scope:
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
@@ -2072,8 +2134,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {role: {"path": str(path)}
-        for role, path in (("tokenizer", metadata_path / "tokenizer.json"),)}
+    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
@@ -2136,6 +2197,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
     weight_components = ("embedding", "norm", "head", "vision", "draft")
+    if getattr(weights, "steering", None) is not None:
+        weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,

@@ -19,6 +19,14 @@ from ignition.parameters import (
 )
 
 
+def mxfp8_packed_bytes(rows: int, cols: int) -> int:
+    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+    if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
+        raise ValueError("packed MXFP8 linear weights require positive 128-aligned dimensions")
+    values = rows * cols
+    return values + 2 * (values // 32)
+
+
 @dataclass(frozen=True)
 class NativeDenseActivationsParameters(ParameterGroup):
     """Quantized activation override for dense projections."""
@@ -225,10 +233,11 @@ def _compression_help_extra(group: ExpertScaleCompressionParameters, context: Pa
     checkpoint = context.checkpoint
     if checkpoint is None or not checkpoint.scale_compressed_device_bytes:
         return None
+    native_total = checkpoint.device_bytes + checkpoint.expansion_bytes
     notes = []
     for encoding, compressed in checkpoint.scale_compressed_device_bytes.items():
-        if checkpoint.device_bytes > 0 and compressed < checkpoint.device_bytes:
-            saving = 100 * (1 - compressed / checkpoint.device_bytes)
+        if native_total > 0 and compressed < checkpoint.device_bytes:
+            saving = 100 * (checkpoint.device_bytes - compressed) / native_total
             notes.append(f"MODE {encoding}: estimated {saving:.0f}% less resident weight storage; actual savings vary")
         else:
             notes.append(f"MODE: {encoding} (with no MODE selects {encoding}; native disables)")
@@ -256,19 +265,58 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         help_extra=_compression_help_extra,
         status_label=lambda v: f"expert scales {v or 'native'}",
     )
+    # Non-param capability marker: True only for recipe-level defaults that fall back to
+    # native when a checkpoint declares no compressed-scale encoding (e.g. EXL3) or when
+    # offload/shared slabs bypass scale compression.
+    implicit_default: bool = False
+
+    def is_implicit_default(self, context: ParameterContext) -> bool:
+        return self.implicit_default and "--expert-scale-compression" not in context.explicit_flags
+
+    def effective_encoding(self, context: ParameterContext) -> str | None:
+        if self.encoding is None:
+            return None
+        if self.is_implicit_default(context):
+            if not _has_scale_compression(self, context):
+                return None
+            offload = getattr(context.root, "tiered_moe_offload", None)
+            if offload is not None and getattr(offload, "uses_shared_extents", False):
+                return None
+        return self.encoding
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> ExpertScaleCompressionParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if "--expert-scale-compression" in context.explicit_flags:
+            # When enabled_fn is False (e.g. EXL3 replacement parsed against a stock alias),
+            # super().resolve() skips _resolve_fields; honor the explicit CLI value directly
+            # so --expert-scale-compression native resolves to None while explicit csf still
+            # reaches validate() and raises UsageError.
+            raw = getattr(args, "expert_scale_compression", None)
+            if raw == "native":
+                return replace(resolved, encoding=None, implicit_default=False)
+            if raw is not None:
+                return replace(resolved, encoding=raw, implicit_default=False)
+            return replace(resolved, implicit_default=False) if resolved.implicit_default else resolved
+        if (resolved.encoding is not None and resolved.is_implicit_default(context)
+                and not _has_scale_compression(resolved, context)):
+            return replace(resolved, encoding=None, implicit_default=False)
+        return resolved
 
     def validate(self, context: ParameterContext) -> None:
-        if self.encoding is not None:
+        encoding = self.effective_encoding(context)
+        if encoding is not None:
             checkpoint = context.checkpoint
-            if checkpoint is not None and self.encoding not in checkpoint.scale_compressed_device_bytes:
+            if checkpoint is not None and encoding not in checkpoint.scale_compressed_device_bytes:
                 raise UsageError(
-                    f"--expert-scale-compression {self.encoding}: {context.alias} does not prepare this scale encoding"
+                    f"--expert-scale-compression {encoding}: {context.alias} does not prepare this scale encoding"
                 )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        if self.encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
+        encoding = self.effective_encoding(context)
+        if encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
             return weights_bytes
-        compressed_device = context.checkpoint.scale_compressed_device_bytes[self.encoding]
+        compressed_device = context.checkpoint.scale_compressed_device_bytes[encoding]
         spec = None if context.root is None else context.root.speculation
         return context.recipe.base_weights_bytes(
             context.checkpoint, context.world_size, spec, device_bytes=compressed_device,
@@ -451,7 +499,7 @@ class DraftQuantizationParameters(ParameterGroup):
         scope=ParameterScope.DRAFT_WEIGHT,
         requires_speculation=True,
         default_label="checkpoint precision",
-        help="prepare eligible DFlash2 or DFly2 draft-body projections as MXFP8 independently of"
+        help="prepare eligible draft-body projections in a quantized format independently of"
              " target and proposal-head precision",
     )
     markov_head_quantization: str | None = param(
@@ -573,9 +621,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
         default_label="auto",
-        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
-             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
-             "projection), or none (demand-only)",
+        help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
+             "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
+             "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
+             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
         None,
@@ -601,9 +651,17 @@ class TieredMoeOffloadParameters(ParameterGroup):
     )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
+    default_multi_gpu_predictor: str | None = None
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+
+    def __post_init__(self) -> None:
+        if self.default_multi_gpu_predictor not in (None, "learned", "direct", "none"):
+            raise ValueError(
+                "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
+                f"got {self.default_multi_gpu_predictor!r}"
+            )
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -611,7 +669,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
         return self.enabled or self.extents_dir is not None
 
     def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
-        """Apply leaner concurrency and speculative defaults to offload deployments when omitted."""
+        """Apply offload/shared-slab defaults when omitted on resolved deployment parameters."""
+        if self.uses_shared_extents:
+            scale_group = getattr(root, "expert_scale_compression", None)
+            if (
+                isinstance(scale_group, ExpertScaleCompressionParameters)
+                and scale_group.encoding is not None
+                and scale_group.is_implicit_default(context)
+            ):
+                root = replace(
+                    root,
+                    expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
+                )
         if not self.enabled:
             return root
         if not self.offload_only and context.command == "export":
@@ -645,13 +714,31 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 updates["speculation"] = replace(spec, **spec_updates)
         return replace(root, **updates) if updates else root
 
-    def resolved_predictor_mode(self) -> str:
-        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+    def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
+        """Resolve ``auto`` predictor mode for the target tensor-parallel world size.
+
+        When ``world_size > 1`` and the recipe sets ``default_multi_gpu_predictor`` (e.g. ``"none"``
+        for high-residency DeepSeek-V4.1 TrellisMX TP>=2 offload), ``auto`` resolves to that mode
+        while still allowing knapsack priorities from the pinned predictor checkpoint. Otherwise
+        ``auto`` resolves to ``learned`` when weights or a published predictor exist, else ``none``.
+        Explicit ``--offload-predictor`` overrides are always honored.
+        """
         if self.predictor_mode != "auto":
             return self.predictor_mode
+        if world_size is not None and world_size > 1 and self.default_multi_gpu_predictor is not None:
+            return self.default_multi_gpu_predictor
         if self.predictor_weights is not None or self.default_predictor_model is not None:
             return "learned"
         return "none"
+
+    def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
+        """True when ``auto`` resolved to multi-GPU ``none`` and should still fetch pinned knapsack priorities."""
+        return (
+            self.predictor_mode == "auto"
+            and world_size is not None
+            and world_size > 1
+            and self.default_multi_gpu_predictor == "none"
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -784,7 +871,78 @@ class TieredMoeOffloadParameters(ParameterGroup):
     def status_parts(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
             return ["shared slab extents"] if self.extents_dir is not None else []
-        mode = self.resolved_predictor_mode()
+        mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]
+
+
+@dataclass(frozen=True)
+class KvCacheDtypeParameters(ParameterGroup):
+    """Precision of paged global KV cache storage."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    dtype: str = param(
+        "fp8",
+        flag="--kv-cache-dtype",
+        metavar="DTYPE",
+        choices_attr="supported_dtypes",
+        enabled_fn=lambda g, _: len(g.supported_dtypes) > 1,
+        manifest_key="kv_cache_dtype",
+        dict_key="kv_cache_dtype",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="fp8",
+        help="precision of paged global KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
+             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity)",
+        status_label=lambda v: f"KV cache {v.upper()}" if v != "fp8" else None,
+    )
+    supported_dtypes: tuple[str, ...] = ("fp8", "nvfp4")
+    # Per-rank FP8 byte counts of the global target KV planes quantized to nvfp4_4o6k, keyed by world_size.
+    nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self):
+        if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
+            raise ValueError("supported_dtypes must be a nonempty tuple of precision names")
+        seen_worlds: set[int] = set()
+        for world_size, nbytes in self.nvfp4_global_page_bytes:
+            if type(world_size) is not int or world_size <= 0 or type(nbytes) is not int or nbytes <= 0 or nbytes % 16:
+                raise ValueError("nvfp4_global_page_bytes entries must be positive (world_size, 16-aligned bytes)")
+            if world_size in seen_worlds:
+                raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
+            seen_worlds.add(world_size)
+
+    def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
+        assert context.world_size is not None
+        global_fp8_bytes = dict(self.nvfp4_global_page_bytes).get(context.world_size)
+        if global_fp8_bytes is None:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 has no declared global KV page byte count for {context.alias}"
+                f" at TP={context.world_size}"
+            )
+        return global_fp8_bytes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.dtype != "nvfp4":
+            return
+        if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
+        if context.recipe is not None and context.recipe.page_tokens != 128:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 requires 128-token KV pages"
+                f" ({context.alias} uses {context.recipe.page_tokens})"
+            )
+        if context.world_size is not None:
+            self._global_fp8_page_bytes(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if self.dtype != "nvfp4" or context.world_size is None:
+            return costs
+        saved = self._global_fp8_page_bytes(context) * 7 // 16
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes - saved,
+            page_bytes=costs.page_bytes - saved,
+        )

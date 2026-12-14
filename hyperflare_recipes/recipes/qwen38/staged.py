@@ -133,7 +133,10 @@ def _rebuild_runtime(
         for name in ("row_slot_ids", "row_generations", "live_rows"):
             values[f"input.{name}"] = getattr(inputs, name)
     else:
-        for name in ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions"):
+        input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                       *(("prefill_positions",)
+                         if state.mode == "prefill" and inputs.prefill_positions is not None else ()))
+        for name in input_names:
             values[f"input.{name}"] = getattr(inputs, name)
     return DecoderRuntime(gdn, qsa, ple, values, inputs)
 
@@ -189,17 +192,21 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     has_concurrent = moe.concurrent_shared is not None
     conc_defer = bool(getattr(moe.concurrent_shared, "defer_launch", False)) if has_concurrent else False
     reduces_into = bool(getattr(exp, "reduces_into_shared", False))
+    packed_router_gate = bool(getattr(moe, "_packed_router_gate", False))
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, binding_impl)
+        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl)
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
     return (
         "tiered",
         has_concurrent,
         conc_defer,
+        packed_router_gate,
         exp.is_tiled_prefill,
         exp._use_direct_pool_decode,
         exp._use_direct_pool_prefill,
+        getattr(exp, "_csf_resident", False),
+        getattr(exp, "_is_layer_zero", False),
         exp._direct_pool_prefill_share_a1,
         exp._direct_pool_prefill_k_max,
         exp._has_tl_dma,
@@ -526,6 +533,7 @@ class _SpeculativeBeginStage:
         mtp_layer_idx = getattr(o, "mtp_layer_idx", 48)
         self.batch = spec_round.batch
         self.width = spec_round.width
+        self.effective_width = spec_round.effective_width
         self.inputs = o.inputs
         self.requests = o.requests
         self.residual_width = getattr(o, "residual_width", 10240)
@@ -543,13 +551,13 @@ class _SpeculativeBeginStage:
         self.record_layout = spec_round.decoder.record_layout
 
     def __call__(self):
-        b, w = self.batch, self.width
+        b, ew = self.batch, self.effective_width
         inputs = self.inputs
         requests = self.requests
         token_limits = inputs.query_lengths[:b]
         slots = inputs.row_slot_ids[:b]
         safe = slots.long().clamp(0, requests.capacity - 1)
-        rows, columns = torch.arange(b, device=slots.device), torch.arange(w, device=slots.device)
+        rows, columns = torch.arange(b, device=slots.device), torch.arange(ew, device=slots.device)
         active = (
             (rows < inputs.live_rows[0])
             & (slots >= 0)
@@ -565,9 +573,9 @@ class _SpeculativeBeginStage:
         gather_rows(self.target_residual_position, inputs.request_state_rows[safe, 0], previous_rope)
         delta = gather_rows(self.rope_delta, inputs.request_state_rows[safe, 0], rope_delta)
         raw_backup = tuple(getattr(self.mtp_cache, name).clone() for name in DRAFT_RAW_FIELDS)
-        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
-        draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
-        draft_probabilities = torch.empty((b, w - 1, requests.vocab_size), dtype=torch.float32, device=slots.device)
+        drafts = torch.zeros((b, ew - 1), dtype=torch.int64, device=slots.device)
+        draft_valid = torch.zeros((b, ew - 1), dtype=torch.bool, device=slots.device)
+        draft_probabilities = torch.empty((b, ew - 1, requests.vocab_size), dtype=torch.float32, device=slots.device)
         base_offset = torch.where(
             self.draft_rng_generation[safe] == requests.generation[safe],
             self.draft_rng_offset[safe],
@@ -579,7 +587,7 @@ class _SpeculativeBeginStage:
             hidden = previous if index == 0 else draft_result.residual[draft_metadata.output_indices]
             tokens = pending if index == 0 else drafts[:, index - 1]
             rope = previous_rope if index == 0 else (before + index - 1 + delta)[:, None].expand(-1, 3)
-            draft_active = active if token_limits is None else active & (index < token_limits)
+            draft_active = active if token_limits is None else active & (index < token_limits - 1)
             draft_metadata = self.draft_metadata.set(
                 slots, draft_active.long(), before - 1 + index, tokens, hidden, rope, self.draft_tables, capacity=1
             )
@@ -602,18 +610,18 @@ class _SpeculativeBeginStage:
             draft_probabilities[:, index].copy_(probabilities[:, 0])
             drafts[:, index].copy_(sampled)
             draft_valid[:, index].copy_(proposal_scratch["valid"][:, 0])
-        if w > 1:
+        if ew > 1:
             slot_ids = torch.arange(requests.capacity, device=slots.device)
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
             matched = match.any(1)
             base = torch.where(match, base_offset[None, :], 0).sum(1)
-            self.draft_rng_offset.copy_(torch.where(matched, base + 4 * (w - 1), self.draft_rng_offset))
+            self.draft_rng_offset.copy_(torch.where(matched, base + 4 * (ew - 1), self.draft_rng_offset))
             self.draft_rng_generation.copy_(torch.where(matched, requests.generation, self.draft_rng_generation))
         if token_limits is not None:
             drafts.masked_fill_(columns[None, :-1] >= token_limits[:, None] - 1, 0)
         candidates = torch.zeros((b, 8), dtype=torch.int64, device=slots.device)
         candidates[:, 0].copy_(pending)
-        candidates[:, 1:w].copy_(drafts)
+        candidates[:, 1:ew].copy_(drafts)
         runtime = self.state.begin_runtime(candidates, inputs)
         gdn_shared, gdn_only = _flatten_gdn(runtime.gdn)
         qsa_flat = _flatten_qsa(runtime.qsa)
@@ -974,6 +982,8 @@ class _SpeculativeTailStage:
         mtp_layer_idx = getattr(o, "mtp_layer_idx", 48)
         self.batch = spec_round.batch
         self.width = spec_round.width
+        self.effective_width = spec_round.effective_width
+        self.use_compact_logits = spec_round.use_compact_logits
         self.inputs = o.inputs
         self.requests = o.requests
         self.residual_width = getattr(o, "residual_width", 10240)
@@ -1002,7 +1012,7 @@ class _SpeculativeTailStage:
         self._raw_field_count = len(DRAFT_RAW_FIELDS)
 
     def __call__(self, *args):
-        b, w = self.batch, self.width
+        b, ew = self.batch, self.effective_width
         gdn_shared = args[0:3]
         gdn_only = args[3:11]
         qsa_t = args[11:19]
@@ -1083,23 +1093,26 @@ class _SpeculativeTailStage:
         inputs = self.inputs
         token_limits = inputs.query_lengths[:b]
         slots = inputs.row_slot_ids[:b]
-        cols = torch.arange(w, device=slots.device)
+        cols = torch.arange(ew, device=slots.device)
         cu = runtime.gdn.query_start_loc[:b].long()
-        idx = (cu[:, None] + cols[None, :]).clamp(0, self.tokens - 1)
-        logits_bw = logits[idx]
+        raw_idx = cu[:, None] + cols[None, :]
+        idx = raw_idx.clamp(0, self.tokens - 1)
         tokens_bw = runtime.ple.token_ids[idx]
         target_scratch = bind_scratch(self.target.layout, device=slots.device)
+        target_logits = logits if self.use_compact_logits else logits.view(b, ew, -1)
+        sample_indices = raw_idx.reshape(-1) if self.use_compact_logits else None
         target_probs = self.target.run(
             target_scratch,
-            logits_bw,
+            target_logits,
             candidates=drafts,
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
             token_limits=token_limits,
+            sample_indices=sample_indices,
         )
         verify_scratch = bind_scratch(
-            PreparedStochasticVerification.scratch_layout(b, w, self.requests.vocab_size, consume_inputs=True),
+            PreparedStochasticVerification.scratch_layout(b, ew, self.requests.vocab_size, consume_inputs=True),
             device=slots.device,
         )
         acceptance = self.verify.run(
@@ -1116,13 +1129,14 @@ class _SpeculativeTailStage:
             token_limits=token_limits,
         )
         committed = self.commit(
-            logits_bw,
+            target_logits,
             acceptance=acceptance,
             inputs=tokens_bw,
             slots=slots,
             generations=inputs.row_generations[:b],
             live_rows=inputs.live_rows,
             token_limits=token_limits,
+            sample_indices=sample_indices,
         )
         self.spec_state.commit_runtime(runtime, sample, residual, committed.emitted_count)
         if self.gdn_commit is not None:
@@ -1141,7 +1155,7 @@ class _SpeculativeTailStage:
             absorb_hidden,
             absorb_rope,
             self.draft_tables,
-            capacity=w,
+            capacity=ew,
         )
         self.absorb(metadata.token_ids, metadata.hidden, metadata.qsa, metadata.output_indices)
 
@@ -1157,6 +1171,12 @@ def _decoder_can_stage(decoder) -> bool:
         and getattr(decoder.state, "ple_partitions", None) is None
         and getattr(decoder.state, "inputs", None) is not None
         and decoder.weights.steering is None
+        and not any(
+            getattr(getattr(hc, "gate", None), "outputs_mxfp8", False)
+            for attn_hc, _attn, mlp_hc, _moe in decoder.layers
+            for hc in (attn_hc, mlp_hc)
+            if hc is not None
+        )
         and len(decoder.layers) >= 4
     )
 
@@ -1465,6 +1485,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
     if not _decoder_can_stage(decoder) or spec_round.state.inputs is None:
         return None
     o, b, w = spec_round.owner, spec_round.batch, spec_round.width
+    ew = spec_round.effective_width
     device = o.inputs.token_ids.device
     g = decoder.geometry
     tokens = decoder.tokens
@@ -1491,9 +1512,9 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         StageTensorSpec((b,), o.requests.consumed_tokens.dtype, device),
         StageTensorSpec((b, residual_width), torch.bfloat16, device),
         StageTensorSpec((b, 3), torch.int64, device),
-        StageTensorSpec((b, w - 1), torch.int64, device),
-        StageTensorSpec((b, w - 1), torch.bool, device),
-        StageTensorSpec((b, w - 1, o.requests.vocab_size), torch.float32, device),
+        StageTensorSpec((b, ew - 1), torch.int64, device),
+        StageTensorSpec((b, ew - 1), torch.bool, device),
+        StageTensorSpec((b, ew - 1, o.requests.vocab_size), torch.float32, device),
         StageTensorSpec((b, 8), torch.int64, device),
         *raw_backup_specs,
     )
@@ -1508,7 +1529,8 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         ("tail_meta", len(tail_meta_specs)),
         ("spec_tail", len(spec_tail_specs)),
     ) + ((("gdn_records", 3),) if has_gdn_records else ())
-    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, pages, has_gdn_records)
+    draft_steps = len(spec_round.operations[1])
+    begin_sig = ("spec_begin", spec_round.name, b, w, tokens, draft_steps, pages, has_gdn_records)
     begin_stage = CompiledStage(
         key=f"qwen38.spec_begin.b{b}.w{w}.p{tokens}",
         forward=_SpeculativeBeginStage(spec_round),

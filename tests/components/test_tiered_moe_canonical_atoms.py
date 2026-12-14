@@ -468,6 +468,31 @@ def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
             assert int(dst_flat[idx].item()) == int(src_i32[row, col].item())
 
 
+@pytest.mark.parametrize("group_rows", [None, 384])
+def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
+    from flashinfer.experimental.b12x.moe.fused_moe._impl import _copy_qweight_to_w4a8_rp_inplace
+
+    hidden, inter = 384, 352
+    gen = torch.Generator().manual_seed(42)
+    w13 = torch.randint(256, (2, 2 * inter, hidden // 2), dtype=torch.uint8, generator=gen)
+    w2 = torch.randint(256, (2, hidden, inter // 2), dtype=torch.uint8, generator=gen)
+    packed13 = repack_w4a8_weight(w13, size_n=2 * inter, size_k=hidden, n64_repack=False, group_rows=inter)
+    packed2 = repack_w4a8_weight(w2, size_n=hidden, size_k=inter, n64_repack=False, group_rows=group_rows)
+
+    # The b12x CPU reference takes complete 256 x 128 tiles. Only W13 splits its row padding.
+    padded = torch.nn.functional.pad(w2, (0, (384 - inter) // 2, 0, 512 - hidden))
+    expected = torch.empty_like(packed2)
+    for dst, src in zip(expected, padded, strict=True):
+        _copy_qweight_to_w4a8_rp_inplace(dst, src.view(torch.int32), size_n=512, size_k=384)
+    assert torch.equal(packed2, expected)
+    up, gate, down = unrepack_w4a8_to_logical(
+        packed13, packed2, hidden_size=hidden, intermediate_size=inter, n64_repack=False,
+    )
+    assert torch.equal(up, w13[:, :inter])
+    assert torch.equal(gate, w13[:, inter:])
+    assert torch.equal(down, w2)
+
+
 def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
     L, E = 3, 4
     H, I_full, M = 256, 512, 4
@@ -1644,5 +1669,74 @@ def test_checkpoint_key_lazy_for_resident_and_rank0_broadcast_for_tp(tmp_path: P
 
     assert results[0] == (False, False, 0, 1, expected_key)
     assert results[1] == (False, False, 0, 0, expected_key)
+
+
+def test_canonical_dir_w13_normalized_manifest_and_scales_invalidation(tmp_path: Path):
+    """Canonical extents_manifest.json and layer_scales.pt persist and validate w13_normalized."""
+    L, E, H, I_local, M = 2, 3, 256, 128, 4
+    key = "sha256:cccccccccccccccccccccccccccccccc"
+    shared_dir = tmp_path / "canon_w13"
+    rank_dir = shared_dir / "tp4_r0"
+
+    def _build_preps(*, w13_normalized: bool):
+        g = torch.Generator().manual_seed(601)
+        preps = []
+        for l in range(L):
+            prep = _make_fake_w4a8_prepared(
+                w3_u8=torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=g),
+                w1_u8=torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=g),
+                w2_u8=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=g),
+                w13_sfb=torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=g),
+                w2_sfb=torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=g),
+                hidden_size=H, intermediate_size=I_local, n64_repack=True,
+            )
+            prep._impl.w13_normalized = w13_normalized
+            preps.append(prep)
+        return preps
+
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=2,
+        extents_dir=rank_dir, predictor_mode="none", rank=0, world_size=4,
+        lcm_shards=M, shared_base_dir=shared_dir, model_tag="deepseek41", checkpoint_key=key,
+    )
+
+    preps_false = _build_preps(w13_normalized=False)
+    p0 = TieredExpertExtentPacker(cfg)
+    for l in range(L):
+        p0.ingest_layer(l, preps_false[l], device=torch.device("cpu"))
+    dir0, _, _ = p0.finalize()
+    p0.close()
+
+    meta0 = json.loads((rank_dir / "extents_manifest.json").read_text())
+    scales0 = torch.load(dir0.parent / "layer_scales.pt", map_location="cpu", weights_only=True)
+    assert meta0["w13_normalized"] is False
+    assert scales0["w13_normalized"] is False
+
+    # Flipping w13_normalized False -> True rejects canonical rank dir reuse and publishes a new generation.
+    preps_true = _build_preps(w13_normalized=True)
+    p1 = TieredExpertExtentPacker(cfg)
+    p1.ingest_layer(0, preps_true[0], device=torch.device("cpu"))
+    assert p1._reuse_existing is False
+    assert p1.can_reuse_cached_scales(1) is False
+    p1.ingest_layer(1, preps_true[1], device=torch.device("cpu"))
+    dir1, _, _ = p1.finalize()
+    p1.close()
+    assert dir1 != dir0
+    assert json.loads((rank_dir / "extents_manifest.json").read_text())["w13_normalized"] is True
+    assert torch.load(dir1.parent / "layer_scales.pt", map_location="cpu", weights_only=True)["w13_normalized"] is True
+
+    # Matching w13_normalized=True reuses both canonical rank dir and layer_scales.pt.
+    p2 = TieredExpertExtentPacker(cfg)
+    p2.load_or_ingest(0, lambda: preps_true[0], device=torch.device("cpu"))
+    assert p2._reuse_existing is True
+    assert p2.can_reuse_cached_scales(1) is True
+    p2.load_or_ingest(
+        1,
+        lambda: (_ for _ in ()).throw(AssertionError("layer 1 must reuse cached canonical scales")),
+        device=torch.device("cpu"),
+    )
+    p2.finalize()
+    p2.close()
+
 
 

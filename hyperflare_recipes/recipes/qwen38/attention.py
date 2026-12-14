@@ -207,7 +207,7 @@ class QSAState:
         """
         if type(pages) is not int or pages <= 0:
             raise ValueError("QSA page capacity must be positive")
-        def pages_like(value, name):
+        def pages_like(value, name, **options):
             if metadata_mode is not None:
                 from ignition.preparation.deferred import deferred_tensor
 
@@ -215,11 +215,11 @@ class QSAState:
                                        device=value.device, mode=metadata_mode)
             if storage is not None:
                 return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
-                    group="KV_PAGES", maximum=pages, units=backed_pages)
+                    group="KV_PAGES", maximum=pages, units=backed_pages, **options)
             return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
         return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
-            pages_like(self.compressed_k_cache, "selector"), self.raw_k_ring, self.raw_logical_positions,
-            self.raw_rope_positions, self.raw_interval_start_positions)
+            pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
+            self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
 
 
 @dataclass(frozen=True)
@@ -579,7 +579,6 @@ class PreparedAttention:
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
-            self.workspace = storage
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 

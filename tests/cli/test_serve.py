@@ -67,7 +67,7 @@ def host(monkeypatch, tmp_path):
     from ignition.preparation import module_images, core_storage, model_core
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("COLUMNS", "240")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     gpus = tuple(planning.Gpu(index, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{index:04d}", 96 * GIB, FREE, (12, 0))
                  for index in range(2))
@@ -208,6 +208,7 @@ def test_export_server_options_match_core_contract(tmp_path, budget):
     ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
     ("deepseek-v4-flash", "DeepSeek-V4-Flash-Vision-Exp"),
     ("mimo-v2.6-pro-mopd", "MiMo-V2.6-Pro-MOPD"),
+    ("mimo-v2.6-flash-mopd", "MiMo-V2.6-Flash-MOPD"),
     ("mimo-v2.6-flash-rl", "MiMo-V2.6-Flash-RL"),
     ("kimi-k3-mxfp4-csf", "Kimi-K3"),
     ("kimi-k3", "Kimi-K3"),
@@ -521,6 +522,7 @@ def test_environment_selects_gpus_by_uuid_and_places_caches(monkeypatch, tmp_pat
 @pytest.mark.parametrize("inherited_cuda", (None, "/system/cuda"))
 def test_environment_leaves_pip_cuda_toolchain_selection_to_cutile(monkeypatch, tmp_path, configured, inherited_cuda):
     monkeypatch.setattr(environment.runtime_patches, "apply", lambda: ())
+    monkeypatch.setattr(environment, "_DEFAULT_LINUX_CUDA", tmp_path / "missing-cuda")
     package = tmp_path / "site-packages" / "nvidia"
     compiler = package / "cu13" / "bin" / "nvcc"
     compiler.parent.mkdir(parents=True)

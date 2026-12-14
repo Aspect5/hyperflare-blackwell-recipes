@@ -413,7 +413,8 @@ def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
 
 
 def test_fits_rejects_roce_dma_hierarchical_multichannel_and_invalid_shapes(monkeypatch):
-    from b12x.comm import pcie, roce
+    from b12x.comm import pcie
+    from ignition.components import roce
 
     _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
 
@@ -994,7 +995,7 @@ def test_multilayer_deepseek41_fused_vs_unfused_zero_ulp_parity_and_fx(monkeypat
                 x, res, pp, pc, pre_mix, self.weights.norm, norm_eps=1e-6, emit_mxfp8=True
             )
 
-        def start_sinkhorn(self, residual_out, trigger, trigger2=None):
+        def start_sinkhorn(self, residual_out, trigger, trigger2=None, *, anchors=()):
             pre_out, post_out, comb_out = _mock_sinkhorn(residual_out, self.sink_scale)
             return PendingMHCSinkhorn(
                 residual_out,

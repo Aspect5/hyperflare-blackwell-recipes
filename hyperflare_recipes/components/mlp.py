@@ -49,7 +49,7 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -62,7 +62,7 @@ class PreparedMLP:
                     or tensor.device != source.device or not tensor.is_contiguous()):
                 raise ValueError("MLP buffers require contiguous BF16 storage with matching geometry and device")
 
-        def projection(input, weight, out, suffix, bias, *, preencoded=None):
+        def projection(input, weight, out, suffix, bias, *, preencoded=None, allow_strided_a=False):
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
 
             if isinstance(weight, BlockFP8Weight):
@@ -75,9 +75,13 @@ class PreparedMLP:
                 return UnquantizedProjection(input, weight, out, session=session, name=f"{name}.{suffix}", bias=bias)
             return QuantizedProjection(input, weight, out, session=session,
                                        name=f"{name}.{suffix}", workspace=workspace,
-                                       activation_mode=activation_mode, bias=bias, encoded=preencoded)
+                                       activation_mode=activation_mode, bias=bias, encoded=preencoded,
+                                       **({"strided_a": True} if allow_strided_a else {}))
 
-        self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
+        self.up_projection = projection(
+            source, weights.gate_up, gate_up, "gate_up", gate_up_bias,
+            preencoded=encoded, allow_strided_a=strided_a,
+        )
         if supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,
@@ -154,7 +158,9 @@ class PreparedUngatedMLP:
     """Two projections with a BF16 ReLU-squared or SiLU intermediate."""
 
     def __init__(self, source, up_weight, down_weight, projected, intermediate, output, *,
-                 activation, session, name, workspace, up_bias=None, down_bias=None):
+                 activation, session, name, workspace, up_bias=None, down_bias=None,
+                 activation_mode="auto", activation_scale=None,
+                 up_activation_scale=None, down_activation_scale=None):
         if activation not in ("relu2", "silu"):
             raise ValueError("ungated MLP activation must be relu2 or silu")
         if (source.ndim != 2 or projected.ndim != 2 or projected.shape != intermediate.shape
@@ -164,7 +170,7 @@ class PreparedUngatedMLP:
             raise ValueError("ungated MLP buffers require matching contiguous BF16 rows")
         self.activation, self.intermediate = activation, intermediate
 
-        def projection(x, weight, y, suffix, bias):
+        def projection(x, weight, y, suffix, bias, scale):
             from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
             if isinstance(weight, TensorFP8Weight):
@@ -174,10 +180,13 @@ class PreparedUngatedMLP:
             kwargs = dict(session=session, name=name + suffix, bias=bias)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(x, weight, y, **kwargs)
-            return QuantizedProjection(x, weight, y, workspace=workspace, activation_mode="auto", **kwargs)
+            return QuantizedProjection(x, weight, y, workspace=workspace, activation_mode=activation_mode,
+                                       activation_scale=scale, **kwargs)
 
-        self.up_projection = projection(source, up_weight, projected, ".up", up_bias)
-        self.down_projection = projection(intermediate, down_weight, output, ".down", down_bias)
+        up_scale = activation_scale if up_activation_scale is None else up_activation_scale
+        down_scale = activation_scale if down_activation_scale is None else down_activation_scale
+        self.up_projection = projection(source, up_weight, projected, ".up", up_bias, up_scale)
+        self.down_projection = projection(intermediate, down_weight, output, ".down", down_bias, down_scale)
         if activation == "relu2":
             self.activation_plan = hyperconnection.plan(hyperconnection.Caps(device=source.device,
                 max_tokens=source.shape[0], hidden_size=projected.shape[1]), invocation={"operation": "relu2"})

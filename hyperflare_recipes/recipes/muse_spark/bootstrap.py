@@ -3,7 +3,6 @@
 
 """Prepare tensor-parallel text and speculative graphs with complete cache continuations."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -116,19 +115,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     shard = TensorParallelShard(rank, len(config.devices))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    draft_snapshot = Path(config.draft_snapshot).resolve() if config.dflash else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         from hyperflare_recipes.components.model import validate_max_position_embeddings
         validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Muse Spark")
         headers = [s.header_sha256 for s in manifest.shards]
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.dflash else [])
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-        core_storage=core_storage, draft_snapshot=config.draft_snapshot if config.dflash else None)
+        core_storage=core_storage, draft_snapshot=draft_snapshot)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -271,7 +269,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:

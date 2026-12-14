@@ -274,8 +274,8 @@ def test_declared_checkpoints_match_pool_and_page_layouts(alias, raw_factory):
         assert all(view.dtype == torch.float8_e4m3fn for view in views)
         if config.is_sliding(layer):
             assert len(views) == 2
-            assert views[0].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 256)
-            assert views[1].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 256)
+            assert views[0].shape == (2, config.sliding_window, config.layer_kv_heads(donor), 256)
+            assert views[1].shape == (2, config.sliding_window, config.layer_kv_heads(donor), 256)
         else:
             assert len(views) == 3
             assert views[0].shape == (3, PAGE_TOKENS, config.layer_kv_heads(donor), 512)
@@ -339,6 +339,11 @@ def test_config_rejects_invalid_geometry():
     bad = _e2b_raw()
     bad["text_config"]["num_kv_shared_layers"] = 31
     with pytest.raises(ValueError, match="no non-shared donor layer"):
+        ModelConfig.from_dict(bad)
+
+    bad = _e2b_raw()
+    bad["baseten_modeling_overrides"] = {"readout": "slot_lm", "n_slots": 256}
+    with pytest.raises(ValueError, match="baseten_modeling_overrides"):
         ModelConfig.from_dict(bad)
 
 
@@ -690,6 +695,109 @@ def test_gemma4_draft_config_and_donor_kv_sharing():
     assert draft_12b.architecture == "Gemma4UnifiedAssistantForCausalLM"
 
 
+def test_gemma4_per_layer_config_normalization_and_validation():
+    from hyperflare_recipes.recipes.gemma4.config import DraftConfig
+
+    target_raw = _dense_31b_raw()
+    target_text = dict(target_raw["text_config"])
+    target_text.pop("global_head_dim")
+    target_text.pop("num_global_key_value_heads")
+    full_layers = [
+        str(idx) for idx, kind in enumerate(target_text["layer_types"]) if kind == "full_attention"
+    ]
+    target_text["per_layer_config"] = {
+        idx: {"head_dim": 512, "num_key_value_heads": 4} for idx in full_layers
+    }
+    target_cfg = ModelConfig.from_dict({**target_raw, "text_config": target_text})
+    assert "global_head_dim" not in target_text
+    assert target_cfg.text["global_head_dim"] == 512
+    assert target_cfg.text["num_global_key_value_heads"] == 4
+    assert target_cfg.layer_head_dim(0) == 256 and target_cfg.layer_head_dim(5) == 512
+    assert target_cfg.layer_kv_heads(0) == 16 and target_cfg.layer_kv_heads(5) == 4
+
+    draft_text = {
+        "model_type": "gemma4_text",
+        "hidden_activation": "gelu_pytorch_tanh",
+        "attention_bias": False,
+        "attention_k_eq_v": True,
+        "head_dim": 256,
+        "hidden_size": 1024,
+        "intermediate_size": 8192,
+        "vocab_size": 262144,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "num_kv_shared_layers": 4,
+        "hidden_size_per_layer_input": 0,
+        "enable_moe_block": False,
+        "sliding_window": 1024,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 1e-6,
+        "final_logit_softcapping": None,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "per_layer_config": {"3": {"head_dim": 512, "num_key_value_heads": 4}},
+        "rope_parameters": _rope_params(),
+    }
+    draft_raw = {
+        "architectures": ["Gemma4AssistantForCausalLM"],
+        "model_type": "gemma4_assistant",
+        "backbone_hidden_size": 5376,
+        "use_ordered_embeddings": False,
+        "text_config": draft_text,
+    }
+    draft_cfg = DraftConfig.from_dict(draft_raw, target_cfg)
+    assert "global_head_dim" not in draft_text
+    assert draft_cfg.text["global_head_dim"] == 512
+    assert draft_cfg.text["num_global_key_value_heads"] == 4
+    assert draft_cfg.layer_head_dim(0) == 256 and draft_cfg.layer_head_dim(3) == 512
+    assert draft_cfg.layer_kv_heads(0) == 16 and draft_cfg.layer_kv_heads(3) == 4
+    assert draft_cfg.rotary_inverse("full_attention", "cpu").shape == (256,)
+
+    # Conflicting top-level key
+    with pytest.raises(ValueError, match="conflicts with per_layer_config"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "global_head_dim": 256}},
+            target_cfg,
+        )
+
+    # Non-uniform full_attention geometry across target layers
+    partial_target_text = dict(target_text)
+    partial_target_text["per_layer_config"] = {full_layers[0]: {"head_dim": 512, "num_key_value_heads": 4}}
+    with pytest.raises(ValueError, match="uniform geometry"):
+        ModelConfig.from_dict({**target_raw, "text_config": partial_target_text})
+
+    # Sliding layer override rejected
+    with pytest.raises(ValueError, match="sliding_attention layer 0"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {**draft_text["per_layer_config"], "0": {"head_dim": 512}}}},
+            target_cfg,
+        )
+
+    # Out-of-range index and unsupported per-layer key rejected
+    with pytest.raises(ValueError, match="outside"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {"4": {"head_dim": 512}}}},
+            target_cfg,
+        )
+    with pytest.raises(ValueError, match="unsupported"):
+        DraftConfig.from_dict(
+            {**draft_raw, "text_config": {**draft_text, "per_layer_config": {"3": {"head_dim": 512, "num_key_value_heads": 4, "intermediate_size": 4096}}}},
+            target_cfg,
+        )
+
+    # Distinct global KV heads require attention_k_eq_v=True
+    e4b_raw = _e4b_raw()
+    e4b_text = dict(e4b_raw["text_config"])
+    e4b_text.pop("global_head_dim")
+    e4b_text["per_layer_config"] = {
+        str(idx): {"head_dim": 512, "num_key_value_heads": 1}
+        for idx, kind in enumerate(e4b_text["layer_types"])
+        if kind == "full_attention"
+    }
+    with pytest.raises(ValueError, match="attention_k_eq_v"):
+        ModelConfig.from_dict({**e4b_raw, "text_config": e4b_text})
+
+
 def test_gemma4_unsloth_compressed_tensors_quantization_parsing():
     raw = _e4b_raw()
     raw["quantization_config"] = {
@@ -752,6 +860,280 @@ def test_gemma4_multi_rank_and_speculative_adapter(monkeypatch, tmp_path):
     config, _, ranks, checkpoint = seen.pop()
     assert config.devices == (0, 0, 0, 0) and config.hosts == ("host0", "host1", "host2", "host3")
     assert config.draft_checkpoint == "/hub/google/gemma-4-31B-it-assistant"
+    assert config.draft_is_embedded is False
+    assert config.draft_source == (
+        "google/gemma-4-31B-it-assistant",
+        "627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
+    )
     assert config.speculative_widths == (1, 2, 4, 6)
     assert ranks is rendezvous and checkpoint == model.checkpoint
+
+
+@pytest.mark.parametrize("layout", ["partial_config_only", "missing_shard", "single_file", "sharded"])
+def test_gemma4_recipe_validates_embedded_draft_files_before_selecting(monkeypatch, tmp_path, layout):
+    import huggingface_hub
+    from hyperflare_recipes.recipes.gemma4.config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY
+
+    embedded = tmp_path / DRAFT_DIRECTORY
+    embedded.mkdir()
+    (embedded / "config.json").write_text("{}")
+    if layout == "single_file":
+        (embedded / "model.safetensors").write_text("")
+    elif layout in ("missing_shard", "sharded"):
+        (embedded / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+        )
+        if layout == "sharded":
+            (embedded / "model-00001-of-00002.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(tmp_path / "hub_assistant"),
+    )
+    seen = []
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.gemma4.bootstrap.prepare",
+        lambda snapshot, config, **kw: seen.append(config) or "ok",
+    )
+
+    model = resolve("gemma-4-26b-a4b-nvfp4")
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+    plan = planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=model.recipe.parameters, reserve_bytes=0)
+    assert model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None) == "ok"
+
+    config = seen.pop()
+    expect_embedded = layout in ("single_file", "sharded")
+    assert config.draft_is_embedded is expect_embedded
+    assert config.draft_source == ASSISTANT_REPOSITORIES[2816]
+    if expect_embedded:
+        assert config.draft_checkpoint == str(embedded)
+        assert downloads == []
+    else:
+        assert config.draft_checkpoint == str(tmp_path / "hub_assistant")
+        assert len(downloads) == 1 and downloads[0][0] == ASSISTANT_REPOSITORIES[2816][0]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "peer_download",
+        "peer_config_only_downloads",
+        "peer_local_subdir",
+        "peer_embedded_missing",
+        "peer_inferred_source",
+        "rank0_no_download",
+    ],
+)
+def test_gemma4_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.draft_snapshot import SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    from hyperflare_recipes.recipes.gemma4 import bootstrap
+    from hyperflare_recipes.recipes.gemma4.config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "gemma4_model"
+    model_snapshot.mkdir()
+    (model_snapshot / "config.json").write_text(json.dumps(_moe_26b_raw()))
+
+    rank0_real = tmp_path / "rank0_mount" / "assistant_cache"
+    if case == "peer_config_only_downloads":
+        rank0_real.mkdir(parents=True)
+        (rank0_real / "config.json").write_text("{}")
+    rank0_link = tmp_path / "rank0_assistant_link"
+    rank0_link.symlink_to(rank0_real)
+
+    peer_hub_draft = tmp_path / "peer_hub_assistant"
+    peer_hub_draft.mkdir()
+    peer_hub_link = tmp_path / "peer_hub_assistant_link"
+    peer_hub_link.symlink_to(peer_hub_draft)
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    rank0_hub_cache = tmp_path / "rank0_only_hf_cache"
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    if case in ("peer_local_subdir", "peer_download"):
+        bundled = model_snapshot / DRAFT_DIRECTORY
+        bundled.mkdir()
+        (bundled / "config.json").write_text("{}")
+        (bundled / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+        )
+        (bundled / "model-00001-of-00002.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_link),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(shards=(), shard_paths=()),
+    )
+
+    seen_draft = []
+
+    def fake_load(*a, draft_checkpoint=None, **kw):
+        seen_draft.append(draft_checkpoint)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    expected_repo, expected_rev = ASSISTANT_REPOSITORIES[2816]
+    config = bootstrap.PreparationConfig(
+        parameters=RECIPE.parameters,
+        devices=(0, 0),
+        hosts=("spark-0", "spark-1"),
+        hub_cache=rank0_hub_cache,
+        draft_checkpoint=str(rank0_link),
+        draft_is_embedded=(case in ("peer_local_subdir", "peer_embedded_missing")),
+        draft_source=None if case == "peer_inferred_source" else (expected_repo, expected_rev),
+    )
+
+    if case == "peer_embedded_missing":
+        with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+            bootstrap.prepare_rank(model_snapshot, config, rank=1, group=object())
+        assert downloads == []
+        return
+
+    with pytest.raises(_StopAfterLoad):
+        bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=0 if case == "rank0_no_download" else 1,
+            group=object(),
+        )
+
+    assert len(seen_draft) == 1
+    if case in ("peer_download", "peer_config_only_downloads", "peer_inferred_source"):
+        assert seen_draft[0] == peer_hub_draft.resolve()
+        assert downloads == [
+            (
+                expected_repo,
+                {
+                    "revision": expected_rev,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                },
+            )
+        ]
+    elif case == "peer_local_subdir":
+        assert seen_draft[0] == (model_snapshot / DRAFT_DIRECTORY).resolve()
+        assert downloads == []
+    else:
+        assert seen_draft[0] == rank0_real.resolve()
+        assert downloads == []
+
+
+def test_gemma4_speculative_rounds_prepare_consume_inputs(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.gemma4 import speculative as module
+
+    seen_verify_kwargs = []
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.probabilities = torch.zeros(1)
+            self.valid = torch.ones(1, dtype=torch.bool)
+            self.output = object()
+
+        def prepare(self):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class _StubVerify(_StubOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            seen_verify_kwargs.append(kwargs)
+
+    monkeypatch.setattr(module, "PreparedSpeculativeDistributions", _StubOp)
+    monkeypatch.setattr(module, "PreparedDraftDistribution", _StubOp)
+    monkeypatch.setattr(module, "PreparedStochasticVerification", _StubVerify)
+    monkeypatch.setattr(module, "PreparedSpeculativeCommit", _StubOp)
+    monkeypatch.setattr(module, "PreparedSampling", _StubOp)
+    monkeypatch.setattr(module, "prepare_sampling_broadcasts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "prepare_sampling_broadcast", lambda *args, **kwargs: None)
+
+    stub_func = SimpleNamespace(functional=lambda **kwargs: None)
+    for round_cls in (module.PreparedRound, module.PreparedMixedRound):
+        inst = round_cls.__new__(round_cls)
+        inst.batch, inst.width = 1, 2
+        inst.requests = SimpleNamespace(generation=torch.zeros(1, dtype=torch.int64))
+        inst.inputs = SimpleNamespace(
+            row_slot_ids=torch.zeros(1, dtype=torch.int32),
+            row_generations=torch.zeros(1, dtype=torch.int64),
+            live_rows=torch.zeros(1, dtype=torch.int32),
+            query_lengths=torch.ones(1, dtype=torch.int32),
+        )
+        inst.decoder = SimpleNamespace(scratch=SimpleNamespace(logits=torch.zeros(4, 16)), release_outputs=lambda: None)
+        inst.draft = SimpleNamespace(logits=torch.zeros(1, 16), release_examples=lambda: None)
+        inst.probabilities = torch.zeros(1, 1, 16)
+        inst.candidates = torch.zeros(1, 2, dtype=torch.int64)
+        inst.drafts = torch.zeros(1, 1, dtype=torch.int64)
+        inst.seed = inst.offset = inst.sampled = torch.zeros(1)
+        inst.valid = torch.ones(1, 1, dtype=torch.bool)
+        inst.completion = inst.decode_completion = inst.prompt_completion = None
+        inst.frame = inst.sequence = None
+        inst.validation = inst.validator = inst.mixed_batch = stub_func
+        inst.rng = object()
+        inst.collectives = {"vocabulary_runtime": None, "coordinator": None}
+        inst.session = None
+        inst.name = round_cls.__name__
+        inst.operations = None
+        inst.prepare()
+
+    assert len(seen_verify_kwargs) == 2
+    assert all(kw.get("consume_inputs") is True for kw in seen_verify_kwargs)
+
+
+def test_rank_costs_match_circular_pool_for_all_variants_and_tp():
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.gemma4.pool import continuation_layout, page_bytes
+
+    factories = {
+        "gemma-4-e2b": _e2b_raw,
+        "gemma-4-e4b": _e4b_raw,
+        "gemma-4-12b": _gemma4_12b_raw,
+        "gemma-4-26b-a4b": _moe_26b_raw,
+        "gemma-4-31b": _dense_31b_raw,
+    }
+    by_alias = {cp.alias: cp for cp in RECIPE.checkpoints}
+    for alias, factory in factories.items():
+        config = ModelConfig.from_dict(factory())
+        cp = by_alias[alias]
+        for ws in (1, 2, 4):
+            shard = TensorParallelShard(0, ws)
+            costs = RECIPE.costs(ws, None, cp)
+            assert costs.state_row_bytes == continuation_layout(config, shard).row_bytes, f"{alias} TP{ws}"
+            assert costs.page_bytes == page_bytes(config, shard), f"{alias} TP{ws}"
+
+
+@pytest.mark.parametrize("flag", ["packed_prefill", "mixed_prefill"])
+def test_gemma4_parameters_reject_packed_and_mixed_prefill_with_usage_error(flag):
+    from ignition.parameters import ParameterContext, UsageError
+
+    model = resolve("gemma-4-31b-nvfp4")
+    group = replace(getattr(model.recipe.parameters, flag), enabled=True)
+    params = replace(model.recipe.parameters, **{flag: group})
+    context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)
+    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
+        params.validate(context)
+    gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
+    with pytest.raises(UsageError, match="circular sliding-window KV does not support"):
+        planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+
+
+def test_gemma4_parameters_validate_allows_none_mixed_prefill():
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.gemma4.recipe import Gemma4Parameters
+
+    Gemma4Parameters().validate(ParameterContext())
 

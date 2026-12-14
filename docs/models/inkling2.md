@@ -14,9 +14,14 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   4× SM120 single-host or 4× SM121 multi-host RoCE (one rank/host; cross-host
   RoCEnante reductions round partial sums to BF16 vs FP32 on single-host).
   Target NVFP4 experts use A4 prefill and A16 decode/verification; DSpark uses
-  MXFP8 FFNs and BF16 attention/recurrent state. Vision uses padded 20-pixel
+  MXFP8 FFNs, BF16 attention projections, FP8 E4M3 draft KV caches, and BF16
+  recurrent state. Vision uses padded 20-pixel
   patches with 2×2 merge (4 images/request, 4 concurrent image slots).
-- **Optional flags (`Inkling2Parameters`):** `--packed-prefill` (text-only
+- **Optional flags (`Inkling2Parameters`):** `--kv-cache-dtype fp8|nvfp4`
+  (default `fp8`; `nvfp4` stores the 8 global target layers in SM120/SM121
+  block-16 `nvfp4_4o6k` four-plane pages, shrinking global target KV page bytes
+  by 43.75% while keeping local sliding-window rings and DSpark draft KV layers
+  in FP8 E4M3), `--packed-prefill` (text-only
   packed `TERMINAL_PREFILL` shapes, disabling vision and row-sharding on packed
   shapes), `--expert-scale-compression csf`
   (saves ~3.58 GiB/rank estimated at TP4 with two shared scale scratch buffers),
@@ -35,11 +40,14 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   yields 16.5 GiB KV cache (106 snapshots), while the default 4 GiB reserve
   yields 12.4 GiB KV cache (78 snapshots).
 - **Qualification:** Qualified at default reasoning effort on 4× RTX PRO 6000
-  Blackwell SM120 (concurrency 8, chunk 4096, 1M-token context check) and on
-  4× GB10 SM121 switched RoCE (concurrency 32, chunk 8192). Effort-zero output,
-  long-context/large-vision numerics, single-host SM120 at concurrency 32,
-  `--roce-ring`/`--roce-chain`, and BF16-vs-FP32 cross-host reduction parity
-  remain open in [docs/TODO.txt](../TODO.txt).
+  Blackwell SM120 (concurrency 8, chunk 4096, 1M-token context check; measured
+  without the SM120 relative-attention operator path) and on 4× GB10 SM121
+  switched RoCE (concurrency 32, chunk 8192). SM120 export and serving
+  qualification with the shared SM120 relative-attention path, effort-zero
+  output, long-context/large-vision numerics, single-host SM120 at concurrency
+  32, `--roce-ring`/`--roce-chain`, BF16-vs-FP32 cross-host reduction parity,
+  and FP8 E4M3 draft KV qualification on Small TP4/SM121 remain open in
+  [docs/TODO.txt](../TODO.txt).
 
 ## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
 
@@ -56,20 +64,34 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   quantization; layers 20–23 use MXFP8 with upward-rounded UE8M0 block scales
   (prepared Triton expert kernels). Cross-pass routing/message-gating,
   sliding-window KV rings, and attention-residual mixture normalization run as
-  fused Triton kernels. DSpark (3 BF16 layers) taps unfolded visits 5/23/41 and
+  fused Triton kernels. DSpark (3 BF16 layers, FP8 E4M3 draft KV caches, and
+  BF16 recurrent context) taps unfolded visits 5/23/41 and
   final norm (`--speculative-method dflash2` also supported).
-- **Optional flags:** `--packed-prefill` (text-only packed `TERMINAL_PREFILL`
+- **Optional flags:** `--kv-cache-dtype fp8|nvfp4` (global target visits only;
+  local rings and DSpark draft KV layers stay FP8 E4M3), `--packed-prefill`
+  (text-only packed `TERMINAL_PREFILL`
   shapes), `--draft-head-quantization`, `--draft-body-quantization`,
   `--markov-head-quantization`, `--online-mxfp8` (`all` or
   `with-vocabulary-head`, converting DFlash2 body under `dflash2` without
   touching DSpark), `--expert-scale-compression`. Matched throughput/accuracy
   qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
   `--markov-head-quantization fp8` is tracked in [docs/TODO.txt](../TODO.txt).
-- **Qualification and harnesses:** `inkling-2-mini` is qualified on GB10 (SM121)
-  and RTX PRO 6000 Blackwell (SM120) across plain, fixed-draft, and adaptive
-  serving, multi-image/branch-restore tests, and vLLM logit/expert/vision parity;
-  `tml-d24-varloop-research` is qualified on SM120 only (untested on GB10).
-  Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
+- **Qualification and harnesses:** `inkling-2-mini` is qualified end to end on
+  GB10 (SM121); `tml-d24-varloop-research` is untested on GB10. On RTX PRO 6000
+  Blackwell Max-Q Workstation Edition (SM120), the 4D-TMA relative-attention,
+  single-launch two-source vectorized residual-mix (`PreparedVecResidualMix`,
+  admitting `sources == 2`, `1 <= tokens <= 32`, and `0 < hidden <= 2304`
+  divisible by 256), and split-K router paths activate when the installed
+  `flashinfer` exports those `b12x` symbols (available on
+  `local-inference-lab/flashinfer` `main` and validated from revision
+  `1a4ac8ba` onward). These SM120 paths pass unit parity checks in
+  `tests/recipes/test_inkling2_sm120_cuda.py` and are not yet qualified end to
+  end through `ignition export` and `flare run` with
+  `tests/server/test_inkling2_mini.py`. Without those SM120 operator paths (on
+  FlashInfer `994df9c4` and `NVIDIA/hyperflare-inference` revision `b9cac839`),
+  both `inkling-2-mini` and `tml-d24-varloop-research` passed the checkpoint
+  CUDA unit suites and exported-core plain, fixed-draft, and adaptive serving
+  tests. Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
   `qualify/inkling2_mini_vision_reference.py`, compare logits with
   `qualify/inkling2_mini_logits.py`, benchmark expert kernels with
   `scripts/benchmark_inkling2_mini_experts.py --snapshot PATH`, and run suites:

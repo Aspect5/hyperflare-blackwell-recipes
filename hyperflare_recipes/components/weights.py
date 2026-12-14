@@ -6,22 +6,120 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
 import json
+from pathlib import Path
+
+from hyperflare_recipes.components.draft_snapshot import (
+    has_draft_checkpoint_files as has_draft_checkpoint_files,
+    resolve_draft_snapshot as resolve_draft_snapshot,
+)
 import sys
 import weakref
 from time import monotonic
 from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import IndexedCheckpoint
-from ignition.preparation.persistent import persistent_empty, persistent_zeros, persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_empty, persistent_zeros, persistent_copy
 from ignition.preparation.rebuild_manifest import declare_container_fields, weight_container
 from ignition.progress import phase
 from ignition.preparation.quantization import linear_format, projection_group_format, quantized_layers
+
+
+def retained_storage_context():
+    """Return a context routing retained mutable allocations outside any active transient pool."""
+    storage = active_core_storage()
+    return nullcontext() if storage is None else storage.retained_storage()
+
+
+def transient_storage_context(core_storage):
+    """Return a strict CoreStorage.transient() context when core_storage is present."""
+    return nullcontext() if core_storage is None else core_storage.transient()
+
+
+def _is_cuda_tensor(value):
+    import torch
+
+    return isinstance(value, torch.Tensor) and value.is_cuda
+
+
+def _retain_prepared_workspace(prepared):
+    """Move mutable prepared-expert launch workspaces out of CoreStorage.transient().
+
+    b12x W4A16 weight preparers allocate a mutable int32 split-K barrier workspace
+    on the weight device via torch.zeros(). When weight loading runs inside
+    strict CoreStorage.transient(), keeping that retained mutable tensor in the
+    transient pool pins the pool on exit. Reallocating it inside
+    CoreStorage.retained_storage() preserves contents and shared workspace
+    identity across tiers while keeping temporary repacking buffers in the
+    transient pool.
+    """
+    if active_core_storage() is None:
+        return prepared
+    impl = getattr(prepared, "_impl", None)
+    rep = None if impl is None else getattr(impl, "representation", None)
+    value = None if rep is None else getattr(rep, "value", None)
+    if value is None:
+        return prepared
+    import torch
+
+    retained_by_storage = {}
+
+    def _move(tensor):
+        key = (
+            tensor.untyped_storage().data_ptr(),
+            tensor.storage_offset(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+            tensor.device,
+        )
+        moved = retained_by_storage.get(key)
+        if moved is None:
+            with retained_storage_context():
+                moved = torch.empty_like(tensor)
+                moved.copy_(tensor)
+            retained_by_storage[key] = moved
+        return moved
+
+    updates = {}
+    workspace = getattr(value, "workspace", None)
+    if _is_cuda_tensor(workspace):
+        updates["workspace"] = _move(workspace)
+    tiers = getattr(value, "tiers", None)
+    if isinstance(tiers, (tuple, list)):
+        moved_tiers = []
+        tiers_changed = False
+        for tier in tiers:
+            tier_workspace = getattr(tier, "workspace", None)
+            if _is_cuda_tensor(tier_workspace):
+                moved_tiers.append(replace(tier, workspace=_move(tier_workspace)))
+                tiers_changed = True
+            else:
+                moved_tiers.append(tier)
+        if tiers_changed:
+            updates["tiers"] = type(tiers)(moved_tiers)
+    if not updates:
+        return prepared
+    return replace(
+        prepared,
+        _impl=replace(
+            impl,
+            representation=replace(rep, value=replace(value, **updates)),
+        ),
+    )
+
+
+def prepare_experts_weights(*, plan, weights, **kwargs):
+    """Prepare b12x MoE weights and route any retained CUDA launch workspaces into retained storage."""
+    from b12x.moe import fused_moe as moe
+
+    return _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+
 
 # Weight-bearing fields of external b12x containers. Every other field of these
 # types is runtime state: scale-expansion scratch buffers, planner representations,
@@ -30,6 +128,11 @@ from ignition.preparation.quantization import linear_format, projection_group_fo
 for _container, _fields in (
     ('b12x.moe.fused_moe.weights.PackedWeights',
      ('w13', 'w2', 'w13_block_scales', 'w2_block_scales')),
+    ('b12x.moe.fused_moe.weights.NRV1Weights',
+     ('w13_seeds', 'w13_scales', 'w2_seeds', 'w2_scales')),
+    ('b12x.moe.fused_moe.weights.NRV2Weights',
+     ('w13_seeds', 'w13_scales', 'w2_seeds', 'w2_scales',
+      'w13_prefill_global', 'w2_prefill_global', 'a1_gscale', 'a2_gscale')),
     ('b12x.moe.fused_moe.weights.Mxfp4CsfWeights',
      ('w13', 'w2', 'w13_scales', 'w2_scales')),
     ('b12x.moe.fused_moe.weights.Nvfp4CsfWeights',
@@ -93,10 +196,30 @@ class SharedColumnReads:
         self.rank, self.world = dist.get_rank(group), dist.get_world_size(group)
         self.capacity = capacity
         self.pointer = peer_storage.cudaMalloc(capacity)
-        handles = [None] * self.world
-        dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
-        self.bases = [self.pointer if rank == self.rank else peer_storage.cudaIpcOpenMemHandleBytes(handle)
-                      for rank, handle in enumerate(handles)]
+        opened: list[int] = []
+        try:
+            handles = [None] * self.world
+            dist.all_gather_object(handles, peer_storage.cudaIpcGetMemHandleBytes(self.pointer), group=group)
+            self.bases = []
+            for rank, handle in enumerate(handles):
+                if rank == self.rank:
+                    self.bases.append(self.pointer)
+                else:
+                    peer_ptr = peer_storage.cudaIpcOpenMemHandleBytes(handle)
+                    opened.append(peer_ptr)
+                    self.bases.append(peer_ptr)
+        except BaseException:
+            for peer_ptr in opened:
+                try:
+                    peer_storage.cudaIpcCloseMemHandle(peer_ptr)
+                except Exception:
+                    pass
+            try:
+                peer_storage.cudaFree(self.pointer)
+            finally:
+                self.pointer = None
+                self.bases = []
+            raise
 
     def reader(self, index):
         return index % self.world
@@ -138,7 +261,8 @@ class SharedColumnReads:
                 if begin >= rows:
                     break
                 count = min(block, rows - begin)
-                out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
+                if last > first:
+                    out[begin:begin + count].copy_(self.view(reader, 0, (count, width), source.dtype)[:, first:last])
             self.exchange()
         record_numeric_tensor(out)
         return out
@@ -152,12 +276,17 @@ class SharedColumnReads:
         dist.barrier(group=self.group)
 
     def close(self):
+        if self.pointer is None and not self.bases:
+            return
         self.exchange()
-        for rank, base in enumerate(self.bases):
-            if rank != self.rank:
+        bases, self.bases = self.bases, []
+        for rank, base in enumerate(bases):
+            if rank != self.rank and base is not None:
                 self.peer_storage.cudaIpcCloseMemHandle(base)
         self.exchange()
-        self.peer_storage.cudaFree(self.pointer)
+        pointer, self.pointer = self.pointer, None
+        if pointer is not None:
+            self.peer_storage.cudaFree(pointer)
 
 
 def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
@@ -661,6 +790,14 @@ class DirectWeightLoader:
         import torch
 
         if prefix in self.quantization:
+            entry = self.quantization[prefix]
+            algo = entry.get("quant_algo") if isinstance(entry, Mapping) else None
+            if algo in ("NRV2", "NRV3"):
+                group = entry.get("group_size")
+                valid_groups = (16, 32, 64, 128) if algo == "NRV2" else (16, 32, 128)
+                if group not in valid_groups or entry.get("weight_scale_encoding") is not None:
+                    raise ValueError(f"{prefix}: unsupported {algo} linear quantization {entry!r}")
+                return f"{algo.lower()}_g{group}"
             return linear_format(self.quantization, prefix)
         weight = self._sources[f"{prefix}.weight"]
         allowed_plain = (prefix + ".weight", prefix + ".bias", prefix + ".k_scale", prefix + ".v_scale")
@@ -773,6 +910,60 @@ class DirectWeightLoader:
             concatenation_axis=0 if len(sources) > 1 else None,
             packing_parameters=dict(format="nvfp4", group_size=16))
         return replace(weight, in_features=logical_k)
+
+    def _load_nrv_group(self, prefixes, *, fmt, row_ranges, columns=None, temporary=False):
+        import torch
+        from b12x.gemm.blockscaled import pack_weight
+
+        recipe, group_text = fmt.split("_g", 1)
+        group_size = int(group_text)
+        is_nrv3 = recipe == "nrv3"
+        seed_dtype = torch.int32 if is_nrv3 else torch.uint16
+        col_alignment = max(group_size, 32 if is_nrv3 else 8)
+        parts = []
+        logical_k = None
+        for prefix, row_range in zip(prefixes, row_ranges, strict=True):
+            source = self._sources[f"{prefix}.weight"]
+            scale = self._sources[f"{prefix}.weight_scale"]
+            if source.ndim != 2 or source.dtype != seed_dtype:
+                raise ValueError(f"{prefix}: {recipe.upper()} weight must be a 2D {seed_dtype} matrix")
+            n, seed_cols = source.shape
+            if is_nrv3:
+                if seed_cols % 3:
+                    raise ValueError(f"{prefix}: NRV3 weight column count {seed_cols} must be divisible by 3")
+                k = (seed_cols // 3) * 32
+            else:
+                k = seed_cols * 8
+            if (k % group_size or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
+                    or scale.shape != (n, k // group_size)):
+                raise ValueError(f"{prefix}: {recipe.upper()} G{group_size} scale geometry or dtype mismatch")
+            r0, r1 = _aligned_range(row_range, n, 8)
+            c0, c1 = _aligned_range(columns, k, col_alignment)
+            local_k = c1 - c0
+            if logical_k is None:
+                logical_k = local_k
+            elif local_k != logical_k:
+                raise ValueError("packed projections must share input width")
+            seed_slice = (
+                source[r0:r1, (c0 // 32) * 3 : (c1 // 32) * 3]
+                if is_nrv3
+                else source[r0:r1, c0 // 8 : c1 // 8]
+            )
+            scale_slice = scale[r0:r1, c0 // group_size : c1 // group_size]
+            parts.append((seed_slice, scale_slice))
+        total_rows = sum(seed_part.shape[0] for seed_part, _ in parts)
+        local_seed_cols = (logical_k // 32) * 3 if is_nrv3 else logical_k // 8
+        seeds = torch.empty((total_rows, local_seed_cols), dtype=seed_dtype, device=self.device)
+        scales = torch.empty((total_rows, logical_k // group_size), dtype=torch.float8_e4m3fn, device=self.device)
+        offset = 0
+        for seed_part, scale_part in parts:
+            end = offset + seed_part.shape[0]
+            self._copy(seeds[offset:end], seed_part, numeric=False)
+            self._copy(scales[offset:end], scale_part, numeric=False)
+            offset = end
+        self._session.flush()
+        allocate = None if temporary else persistent_empty
+        return pack_weight(seeds, scales, recipe=recipe, group_size=group_size, allocate=allocate)
 
     def _selected_names(self):
         return {name for name in self.manifest.tensors
@@ -918,7 +1109,7 @@ class DirectWeightLoader:
                     needs_values=lambda entry: (
                         entry.name.endswith((
                             ".weight_scale_2", ".input_scale", ".weight_global_scale", ".input_global_scale",
-                            "_weight_scale_2", "_input_scale"))
+                            "_weight_scale_2", "_input_scale", ".prefill_global"))
                         or (entry.name.endswith(".weight_scale") and prod(entry.shape) == 1)
                     ),
                 ))
@@ -1020,11 +1211,12 @@ class DirectWeightLoader:
         """Pack compatible projection rows without changing their quantization."""
         self._require_open()
         prefixes = tuple(prefixes)
-        if all(prefix in self.quantization for prefix in prefixes):
-            projection_group_format(self.quantization, prefixes)
         formats = tuple(self.linear_format(prefix) for prefix in prefixes)
         if not formats or len(set(formats)) != 1:
             raise ValueError("fused projections must use the same quantization format")
+        if (all(prefix in self.quantization for prefix in prefixes)
+                and not formats[0].startswith(("nrv2_", "nrv3_"))):
+            projection_group_format(self.quantization, prefixes)
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
@@ -1088,6 +1280,9 @@ class DirectWeightLoader:
                                                temporary=temporary)
         if fmt == "nvfp4":
             return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
+        if fmt.startswith(("nrv2_", "nrv3_")):
+            return self._load_nrv_group(prefixes, fmt=fmt, row_ranges=row_ranges, columns=column_range,
+                                        temporary=temporary)
         if fmt in ("iq2_xxs", "q8_0"):
             from b12x.quantization import block_codec
 
@@ -1197,7 +1392,7 @@ class DirectWeightLoader:
         plan = moe.plan_weights(source=moe.PackedSource(format=fmt),
             activation=moe.ActivationSpec(mode=mode, nonlinearity=activation, io_dtype=torch.bfloat16),
             geometry=moe.MoEGeometry(num_experts=len(prefixes), hidden_size=hidden_size, intermediate_size=local))
-        prepared = moe.prepare_weights(plan=plan, weights=moe.BlockQuantWeights(w1, w2, codec=fmt), allocate=persistent_empty)
+        prepared = prepare_experts_weights(plan=plan, weights=moe.BlockQuantWeights(w1, w2, codec=fmt), allocate=persistent_empty)
         _record_iq2_expert_provenance(prepared, prefixes=prefixes, sources=self._sources,
             projection_names=projection_names, weight_name='weight', first=first, last=last,
             hidden_size=hidden_size, local=local, codec=fmt)
@@ -1302,7 +1497,7 @@ class DirectWeightLoader:
         del up_gate, down, down_stage, source, packed, blocks
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
-        return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
 
@@ -1368,7 +1563,7 @@ class DirectWeightLoader:
                 self._copy(scales, scale[:, first // 32:last // 32] if is_down else scale[first:last])
         self._session.flush()
         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
-        return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
 
@@ -1405,7 +1600,7 @@ class DirectWeightLoader:
                     io_dtype=torch.bfloat16, rotation_dtype=torch.float16),
                 geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                     intermediate_size=last - first))
-            prepared = moe.prepare_weights(plan=plan, weights=weights, device=self.device,
+            prepared = prepare_experts_weights(plan=plan, weights=weights, device=self.device,
                 allocate=persistent_empty)
             direct_lut = lut_e4m3_direct_table(self.device, allocate=persistent_empty)
             record_numeric_tensor(direct_lut)
@@ -1628,7 +1823,7 @@ class DirectWeightLoader:
             w13_block_scales=swizzle_block_scale(s13, allocate=scale_allocate) if format == "nvfp4" else s13,
             w2_block_scales=swizzle_block_scale(s2, allocate=scale_allocate) if format == "nvfp4" else s2, **gains)
         del s13, s2, blocks
-        prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
+        prepared = prepare_experts_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
         source_metadata = _snapshot_fp4_sources(self._sources, tuple(
             f'{prefix}.{projection}.{name}'
             for prefix in prefixes for projection in projection_names
@@ -1696,6 +1891,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
+        shared_columns=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -1728,35 +1924,40 @@ class DirectWeightLoader:
                         scale_name=scale_name)
         if not any(encoded) and scale_compression is None:
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
-                                         projection_names=projection_names)
+                                         projection_names=projection_names, shared_columns=shared_columns)
         if any(encoded) and not all(encoded):
             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
         local, count = last - first, len(prefixes)
         key = count, hidden_size, local
         if key not in scale_scratch:
-            scale_scratch[key] = tuple(torch.empty(shape, dtype=torch.uint8, device=self.device)
-                for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)))
+            with retained_storage_context():
+                scale_scratch[key] = tuple(
+                    torch.empty(shape, dtype=torch.uint8, device=self.device)
+                    for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))
+                )
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
-                scale_scratch=scale_scratch[key])
+                scale_scratch=scale_scratch[key], shared_columns=shared_columns)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
             scale_scratch=scale_scratch[key], projection_names=(gate, up, down))
 
     def load_mxfp4_csf_experts(
-        self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
+        self, prefixes, *, hidden_size, intermediate_size, scale_scratch=None,
         intermediate_range=None, swiglu_limit=None,
         projection_names=("gate_proj", "up_proj", "down_proj"), scale_name="weight_scale",
         weight_name="weight", activation="silu", activation_mode="a8",
     ):
-        """Keep lossless MXFP4 scales compressed and expand into shared native scratch.
+        """Load MXFP4-CSF experts, keeping scales compressed or expanding once at load.
 
-        Gate and up weights use b12x's w31 source order. The caller may share
-        scale scratch between serialized expert layers, retaining both buffers
-        until every captured graph using those layers has drained. Activations
-        are quantized to MXFP8 (``a8``) or kept in BF16 (``a16``).
+        Gate and up weights use b12x's w31 source order. With ``scale_scratch``,
+        scales stay CSF-compressed and expand into caller-owned scratch on each
+        call (which serialized expert layers may share until every captured graph
+        drains). Without ``scale_scratch``, CSF scales expand once during loading
+        into native row-major E8M0 block scales. Activations are quantized to
+        MXFP8 (``a8``) or kept in BF16 (``a16``).
         """
         import torch
         from b12x.moe import fused_moe as moe
@@ -1769,20 +1970,27 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         shapes = ((count, hidden_size // 32, 2 * local),
                   (count, local // 32, hidden_size))
-        if len(scale_scratch) != 2:
-            raise ValueError("MXFP4-CSF experts require two caller-owned scale buffers")
-        for scratch, shape in zip(scale_scratch, shapes, strict=True):
-            if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
-                    or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
-                raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
+        if scale_scratch is not None:
+            if len(scale_scratch) != 2:
+                raise ValueError("MXFP4-CSF experts require two caller-owned scale buffers")
+            for scratch, shape in zip(scale_scratch, shapes, strict=True):
+                if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
+                        or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
+                    raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
         gate, up, down = projection_names
+        plan = moe.plan_weights(
+            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+            activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
+                                          swiglu_limit=swiglu_limit),
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
+        packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
-                                     packing=None, n64_repack=local % 128 == 64)[0]
+                                      packing=packing, n64_repack=local % 128 == 64)
         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                    packing=None, n64_repack=local % 128 == 64)[0]
-        w13 = (persistent_empty if reuse13 else torch.empty)(
+                                     packing=packing, n64_repack=local % 128 == 64)
+        w13 = (persistent_empty if reuse13[0] else torch.empty)(
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = (persistent_empty if reuse2 else torch.empty)(
+        w2 = (persistent_empty if reuse2[0] else torch.empty)(
             (count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
         for index, prefix in enumerate(prefixes):
             for projection, destination, rows, columns in (
@@ -1806,14 +2014,37 @@ class DirectWeightLoader:
             rows=hidden_size, columns=intermediate_size // 32, quantization="mxfp4", temporary=True,
             column_range=(first // 32, last // 32))
         self._session.flush()
-        plan = moe.plan_weights(
-            source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
-            activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
-                                          swiglu_limit=swiglu_limit),
-            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
-        prepared = moe.prepare_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
-            w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
-            w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
+        if scale_scratch is None:
+            from b12x.quantization import expand_source_scales, validate_csf_source as validate_source
+
+            native_shapes = ((count, 2 * local, hidden_size // 32), (count, hidden_size, local // 32))
+            expanded = []
+            for source, shape, reuse_scale in zip(
+                (scales13, scales2), native_shapes, (reuse13[1], reuse2[1]), strict=True,
+            ):
+                validate_source(source)
+                scale_allocate = persistent_empty if reuse_scale else torch.empty
+                out = scale_allocate(shape, dtype=torch.uint8, device=self.device)
+                expand_source_scales(source, out, swizzled=False)
+                expanded.append(out)
+            del scales13, scales2
+            ones13 = persistent_empty((count,), dtype=torch.float32, device=self.device)
+            ones13.fill_(1.0)
+            ones2 = persistent_empty((count,), dtype=torch.float32, device=self.device)
+            ones2.fill_(1.0)
+            packed = moe.PackedWeights(
+                w13=w13, w2=w2,
+                w13_block_scales=expanded[0], w2_block_scales=expanded[1],
+                w13_global_scales=ones13, w2_global_scales=ones2,
+            )
+            del expanded
+            prepared = prepare_experts_weights(plan=plan, weights=packed, allocate=persistent_empty)
+        else:
+            prepared = prepare_experts_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
+                w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
+                w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
+        # Checkpoint source scales are CSF planes rather than bare `{scale_name}` tensors, so
+        # scale-owner provenance is skipped even when expanded to native E8M0 at load time.
         _record_fp4_expert_owner_provenance(
             prepared, prefixes=prefixes, sources=self._sources,
             projection_names=(gate, up, down), weight_name=weight_name,
@@ -1938,9 +2169,9 @@ class DirectWeightLoader:
             immutable_input_scales=True,
         )
         if expand:
-            prepared = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
+            prepared = prepare_experts_weights(plan=plan, weights=packed, allocate=persistent_empty)
         else:
-            prepared = moe.prepare_weights(plan=plan, weights=moe.Nvfp4CsfWeights(
+            prepared = prepare_experts_weights(plan=plan, weights=moe.Nvfp4CsfWeights(
                 packed=packed, w13_scales=scales13, w2_scales=scales2), allocate=persistent_empty)
         _record_fp4_expert_owner_provenance(
             prepared, prefixes=prefixes, sources=self._sources,
@@ -2011,4 +2242,3 @@ def _aligned_range(selected, extent, alignment):
             or start % alignment or end % alignment):
         raise ValueError("weight partition must be aligned, nonempty and in range")
     return start, end
-

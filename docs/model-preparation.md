@@ -22,34 +22,59 @@ mechanics live in `NVIDIA/hyperflare-inference`:
 
 Synchronize the Python preparation and test environment from the repository root
 (`pyproject.toml` installs `ignition[prepare]`, `flare-heliopause`,
-`flashinfer-python`, `cuda-tile[tileiras]`, and PyTorch from `uv.lock`;
+`flashinfer-python`, `cuda-tile[tileiras]`, and exact-pinned PyTorch/CUDA wheels;
 `pyproject.toml` defines `test` and `api-test` extras, not a separate `prepare`
 extra):
 
 ```sh
-uv sync --locked --extra test
+uv sync --extra test
 ```
 
 `pyproject.toml` tracks `main` of `local-inference-lab/flashinfer` and
-`NVIDIA/hyperflare-inference`; `.github/workflows/track-flashinfer-main.yml`
-refreshes `uv.lock` every 15 minutes. To advance `uv.lock` manually:
+`NVIDIA/hyperflare-inference` while exact-pinning the primary PyPI and CUDA
+dependencies (`ignition[prepare]` pins PyTorch, Transformers, `cuda-python`,
+`cuda-tile`, and `nvidia-cutlass-dsl`; `[tool.uv].override-dependencies` pins
+Linux `nvidia-cublas`). `uv.lock` is gitignored rather than committed, so CI
+resolves upstream `main` directly on every run. To refresh an existing local
+`.venv` to the latest upstream `main`:
 
 ```sh
-uv lock --upgrade-package flashinfer-python
-uv lock --upgrade-package ignition --upgrade-package flare-heliopause
+python3 scripts/dev_env.py upgrade
+# Or selectively:
+python3 scripts/dev_env.py upgrade --flashinfer
+python3 scripts/dev_env.py upgrade --flare
 ```
 
-Both `NVIDIA/hyperflare-inference` packages must be upgraded together so `uv`
-advances their shared Git revision. For local co-development against sibling
-checkouts (without committing local paths):
+`scripts/dev_env.py upgrade --flare` always upgrades `ignition` and
+`flare-heliopause` together so `uv` advances their shared Git revision. For
+local co-development against sibling checkouts or worktrees (without modifying
+`pyproject.toml`):
 
 ```sh
-uv pip install --python .venv/bin/python --no-deps -e ../flashinfer
-uv pip install --python .venv/bin/python --no-deps ../flare/heliopause
-uv pip install --python .venv/bin/python --no-deps -e ../flare
+python3 scripts/dev_env.py link --flashinfer ../flashinfer --flare ../flare
+python3 scripts/dev_env.py status
 ```
 
-`uv sync --locked --extra test` restores the pinned Git dependencies.
+Pass `--qualification` to `scripts/dev_env.py link` to build `flare-heliopause`
+with `--features=qualification`. `python3 scripts/dev_env.py sync` (equivalent
+to `uv sync --extra test`) restores the Git dependencies from `pyproject.toml`
+(and any local gitignored `uv.lock`); use `scripts/dev_env.py upgrade` to
+advance them to the latest upstream `main`.
+
+For pull requests that require an unmerged `NVIDIA/hyperflare-inference` or
+`local-inference-lab/flashinfer` pull request, list each dependency on its own
+line in the PR body:
+
+```text
+Depends-On: NVIDIA/hyperflare-inference#123
+Depends-On: local-inference-lab/flashinfer#456
+```
+
+`python-cpu.yml` resolves each `Depends-On:` reference via
+`tools/depends_on.py`, overlays the upstream PR head on top of the synced
+environment for test execution, and fails the `depends-on-gate` check until
+every referenced PR is merged into upstream `main`.
+
 Standalone Python scripts invoking Torch or Triton outside `ignition` must call
 `ignition.runtime_patches.apply()` before compilation or CUDA initialization
 (requires PyTorch `2.14.1+cu132` and Triton `3.8.0`). Preparation requires a
@@ -124,8 +149,19 @@ alongside universal `ignition` flags (`--max-concurrency`,
   and `8` target rows). Configure lookahead with `--offload-predictor
   auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
   (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
-  available), and `--offload-extents-dir DIR`. Incompatible with
-  `--mixed-prefill`, `--row-shard-prefill`, and `--expert-scale-compression csf`.
+  available; on `deepseek41` multi-GPU TrellisMX exports `auto` selects
+  demand-only `none` while still loading published knapsack placement
+  priorities, whereas standard MXFP4 multi-GPU exports keep `learned` and
+  explicit `--offload-predictor none` performs no network fetch), and
+  `--offload-extents-dir DIR`. Incompatible with
+  `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
+  W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
+  `--enable-offload` by keeping compressed CSF scales resident in VRAM while
+  offloading 2-tensor FP4 expert slabs (incompatible with
+  `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
+  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs
+  rather than keeping compressed MXFP4 scales resident (pre-encoded `mxfp4_csf`
+  checkpoints cannot be packed into offload slabs).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
@@ -139,7 +175,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   where supported).
 - **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
   multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
-  `deepseek41`, `gemma4`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
+  `deepseek41`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
@@ -156,23 +192,23 @@ architecture, quirks, and qualification status):
 
 | Family doc | Recipe (`aliases`) | TP | Context (page) | Defaults (`conc / chunk / spec`) | Vision / LP / Bench | Key recipe-specific flags |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8` |
+| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
-| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
+| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`) | 1*, 2*, 3, 4*, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
-| [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--draft-projection-quantization`, `--no-context-parallel` |
+| [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--draft-projection-quantization`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi31` (`kimi-k3.1-pro`) | 8, 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dflash2`) | Y / Y / Y | `--enable-offload`, `--dcp-size`, `--row-shard-prefill`, `--online-mxfp8`, `--online-mxfp8-scope`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2` (`inkling-2-small-nvfp4`) | 4 | 1,048,576 (128) | 8 / 4096 / 7 packed (128, b=64) | Y / N / N | `--packed-prefill`, `--row-shard-prefill`, `--expert-scale-compression`, `--online-mxfp8`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`) | 1 | 1,048,576 (128) | 8 / 8192 / 7 packed (64, `dflash2`) | Y / N / N | `--packed-prefill`, `--expert-scale-compression`, `--online-mxfp8`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2_parallax` (`inkling-2-small-parallax`) | 1 | 1,048,576 (64) | 32 / 8192 / 7 packed (256, b=32) | Y / N / N | SM103 GB300 single-GPU Parallax (`--draft-head-quantization`, `--markov-head-quantization`) |
 | [Nemotron](models/nemotron.md) | `nemotron_h` (`nemotron-bolt-24gb`, `nemotron-3.5-super-vl-nvfp4`) | 1 (Bolt), 1–2 (Super VL) | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--no-stream-overlap`, `--native-dense-activations` |
-| [MiMo V2](models/mimo_v2.md) | `mimo_v2` (`mimo-v2.6-pro-mopd`, `mimo-v2.6-flash-rl`) | 2, 4, 8 (Pro); 2, 4 (Flash) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--native-dense-activations` |
+| [MiMo V2](models/mimo_v2.md) | `mimo_v2` (`mimo-v2.6-pro-mopd`, `mimo-v2.6-flash-mopd`, `mimo-v2.6-flash-rl`) | 2, 4, 8 (Pro); 2, 4 (Flash) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--native-dense-activations` |
 | [Step-5](models/step5.md) | `step5` (`step5-preview-nvfp4`) | 4, 8, 16 | 1,048,576 (128) | 32 / 4096 / 3 rect (128) | Y / Y / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [MiniMax M3](models/minimax_m3.md) | `minimax_m3` (`minimax-m3-1-flash`) | 4 | 1,048,576 (128) | 32 / 4096 / 5 packed (128, b=64) | Y / N / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations` |
-| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--packed-prefill`, `--mixed-prefill`, `--native-dense-activations` |
+| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
 
-`*` `deepseek41` TP2 requires `--enable-offload` (and explicit SM103 TP1 exists for SM103 preparation). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.
+`*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1); EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

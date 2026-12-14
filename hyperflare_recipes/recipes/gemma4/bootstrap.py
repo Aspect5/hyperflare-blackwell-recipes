@@ -4,7 +4,6 @@
 
 """Prepare a single- or multi-rank Gemma 4 text and Assistant MTP graph catalog."""
 
-import contextlib
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -22,6 +21,7 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.mixed_batch import (
     PreparedMixedBatch,
     PreparedMixedGeneration,
@@ -42,6 +42,7 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
+from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
@@ -59,7 +60,13 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    one_shot_all_reduce_tokens,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
@@ -95,7 +102,9 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     hub_cache: Path | None = None
-    draft_checkpoint: Path | None = None
+    draft_checkpoint: Path | str | None = None
+    draft_is_embedded: bool = False
+    draft_source: tuple[str, str] | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -156,6 +165,28 @@ class PreparationConfig(BasePreparationConfig):
     def decode_tokens(self):
         return max((b * w for b, w in self.speculative_shapes), default=request_capacity(self.max_active))
 
+    @property
+    def all_reduce_tokens(self) -> int:
+        packed_one_shot = max(
+            (packed for _, _, packed in self.packed_prefill_shapes if not _uses_prefill_dma("packed_prefill", packed)),
+            default=0,
+        )
+        mixed_one_shot = max(
+            (
+                mixed_token_capacity(b, w, p)
+                for _, b, w, p in self.mixed_shapes
+                if not _uses_prefill_dma("mixed", mixed_token_capacity(b, w, p), width=w)
+            ),
+            default=0,
+        )
+        return one_shot_all_reduce_tokens(
+            decode_tokens=max(self.decode_tokens, request_capacity(self.max_active)),
+            prefill_capacities=prefill_capacities(self.prefill_chunk_size),
+            dma_threshold=DMA_PREFILL_TOKENS,
+            prompt_logprobs=self.prompt_logprobs,
+            extra_tokens=max(packed_one_shot, mixed_one_shot),
+        )
+
     def __post_init__(self):
         if not isinstance(self.parameters, Gemma4Parameters):
             raise TypeError("Gemma 4 PreparationConfig requires Gemma4Parameters")
@@ -207,10 +238,101 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width in self.speculative_shapes), default=1)
 
 
+def _uses_prefill_dma(kind: str, tokens: int, *, width: int = 1) -> bool:
+    """Return True when a Gemma 4 graph routes its all-reduce through the single-host prefill DMA runtime."""
+    return tokens >= DMA_PREFILL_TOKENS and (
+        kind in ("prefill", "packed_prefill") or (kind == "mixed" and width == 1)
+    )
+
+
+def _graph_all_reduce_runtime(
+    *,
+    kind: str,
+    tokens: int,
+    collective,
+    prefill_collective,
+    width: int = 1,
+):
+    """Select the all-reduce runtime for a Gemma 4 graph from its kind, width, and token count."""
+    return prefill_collective if _uses_prefill_dma(kind, tokens, width=width) else collective
+
+
+def _collective_runtimes(
+    config: PreparationConfig,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    hidden: int,
+    local_vocab: int,
+    world_size: int,
+    sample_rows: int,
+):
+    """Allocate rank collectives, sizing single-host one-shot channels from actual callers."""
+    if group is None:
+        return None, None, None
+    decode_tokens = config.decode_tokens
+    tokens = max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens)
+    if coordinator is not None and coordinator.spans_hosts:
+        gather_bytes = sample_rows * local_vocab * 2
+        runtime = create_roce_runtime(
+            group,
+            device,
+            max_tokens=decode_tokens,
+            pipe_tokens=tokens,
+            hidden_size=hidden,
+            gather_bytes=gather_bytes,
+            ring=config.roce_ring,
+            ring_open=config.roce_chain,
+            core_storage=core_storage,
+        )
+        return runtime, runtime, runtime
+    ipc = None if core_storage is None else core_storage.peer_storage
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=config.all_reduce_tokens,
+        hidden_size=hidden,
+        ipc=ipc,
+    )
+    dma_candidates = (
+        ("prefill", config.prefill_chunk_size, 1),
+        ("packed_prefill", config.packed_prefill_max_tokens, 1),
+        *(("mixed", mixed_token_capacity(b, w, p), w) for _, b, w, p in config.mixed_shapes),
+    )
+    dma_tokens = max(
+        (graph_tokens for kind, graph_tokens, width in dma_candidates if _uses_prefill_dma(kind, graph_tokens, width=width)),
+        default=0,
+    )
+    prefill_collective = (
+        create_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=dma_tokens,
+            hidden_size=hidden,
+            ipc=ipc,
+        )
+        if dma_tokens > 0
+        else collective
+    )
+    vocabulary_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=local_vocab * world_size,
+        ipc=ipc,
+    )
+    return collective, prefill_collective, vocabulary_collective
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
     from .recipe import RECIPE
+
+    if config.packed_prefill or config.mixed_prefill:
+        raise ValueError("Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill")
 
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
@@ -221,28 +343,38 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient())
-    draft_checkpoint = config.draft_checkpoint
-    if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
-        from huggingface_hub import snapshot_download
-        from .config import ASSISTANT_REPOSITORIES, ModelConfig
-
-        repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
-        draft_checkpoint = snapshot_download(
-            repo,
-            revision=rev,
-            cache_dir=config.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
+    draft_checkpoint = None
+    if config.draft_checkpoint is not None:
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            resolve_draft_snapshot,
         )
-    weights = ModelWeights.load(
-        manifest,
-        device,
-        shard=shard,
-        progress=progress,
-        draft_checkpoint=draft_checkpoint,
-    )
+        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
+
+        if config.draft_source is not None:
+            repo, rev = config.draft_source
+        else:
+            repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
+        draft_checkpoint = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=repo,
+            revision=rev,
+            rank=rank,
+            hosts=config.hosts,
+            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
+        ).resolve()
+    transient_weights = transient_storage_context(core_storage)
+    with transient_weights:
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_checkpoint=draft_checkpoint,
+        )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -293,39 +425,18 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
-        collective = prefill_collective = vocabulary_collective = None
         local_vocab = weights.config.vocabulary_partition(shard)[2]
-        if coordinator is not None and coordinator.spans_hosts:
-            gather_bytes = sample_rows * local_vocab * 2
-            collective = prefill_collective = vocabulary_collective = create_roce_runtime(
-                group,
-                device,
-                max_tokens=decode_tokens,
-                pipe_tokens=tokens,
-                hidden_size=weights.config.hidden,
-                gather_bytes=gather_bytes,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-                core_storage=core_storage,
-            )
-        elif group is not None:
-            collective = create_all_reduce_runtime(
-                group, device, max_tokens=tokens, hidden_size=weights.config.hidden, ipc=ipc
-            )
-            prefill_collective = create_dma_all_reduce_runtime(
-                group,
-                device,
-                max_tokens=max(config.prefill_chunk_size, config.mixed_max_tokens),
-                hidden_size=weights.config.hidden,
-                ipc=ipc,
-            )
-            vocabulary_collective = create_all_gather_runtime(
-                group,
-                device,
-                max_rows=sample_rows,
-                columns=local_vocab * shard.world_size,
-                ipc=ipc,
-            )
+        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
+            config,
+            group,
+            device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            hidden=weights.config.hidden,
+            local_vocab=local_vocab,
+            world_size=shard.world_size,
+            sample_rows=sample_rows,
+        )
         collectives = {
             "runtime": collective,
             "vocabulary_runtime": vocabulary_collective,
@@ -339,6 +450,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     "draft": weights.config.draft.text if drafting else None,
                     "headers": [s.header_sha256 for s in manifest.shards],
                     "world_size": shard.world_size,
+                    "sliding_storage": "circular",
                     "contract": "gemma4.graph-inputs.v1",
                 },
                 sort_keys=True,
@@ -460,7 +572,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                            runtime=_graph_all_reduce_runtime(kind=mode, tokens=capacity, collective=collective, prefill_collective=prefill_collective),
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
                             session=session,
@@ -519,7 +631,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="prefill",
                     scoring=None,
-                    runtime=prefill_collective if packed_tokens >= 1024 else collective,
+                    runtime=_graph_all_reduce_runtime(kind="packed_prefill", tokens=packed_tokens, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
@@ -595,7 +707,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="extend",
                     scoring=None,
-                    runtime=prefill_collective if mixed_tokens >= 1024 else collective,
+                    runtime=_graph_all_reduce_runtime(kind="mixed", tokens=mixed_tokens, width=1, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
@@ -699,7 +811,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     del m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = transient_storage_context(core_storage)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     examples.clear()
     if speculation is not None:
@@ -740,10 +853,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     if group is not None:
         torch.distributed.barrier(group=group)
     assets = {
-        "tokenizer": {
-            "path": str(snapshot / "tokenizer.json"),
-            "sha256": hashlib.sha256((snapshot / "tokenizer.json").read_bytes()).hexdigest(),
-        },
+        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
         "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
     }
     raw_eos = []

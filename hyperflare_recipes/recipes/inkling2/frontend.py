@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 from hyperflare_recipes.components.image_specs import INKLING2_IMAGE_SPEC
-from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
 from ignition.declaration import SamplingDefaults
 
@@ -40,6 +40,8 @@ CONTROL_TOKENS = (
 
 def frontend(vision=True):
     """TMLv0 output frames; with ``vision``, padded-grid image preparation with a class-token layout."""
+    from ignition.preparation import contract as c
+
     result = c.frontend(tools=p.TML_JSON, assistant_marker="<|message_model|>",
         message_end_markers=["<|end_message|>", END_OF_TURN], prefix_boundary=c.prefix_boundary(["system"]),
         rejected_tokens=() if vision else (IMAGE_TOKEN_ID,),
@@ -50,7 +52,11 @@ def frontend(vision=True):
     return result
 
 
-FRONTEND = frontend()
+def __getattr__(name):
+    # Contract construction imports torch. Recipe discovery only needs the sampling defaults.
+    if name == "FRONTEND":
+        return globals().setdefault(name, frontend())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def prepare(snapshot, vision=True):
@@ -80,4 +86,4 @@ def prepare(snapshot, vision=True):
 
 
 def runtime_assets(snapshot):
-    return {"tokenizer": {"path": str(Path(snapshot) / "tokenizer.json")}}
+    return {"tokenizer": verified_file_asset(Path(snapshot) / "tokenizer.json")}

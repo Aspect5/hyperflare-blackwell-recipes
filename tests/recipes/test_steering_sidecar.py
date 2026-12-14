@@ -297,7 +297,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             def __init__(self, out: torch.Tensor) -> None:
                 self._out = out
 
-            def start(self, x, *, dependencies=(), copy_input=False):
+            def start(self, x, *, dependencies=(), copy_input=False, anchors=()):
                 return SimpleNamespace(output=self._out)
 
             def finish(self, pending, dep):
@@ -630,7 +630,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         project_subspace_steering(
             torch.zeros((2, DS_HIDDEN), dtype=torch.bfloat16),
             layer.direction.to("meta"),
-            layer.alpha,
+            layer.alpha_tensor,
             torch.zeros((2, 1), dtype=torch.float32),
         )
 
@@ -641,14 +641,14 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
 
     pre_sum_fp32 = sum(
         project_subspace_steering(
-            p.float(), layer.direction, layer.alpha, scales, gain_delta=layer.attention_gain_delta
+            p.float(), layer.direction, layer.alpha_tensor, scales, gain_delta=layer.attention_gain_delta
         )
         for p in partials
     )
     post_sum_fp32 = project_subspace_steering(
         sum(p.float() for p in partials),
         layer.direction,
-        layer.alpha,
+        layer.alpha_tensor,
         scales,
         gain_delta=layer.attention_gain_delta,
     )
@@ -704,12 +704,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         post=None,
         attention_hc=SimpleNamespace(
             post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
-            start_sinkhorn=lambda r, dep: "attn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "ffn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "ffn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
@@ -736,12 +736,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         concurrent_shared=None,
         post=None,
         attention_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "attn_tok_1",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_1",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep, *extra: SimpleNamespace(pre_out=None),
+            start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
@@ -778,31 +778,37 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
     from hyperflare_recipes.components.steering import _project_subspace_steering_kernel
 
     target = GPUTarget("cuda", 120, 32)
-    base_sig = {
+    signature = {
         "InPtr": "*bf16",
         "OutPtr": "*bf16",
         "BasisPtr": "*fp32",
         "GainPtr": "*fp32",
         "ScalePtr": "*fp32",
-        "strength": "fp64",  # Verify FP64 scalar input under torch.compile casts cleanly to FP32
+        "StrengthPtr": "*fp32",
+        "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "scale_row_stride": "i32",
     }
-    for hidden, rank, has_strength, has_gain in (
-        (5120, 1, True, True),
-        (5120, 1, True, False),
-        (5120, 1, False, True),
-        (2560, 2, True, False),
+    for hidden, rank, has_strength, has_gain, tensor_strength in (
+        (5120, 1, True, True, True),
+        (5120, 1, True, False, True),
+        (5120, 1, True, True, False),
+        (5120, 1, True, False, False),
+        (5120, 1, False, True, False),
+        (2560, 2, True, False, False),
+        (4096, 1, True, False, False),
+        (4096, 2, True, False, False),
     ):
         src = ASTSource(
             fn=_project_subspace_steering_kernel,
-            signature=base_sig,
+            signature=signature,
             constexprs={
                 "HIDDEN": hidden,
                 "RANK": rank,
                 "HAS_STRENGTH": has_strength,
+                "STRENGTH_IS_TENSOR": tensor_strength,
                 "HAS_GAIN": has_gain,
                 "BLOCK_D": 1024,
             },
@@ -847,6 +853,10 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         with monkeypatch.context() as mp:
             mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
             out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+            if rank == 1 and strength != 0.0:
+                alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
+                bound = project_subspace_steering(x, basis, alpha, scales, gain_delta=gain)
+                assert torch.equal(bound.view(torch.uint16), out_triton.view(torch.uint16))
         zero_rows = (scales[:, 0] == 0.0)
         nz_rows = ~zero_rows
         assert torch.equal(out_triton[zero_rows].view(torch.uint16), x[zero_rows].view(torch.uint16))
@@ -1360,7 +1370,7 @@ def _make_qwen38_decoder_stub(
             self.rows_out = rows_out
             self.slice_indices = slice_indices
 
-        def start(self, x, *, dependencies=()):
+        def start(self, x, *, dependencies=(), anchors=()):
             return x
 
         def finish(self, pending, dep, *, dependencies=()):

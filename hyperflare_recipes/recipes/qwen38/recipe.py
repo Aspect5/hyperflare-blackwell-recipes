@@ -38,6 +38,7 @@ from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
+    mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
@@ -59,11 +60,30 @@ _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
+# Fixed VisionInputs upload buffers (16,384 patches), per-slot 16,384-vector BF16 feature arenas,
+# and replicated model.visual.* tower weights per rank.
+_VISION_INPUT_BYTES = 101_711_900
+_VISION_FEATURES = 16_384
+_VISION_TOWER_BYTES_QWEN38 = 326_652_352
+_VISION_TOWER_BYTES_QWEN4_35B = 325_324_224
 
 
-def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
+def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS,
+           vision_width=QWEN38_GEOMETRY.vision_out_hidden_size,
+           vision_tower_bytes=_VISION_TOWER_BYTES_QWEN38, world_size=1):
     layers = target_layers + int(speculating)
-    return RankCosts(state_row_bytes, layers * page_layer_bytes, graph_bytes)
+    slot_bytes = _VISION_FEATURES * vision_width * 2
+    base_graph_bytes = graph_bytes - (_VISION_INPUT_BYTES + 4 * slot_bytes)
+    # Checkpoint.device_bytes // world_size covers one shard of model.visual.*;
+    # add the replicated remainder here so TP>1 vision plans budget the full per-rank vision tower.
+    replicated_tower_remainder = vision_tower_bytes - (vision_tower_bytes // world_size)
+    return RankCosts(
+        state_row_bytes,
+        layers * page_layer_bytes,
+        base_graph_bytes,
+        vision_bytes=_VISION_INPUT_BYTES + replicated_tower_remainder,
+        vision_slot_bytes=slot_bytes,
+    )
 
 
 def _geometry_for_context(context: ParameterContext):
@@ -73,12 +93,45 @@ def _geometry_for_context(context: ParameterContext):
     return QWEN38_GEOMETRY
 
 
+def _target_head_mxfp8_savings(geometry) -> int:
+    bf16_bytes = geometry.vocab_size * geometry.hidden_size * 2
+    return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
+
+
 @dataclass(frozen=True)
 class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
 
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
+    mxfp8_lm_head: bool = False
+
+
+@dataclass(frozen=True)
+class _RectangularOffloadSpeculation(SpeculationParameters):
+    @property
+    def widths(self) -> tuple[int, ...]:
+        # The rectangular Qwen catalog retains every prefix width that fits the token cap.
+        return tuple(range(1, self.draft_tokens + 2))
+
+
+@dataclass(frozen=True)
+class _QwenOffloadParameters(TieredMoeOffloadParameters):
+    def adjust_resolved(self, root, context):
+        resolved = super().adjust_resolved(root, context)
+        spec = resolved.speculation
+        if (not self.enabled or (context.command == "export" and not self.offload_only)
+                or spec is None or not spec.packed_verification or not spec.draft_tokens
+                or spec.graph_budget is not None
+                or not 1 <= resolved.max_concurrency <= resolved.max_concurrency_limit):
+            return resolved
+        # Planning fills an omitted packed budget from the resident declaration. Pass the
+        # selected deployment catalog instead, including the canonical budget at larger batches.
+        if resolved.packed_verification:
+            spec = replace(spec, graph_budget=spec.effective_graph_budget(resolved.max_concurrency))
+        else:
+            spec = _RectangularOffloadSpeculation(**({f.name: getattr(spec, f.name) for f in fields(spec) if f.init} | {"packed_verification": False}))
+        return replace(resolved, speculation=spec)
 
 
 @dataclass(frozen=True)
@@ -88,11 +141,16 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        requires_speculation=True,
+        default_scope="draft",
+        supported_scopes=("all", "draft"),
+        inherit_draft_body_scopes=("all", "draft"),
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
-    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+    tiered_moe_offload: TieredMoeOffloadParameters = _QwenOffloadParameters(
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
     )
@@ -137,6 +195,24 @@ class Qwen38Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    target_head_quantization: str | None = param(
+        None,
+        flag="--target-head-quantization",
+        group="advanced options",
+        choices=("mxfp8",),
+        manifest_key="target_head_quantization",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="store the target vocabulary head as MXFP8 while loading instead of BF16",
+        status_label=lambda v: f"target head {v.upper()}" if v else None,
+    )
+
+    @property
+    def packed_verification(self) -> bool:
+        spec = self.speculation
+        return bool(spec and spec.packed_verification and not (
+            self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
+        ))
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -157,8 +233,10 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.uses_shared_extents:
-                raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
+            if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
+                raise UsageError(
+                    "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
+                )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -183,6 +261,24 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        if (
+            self.draft_quantization.draft_head_quantization is not None
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mxfp8_lm_head
+        ):
+            raise UsageError(
+                "--draft-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "this checkpoint's lm_head is already MXFP8"
+            )
+        if (
+            self.target_head_quantization is not None
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mxfp8_lm_head
+        ):
+            raise UsageError(
+                "--target-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "this checkpoint's lm_head is already MXFP8"
+            )
         if self.mtp_expert_quantization is not None and (
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
@@ -191,16 +287,53 @@ class Qwen38Parameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
+        g = _geometry_for_context(context)
+        if (
+            self.expert_scale_compression.encoding is not None
+            and self.tiered_moe_offload.enabled
+            and (self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export")
+            and context.world_size
+        ):
+            # Resident CSF scales stay in VRAM while only 2-tensor FP4 payloads offload.
+            weights_bytes += g.routed_expert_scale_bytes // context.world_size
         if (
             self.mtp_expert_quantization == "nvfp4"
             and isinstance(checkpoint, Qwen38Checkpoint)
             and checkpoint.bf16_mtp_experts
             and context.world_size
         ):
-            g = _geometry_for_context(context)
             bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
             nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
             weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        if g.num_experts % 16 == 0:
+            # Permanent 15-row BF16 router_and_gate alignment pad per layer and rank
+            # (3,686,400 B for Qwen3.8; 2,457,600 B for Qwen4-35B), always loaded
+            # independently of --online-mxfp8.
+            weights_bytes += g.num_hidden_layers * 15 * g.hidden_size * 2
+        if (
+            (
+                self.target_head_quantization == "mxfp8"
+                or (self.online_mxfp8.enabled and self.online_mxfp8.effective_scope == "all")
+            )
+            and not (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.mxfp8_lm_head)
+            and context.world_size
+        ):
+            # BF16 -> MXFP8 savings (2 B -> 17/16 B, saving 15/16 B/elem) on sharded lm_head.
+            # Under --online-mxfp8 --online-mxfp8-scope all, projections that may already be
+            # pre-quantized in checkpoints (in_proj_ba, indexer.index_qk_proj, shared_expert)
+            # are not subtracted here so pre-quantized checkpoints are never underestimated.
+            weights_bytes = max(1, weights_bytes - _target_head_mxfp8_savings(g) // context.world_size)
+        if (
+            context.world_size
+            and self.vision is not None
+            and self.vision.effective_image_concurrency(self.max_concurrency) == 0
+        ):
+            vision_tower = (
+                _VISION_TOWER_BYTES_QWEN4_35B
+                if g is QWEN4_35B_GEOMETRY
+                else _VISION_TOWER_BYTES_QWEN38
+            )
+            weights_bytes = max(1, weights_bytes - vision_tower // context.world_size)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
@@ -252,7 +385,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag=geometry.name, hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag=geometry.name,
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
@@ -326,10 +462,15 @@ def inspect_replacement(metadata, replacement):
         and bool(qlayers)
         and "mtp.layers.0.mlp.experts" not in qlayers
     )
+    lm_head_entry = qlayers.get("lm_head")
+    mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
-        if ple_fp8 or not is_csf:
+        if ple_fp8 or not is_csf or mxfp8_lm_head:
             ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
             values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
+        if mxfp8_lm_head:
+            # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
+            values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
         if not is_csf:
             values["expansion_bytes"] = 0
         if is_csf:
@@ -347,12 +488,13 @@ def inspect_replacement(metadata, replacement):
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts:
+    if values == original and not bf16_mtp_experts and not mxfp8_lm_head:
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
+        mxfp8_lm_head=mxfp8_lm_head,
     )
 
 
@@ -399,29 +541,30 @@ RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=128,
             packed_verification=True,
+            graph_budget=64,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),
     verification_rows=0,
     ranks=MappingProxyType({
-        1: _costs(122_014_720, 69_632, _GRAPH_BYTES[1], speculating=True),
-        2: _costs(61_246_464, 36_864, _GRAPH_BYTES[2], speculating=True),
-        4: _costs(31_091_712, 36_864, _GRAPH_BYTES[4], speculating=True),
+        1: _costs(122_014_720, 69_632, _GRAPH_BYTES[1], speculating=True, world_size=1),
+        2: _costs(61_246_464, 36_864, _GRAPH_BYTES[2], speculating=True, world_size=2),
+        4: _costs(31_091_712, 36_864, _GRAPH_BYTES[4], speculating=True, world_size=4),
     }),
     plain_ranks=MappingProxyType({
-        1: _costs(116_505_344, 69_632, _GRAPH_BYTES[1], speculating=False),
-        2: _costs(58_383_104, 36_864, _GRAPH_BYTES[2], speculating=False),
-        4: _costs(29_518_592, 36_864, _GRAPH_BYTES[4], speculating=False),
+        1: _costs(116_505_344, 69_632, _GRAPH_BYTES[1], speculating=False, world_size=1),
+        2: _costs(58_383_104, 36_864, _GRAPH_BYTES[2], speculating=False, world_size=2),
+        4: _costs(29_518_592, 36_864, _GRAPH_BYTES[4], speculating=False, world_size=4),
     }),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
-            1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False),
-            2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False),
-            4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False),
+            1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False, world_size=1),
+            2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False, world_size=2),
+            4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False, world_size=4),
         }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
@@ -463,32 +606,51 @@ QWEN4_35B_RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=128,
             packed_verification=True,
+            graph_budget=64,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
-        tiered_moe_offload=TieredMoeOffloadParameters(
+        tiered_moe_offload=_QwenOffloadParameters(
             offloaded_expert_bytes=18_119_393_280,
         ),
     ),
     verification_rows=0,
     ranks=MappingProxyType({
-        1: _costs(69_005_312, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=True, target_layers=10),
-        2: _costs(34_697_216, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=True, target_layers=10),
-        4: _costs(17_739_776, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=True, target_layers=10),
+        1: _costs(69_005_312, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+        2: _costs(34_697_216, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+        4: _costs(17_739_776, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=True, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
     }),
     plain_ranks=MappingProxyType({
-        1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10),
-        2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10),
-        4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
+        1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+        2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+        4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10,
+                  vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                  vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
     }),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
-            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
-            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),
-            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10),
+            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=1),
+            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=2),
+            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10,
+                      vision_width=QWEN4_35B_GEOMETRY.vision_out_hidden_size,
+                      vision_tower_bytes=_VISION_TOWER_BYTES_QWEN4_35B, world_size=4),
         }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
