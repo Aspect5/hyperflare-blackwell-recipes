@@ -2658,6 +2658,9 @@ def test_mhc_emit_mxfp8_public_only_cudagraph_cuda():
         norm=torch.ones((hidden,), dtype=torch.bfloat16, device=device),
     )
     scratch = mhc.MHCScratch.allocate(rows, hidden, device)
+    pre_mix = torch.zeros((rows, 4), dtype=torch.float32, device=device)
+    pre_mix[:, 0] = 1.0
+    pre_out = torch.empty_like(pre_mix)
 
     arena = ScratchArena(device, overlap=True)
     with RecordedPreparationSession(
@@ -2680,6 +2683,8 @@ def test_mhc_emit_mxfp8_public_only_cudagraph_cuda():
             hc_eps=1e-6,
             sinkhorn_iters=20,
             norm_eps=1e-6,
+            pre_mix=pre_mix,
+            pre_out=pre_out,
             emit_mxfp8=True,
             write_bf16=True,
             mxfp8_min_amax=1e-4,
@@ -2687,19 +2692,26 @@ def test_mhc_emit_mxfp8_public_only_cudagraph_cuda():
         session.tune(show_progress=False)
 
         residual_ref = residual.clone()
-        _, _, _, bf16_ref, fp8_ref, sc_ref = op.run_with_mxfp8(residual_ref)
+        pre_out_ref = torch.empty_like(pre_mix)
+        _, _, _, bf16_ref, fp8_ref, sc_ref = op.run_with_mxfp8(
+            residual_ref, pre_mix=pre_mix, pre_out=pre_out_ref
+        )
         torch.cuda.synchronize()
         assert fp8_ref.dtype == torch.float8_e4m3fn
         assert sc_ref.dtype == torch.uint8
 
         residual_g = residual.clone()
+        pre_out_g = torch.empty_like(pre_mix)
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):
-            _, _, _, bf16_g, fp8_g, sc_g = op.run_with_mxfp8(residual_g)
+            _, _, _, bf16_g, fp8_g, sc_g = op.run_with_mxfp8(
+                residual_g, pre_mix=pre_mix, pre_out=pre_out_g
+            )
         try:
             residual_g.copy_(residual)
             graph.replay()
             torch.cuda.synchronize()
+            assert torch.equal(pre_out_g, pre_out_ref)
             assert torch.equal(bf16_g, bf16_ref)
             assert torch.equal(fp8_g.view(torch.uint8), fp8_ref.view(torch.uint8))
             assert torch.equal(sc_g, sc_ref)
