@@ -649,3 +649,11 @@
     execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
     MTP serving are qualified; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
+
+[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
+    4B/9B dense replacement checkpoints) `ignition export` and native
+    `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
+    `--online-mxfp8` text+vision export and serving, including default autotune
+    effort and local replacement inspection, are qualified). Close when SM121
+    and SM103 pass numerical parity and serving checks and
+    `docs/models/qwen38.md` records the result.
