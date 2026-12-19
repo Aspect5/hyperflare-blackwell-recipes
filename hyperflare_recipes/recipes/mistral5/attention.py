@@ -955,6 +955,15 @@ class PreparedDSAIndexer:
         metadata: SparseMQAMetadata | None = None,
     ) -> torch.Tensor:
         meta = self.metadata if metadata is None else metadata
+        if self._use_grouped_request_ids and (
+            meta.shared_page_table
+            or int(meta.page_table.shape[1]) != int(self.metadata.page_table.shape[1])
+        ):
+            raise ValueError(
+                "Grouped PreparedDSAIndexer metadata override requires an unshared page_table "
+                f"of width {int(self.metadata.page_table.shape[1])}, got "
+                f"shared_page_table={meta.shared_page_table} and width {int(meta.page_table.shape[1])}"
+            )
         if self._functional_mode:
             if self._fuse_q_mxfp8:
                 q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, source.device)
