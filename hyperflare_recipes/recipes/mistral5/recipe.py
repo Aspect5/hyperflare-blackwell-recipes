@@ -23,6 +23,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -85,6 +86,7 @@ def _rank_costs(world_size: int, state_row_bytes: int, page_bytes: int) -> RankC
         graph_bytes=_GRAPH_BYTES,
         vision_bytes=_vision_bytes(world_size),
         vision_slot_bytes=_VISION_SLOT_BYTES,
+        page_tokens=64 * world_size if world_size > 1 else None,
     )
 
 
@@ -140,6 +142,7 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    context_parallel: ContextParallelParameters = ContextParallelParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_head_help_extra=(
@@ -254,7 +257,7 @@ RECIPE = Recipe(
     ),
     parameters=Mistral5Parameters(
         max_concurrency=8,
-        max_concurrency_limit=16,
+        max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(
             draft_tokens=3,
