@@ -1635,9 +1635,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
-    import inspect
     from hyperflare_recipes.components.speculation import SpeculativeRngState
-    from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
     from ignition.preparation.tensor_metadata import record_numeric_tensor
     from .reference_cache import ReferenceCacheLayout, ReferenceCacheStorage, ReferenceCacheTransaction
     from .reference_engram import ReferenceEngramHistory
@@ -1960,8 +1958,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         # Prefill cold-expert staging forks large staging planes onto auxiliary
         # streams; disabling Inductor peak-memory reordering keeps the fork ahead
         # of smaller main-stream work while retaining storage reuse.
-        compile_options = ({**_COMPILE_OPTIONS, "reorder_for_peak_memory": False}
-                           if expert_stagers else None)
+        from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
+        compile_options = pdl_compile_options(
+            device,
+            {"reorder_for_peak_memory": False} if expert_stagers else None,
+        )
         # DeepGEMM lazily allocates per-stream barrier/workspace tensors on first use and
         # asserts CaptureStatus::None. Because capture_forwards warms on a separate stream,
         # seed the capture stream once here in persistent storage before graph capture.
@@ -2040,15 +2042,12 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
              _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
         torch.cuda.empty_cache()
         release_dynamic_regions()
-        capture_kwargs = {}
-        if "compile_options" in inspect.signature(capture_forwards).parameters:
-            capture_kwargs["compile_options"] = compile_options
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"),
-            **capture_kwargs)
+            compile_options=compile_options,
+            compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "speculative", "vision"))
         persistent_worker = None
         if experts.mover is not None:
             persistent_worker = experts.mover.capture_worker_graph(
@@ -3530,11 +3529,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     _gc.collect()
                     torch.cuda.empty_cache()
         capture_collectives = _capture_collective_target(collective, prefill_collective)
+        from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+
         with compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
                 materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
+                compile_options=pdl_compile_options(device),
                 compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
             for g_name, graph in graphs.items():
