@@ -820,3 +820,11 @@
     comparisons on discrete SM120 and SM103 GPUs and reduced-SM / Green Context
     SM121 partitions. Close once Inkling 2 exported-core serving and
     SM120/SM103 CUDA runs pass.
+
+[ ] Qualify SM-relative Stage 1 chunk scheduling in
+    `hyperflare_recipes/components/shortlist_topk.py` under live CUDA Green
+    Context partitions (`active_sms < physical_sms`), on discrete SM120 and
+    SM103 hardware, under multi-GPU TP2/TP4 shortlist packing, and through
+    exported-core `ignition export` + live `flare run` serving for DFlash2,
+    Tether, and Nemotron-H LiteTree/DFlash recipes. Close once live Green
+    Context, SM103/SM120, multi-GPU TP, and exported-core checks pass.
