@@ -852,3 +852,14 @@
     verified on 48-SM GB10 SM121). Close once SM120/SM103 hardware parity and
     end-to-end exported-core serving checks pass under `--autotune-effort off`
     and `--autotune-effort default`.
+
+[ ] Qualify preparation-time `nemotron_h` projection overlap tuning
+    (`hyperflare_recipes/recipes/nemotron_h/overlap_tuning.py`, `mamba.py`,
+    and `dflash.py`) through Layer-3 `ignition export` and live
+    `flare run CORE` on a split-input Nemotron-H / separately-scaled LiLiCorr
+    checkpoint (e.g. `nemotron-3.5-super-vl-nvfp4`, matching
+    `--autotune-effort off` vs `--autotune-effort default`), and run
+    `tests/recipes/nemotron_h/test_overlap_tuning_cuda.py` plus interleaved
+    cold-L2 A/B/B/A benchmarks on discrete SM120, SM103, and reduced-SM /
+    CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
+    serving and cross-architecture CUDA runs pass.
