@@ -2134,6 +2134,7 @@ class DirectWeightLoader:
             slot_bytes = fp4_down_staging_bytes(hidden_size, intermediate_size, group)
             if -(-count // shared.world) * slot_bytes > shared.capacity:
                 raise ValueError("shared column staging cannot hold this rank's down projections")
+        part_targets = ()
         for index, prefix in enumerate(prefixes):
             scales = {}
             part_targets = (
@@ -2224,6 +2225,7 @@ class DirectWeightLoader:
             self._copy(target, values)
             device_scales.append(target)
         self._session.flush()
+        del part_targets
         if place_weights is not None:
             w13 = place_weights("w13", w13)
             w2 = place_weights("w2", w2)

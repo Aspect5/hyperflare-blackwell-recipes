@@ -656,9 +656,24 @@ class PreparedRoutedExperts:
             invocation_entries["a4_prefill_terms"] = a4_prefill_terms
         if self.prequant_mxfp8_tuning:
             invocation_entries["prequant_mxfp8"] = True
+        from ignition.preparation.persistent import active_core_storage
+
+        storage = active_core_storage()
+        host_regions = () if storage is None else getattr(storage, "host_regions", ())
+        host_mapped_weights = bool(
+            host_regions
+            and any(
+                r.address <= t.data_ptr() < r.address + r.extent
+                for r in host_regions
+                for t in (getattr(experts, "w1_fp4", None), getattr(experts, "w2_fp4", None))
+                if isinstance(t, torch.Tensor)
+            )
+        )
+        if host_mapped_weights:
+            invocation_entries["host_mapped_weights"] = True
         invocation = (
             scale_invocation
-            if a4_prefill_terms is None and not self.prequant_mxfp8_tuning
+            if a4_prefill_terms is None and not self.prequant_mxfp8_tuning and not host_mapped_weights
             else FrozenMapping(invocation_entries)
         )
         self.p8_reserve_sms_active = bool(is_p8 and reserve_sms > 0 and _b12x_p8_supports_reserve_sms())

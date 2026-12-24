@@ -2858,6 +2858,12 @@ def _prepare_rank_impl(
         or policy is None or policy.memory.draft_expert_host_layers != mapped_layers
     ):
         raise ValueError("mapped draft experts require one SM120 TrellisMX offload rank with DSpark")
+    miss_slots = config.parameters.offload_miss_slots
+    if miss_slots is not None and (
+        tmx_source is None or not offload_params.enabled or not offload_params.offload_only
+        or lcm_shards not in (None, 1) or shard.world_size != 1
+    ):
+        raise ValueError("--offload-miss-slots requires one TrellisMX offload-only rank")
     if tmx_source is not None and offload_params.enabled:
         offload_params = replace(
             offload_params,
@@ -3326,11 +3332,13 @@ def _prepare_rank_impl(
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if mapped_layers:
             identity_payload["draft_expert_host_layers"] = mapped_layers
+        if config.parameters.offload_miss_slots not in (None, 128):
+            identity_payload["offload_miss_slots"] = config.parameters.offload_miss_slots
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         forward_ns = {**tiered.identity_fields(), **build_forward_namespace(weights, policy)}
-        if config.parameters.offload_miss_slots is not None:
+        if config.parameters.offload_miss_slots not in (None, 128):
             forward_ns["offload_miss_slots"] = config.parameters.offload_miss_slots
         if config.dcp_degree > 1:
             forward_ns["dcp_degree"] = config.dcp_degree

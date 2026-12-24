@@ -22,13 +22,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("compression", [None, "csf"])
-def test_draft_expert_values_and_scales(compression):
+def test_mapped_draft_experts_values_scales_and_replay(compression):
     # The native allocator can be initialized only once per process.
-    torch.multiprocessing.spawn(_check_draft_experts, args=(compression,), nprocs=1)
-
-
-def test_mapped_draft_tuning_and_replay():
-    torch.multiprocessing.spawn(_check_draft_experts, args=(None, True), nprocs=1)
+    torch.multiprocessing.spawn(_check_draft_experts, args=(compression, True), nprocs=1)
 
 
 def _check_draft_experts(rank, compression, replay=False):

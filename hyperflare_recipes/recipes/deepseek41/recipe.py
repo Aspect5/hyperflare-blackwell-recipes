@@ -1001,8 +1001,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
-    if plan.parameters.offload_draft_experts is not None and tmx_source is None:
-        raise UsageError("--offload-draft-experts requires a TrellisMX checkpoint")
+    if tmx_source is None:
+        if plan.parameters.offload_draft_experts is not None:
+            raise UsageError("--offload-draft-experts requires a TrellisMX checkpoint")
+        if plan.parameters.offload_miss_slots is not None:
+            raise UsageError("--offload-miss-slots requires a TrellisMX checkpoint")
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )

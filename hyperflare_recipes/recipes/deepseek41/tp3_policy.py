@@ -1430,7 +1430,11 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=sharded,
-                draft_expert_host_layers=draft_expert_host_layers,
+                draft_expert_host_layers=(
+                    draft_expert_host_layers
+                    if (use_dspark_markov and not sharded and not is_sm121)
+                    else 0
+                ),
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )

@@ -95,3 +95,24 @@ def test_draft_placement_requires_single_gpu_dspark_offload():
         replace(params, speculation=None).validate(ctx)
     with pytest.raises(UsageError, match="DSpark"):
         replace(params, speculation=replace(params.speculation, method="dfly2")).validate(ctx)
+
+
+def test_policy_resolve_gates_draft_expert_host_layers_by_topology():
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    supported = DeepSeek41TP3Policy.resolve(
+        world_size=1, trellismx=True, tiered_offload=True, dspark=True,
+        is_sm121=False, is_dfly2=False, draft_expert_host_layers=3,
+    )
+    assert supported.memory.draft_expert_host_layers == 3
+
+    for kwargs in (
+        dict(world_size=2, dspark=True, is_sm121=False, is_dfly2=False),
+        dict(world_size=1, dspark=True, is_sm121=True, is_dfly2=False),
+        dict(world_size=1, dspark=False, is_sm121=False, is_dfly2=False),
+        dict(world_size=2, dspark=True, is_sm121=False, is_dfly2=True),
+    ):
+        pol = DeepSeek41TP3Policy.resolve(
+            trellismx=True, tiered_offload=True, draft_expert_host_layers=3, **kwargs,
+        )
+        assert pol.memory.draft_expert_host_layers == 0, kwargs
