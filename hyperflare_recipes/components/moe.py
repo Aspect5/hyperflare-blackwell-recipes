@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import partial
 import inspect
+import weakref
 
 import torch
 from b12x.moe import fused_moe
@@ -21,6 +22,24 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
 _ASYNC_CSF_PERSISTENT_CTAS = 376
+_HOST_MAPPED_EXPERTS: dict[int, weakref.ref] = {}
+
+
+def mark_host_mapped_experts(owner) -> None:
+    """Record that an expert weight owner holds tensors parked in mapped host memory."""
+    key = id(owner)
+
+    def _cleanup(ref, owner_key=key) -> None:
+        if _HOST_MAPPED_EXPERTS.get(owner_key) is ref:
+            _HOST_MAPPED_EXPERTS.pop(owner_key, None)
+
+    _HOST_MAPPED_EXPERTS[key] = weakref.ref(owner, _cleanup)
+
+
+def is_host_mapped_experts(owner) -> bool:
+    """Return whether an expert weight owner was marked as host-mapped."""
+    reference = _HOST_MAPPED_EXPERTS.get(id(owner))
+    return reference is not None and reference() is owner
 
 
 def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
@@ -660,7 +679,7 @@ class PreparedRoutedExperts:
 
         storage = active_core_storage()
         host_regions = () if storage is None else getattr(storage, "host_regions", ())
-        host_mapped_weights = bool(
+        host_mapped_weights = is_host_mapped_experts(experts) or bool(
             host_regions
             and any(
                 r.address <= t.data_ptr() < r.address + r.extent

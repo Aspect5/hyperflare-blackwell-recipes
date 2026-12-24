@@ -70,6 +70,9 @@ def _check_draft_experts(rank, compression, replay=False):
             if replay:
                 for rows in (7, 112):
                     _check_replay(mapped, reference, rows)
+        if replay:
+            # Outside the active CoreStorage context, mapped weights must still carry the tuning discriminator.
+            _check_invocation_discriminator(mapped, reference, rows=7)
     finally:
         storage.close()
         for region in storage.host_regions:
@@ -95,6 +98,37 @@ def _assert_bf16_parity(actual, expected):
     assert 0.99 <= norm_ratio <= 1.01
 
 
+def _check_invocation_discriminator(mapped, reference, rows):
+    from ignition.preparation.persistent import active_core_storage
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+
+    assert active_core_storage() is None
+    device = mapped.w1_fp4.device
+    source = torch.empty((rows, 5120), device=device, dtype=torch.bfloat16)
+    ids = torch.zeros((rows, 3), device=device, dtype=torch.int32)
+    scores = torch.ones((rows, 3), device=device) / 3.0
+    arena = ScratchArena(device, overlap=True)
+    with RecordedPreparationSession(
+        device=device, checkpoint="ds41-draft-placement", workload_schema="w4a8",
+        numerical_policy="checkpoint", compile_workers=1,
+    ) as session:
+        session.register_scratch(arena)
+        mapped_op = PreparedRoutedExperts(
+            source, mapped, ids, scores, torch.empty_like(source),
+            session=session, name="mapped-outside", workspace=arena,
+        )
+        resident_op = PreparedRoutedExperts(
+            source, reference, ids, scores, torch.empty_like(source),
+            session=session, name="resident-outside", workspace=arena,
+        )
+        assert mapped_op.plan.invocation.get("host_mapped_weights") is True
+        assert "host_mapped_weights" not in resident_op.plan.invocation
+        arena.release_preparation()
+
+
 def _check_replay(mapped, reference, rows):
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
@@ -112,13 +146,16 @@ def _check_replay(mapped, reference, rows):
         numerical_policy="checkpoint", compile_workers=1,
     ) as session:
         session.register_scratch(arena)
-        ops = [
+        prepared_ops = [
             PreparedRoutedExperts(
                 source, weights, ids, scores, torch.empty_like(source),
                 session=session, name=name, workspace=arena,
-            ).functional(session=session)
+            )
             for name, weights in (("mapped", mapped), ("resident", reference))
         ]
+        assert prepared_ops[0].plan.invocation.get("host_mapped_weights") is True
+        assert "host_mapped_weights" not in prepared_ops[1].plan.invocation
+        ops = [op.functional(session=session) for op in prepared_ops]
         session.tune(show_progress=False)
         arena.release_preparation()
         actual, expected = (op(source, ids, scores).clone() for op in ops)

@@ -22,6 +22,7 @@ from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.moe import mark_host_mapped_experts
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
@@ -701,11 +702,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 def place_weights(name, tensor):
                     return _park_on_host(self._host_allocator, f"mtp.{layer}.ffn.experts.{name}", tensor)
 
-        return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
+        prepared = self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
             shared_columns=self._shared_reads(), place_weights=place_weights)
+        if place_weights is not None:
+            mark_host_mapped_experts(prepared)
+        return prepared
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
