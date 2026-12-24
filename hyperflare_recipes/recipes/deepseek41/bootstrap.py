@@ -442,6 +442,45 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_source: object | None = None
     is_exl3: bool = False
     policy: DeepSeek41TP3Policy | None = None
+    _auto_policy: bool = field(default=False, init=False, repr=False)
+    _resolved_sm121: bool | None = field(default=None, init=False, repr=False)
+
+    def resolve_policy_for(self, *, lcm_shards: int | None) -> DeepSeek41TP3Policy:
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        resolved_sm121 = (
+            self._resolved_sm121
+            if self._resolved_sm121 is not None
+            else (_devices_are_sm121(self.devices) if self.is_sm121 is None else bool(self.is_sm121))
+        )
+        return DeepSeek41TP3Policy.resolve(
+            world_size=len(self.devices),
+            multi_tp=lcm_shards is not None and lcm_shards != len(self.devices),
+            prefill_chunk_size=self.prefill_chunk_size,
+            row_shard_prefill=self.row_shard_prefill,
+            row_shard_attention=self.row_shard_attention,
+            packed_prefill=self.packed_prefill,
+            vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            stream_overlap=self.stream_overlap,
+            dspark=self.dspark,
+            mtp_only=self.mtp_only,
+            is_dfly2=self.is_dfly2,
+            is_sm103=self.sm103 is not None,
+            is_sm121=resolved_sm121,
+            is_roce=is_dcp_roce_topology(
+                spans_hosts=spans_hosts,
+                roce_ring=self.roce_ring,
+                roce_chain=self.roce_chain,
+            ),
+            tiered_offload=self.tiered_moe_offload.enabled,
+            trellismx=self.trellismx_sidecar_sha256 is not None,
+            dcp=self.dcp,
+            dcp_degree=self.dcp_degree if self.dcp else None,
+            speculative_graph_budget=int(
+                self.parameters.speculation.graph_budget
+                if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
+                else 64
+            ),
+        )
 
     @property
     def native_dense_activations(self) -> bool:
@@ -716,36 +755,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.policy is None:
             assert resolved_sm121 is not None
             shards = self.lcm_shards if self.lcm_shards is not None else core_snapshot.current_lcm_shards()
-            resolved = DeepSeek41TP3Policy.resolve(
-                world_size=len(self.devices),
-                multi_tp=shards is not None and shards != len(self.devices),
-                prefill_chunk_size=self.prefill_chunk_size,
-                row_shard_prefill=self.row_shard_prefill,
-                row_shard_attention=self.row_shard_attention,
-                packed_prefill=self.packed_prefill,
-                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
-                stream_overlap=self.stream_overlap,
-                dspark=self.dspark,
-                mtp_only=self.mtp_only,
-                is_dfly2=self.is_dfly2,
-                is_sm103=self.sm103 is not None,
-                is_sm121=resolved_sm121,
-                is_roce=is_dcp_roce_topology(
-                    spans_hosts=spans_hosts,
-                    roce_ring=self.roce_ring,
-                    roce_chain=self.roce_chain,
-                ),
-                tiered_offload=self.tiered_moe_offload.enabled,
-                trellismx=self.trellismx_sidecar_sha256 is not None,
-                dcp=self.dcp,
-                dcp_degree=self.dcp_degree if self.dcp else None,
-                speculative_graph_budget=int(
-                    self.parameters.speculation.graph_budget
-                    if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
-                    else 64
-                ),
-            )
-            object.__setattr__(self, "policy", resolved)
+            object.__setattr__(self, "_auto_policy", True)
+            object.__setattr__(self, "_resolved_sm121", resolved_sm121)
+            object.__setattr__(self, "policy", self.resolve_policy_for(lcm_shards=shards))
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
@@ -2803,6 +2815,8 @@ def _prepare_rank_impl(
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     policy = config.policy
+    if config._auto_policy and config.lcm_shards is None and lcm_shards is not None:
+        policy = config.resolve_policy_for(lcm_shards=lcm_shards)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path

@@ -325,6 +325,87 @@ def test_trellismx_markov_placement_matches_plan_and_manifest(shards):
         assert fingerprint is None
 
 
+def test_prepare_rank_re_resolves_markov_placement_for_combined_export_context(monkeypatch, tmp_path):
+    base = RECIPE.checkpoints[1]
+    sidecar = 151_200_000_000
+    size = base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes + sidecar
+    metadata = {f.name: getattr(base, f.name) for f in fields(base)}
+    metadata.update(device_bytes=size, scale_compressed_device_bytes={"csf": size})
+    checkpoint = DeepSeek41Checkpoint(**metadata, trellismx_sidecar_bytes=sidecar)
+    parameters = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(
+            RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            offload_only=True,
+            predictor_mode="none",
+            extents_dir=str(tmp_path / "ext"),
+        ),
+    )
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 96 << 30, (12, 0))
+    # Construct PreparationConfig outside export_options: cached policy starts as standalone TP1.
+    config = bootstrap.PreparationConfig(
+        parameters=parameters,
+        devices=(0,),
+        is_sm121=False,
+        trellismx_sidecar_sha256="a" * 64,
+        lcm_shards=None,
+    )
+    assert config.policy.memory.markov_embed_host is False
+
+    seen = {}
+
+    class _StopAfterLoader(RuntimeError):
+        pass
+
+    def _capture_loader(*args, **kwargs):
+        seen["policy"] = kwargs.get("policy")
+        seen["lcm_shards"] = kwargs.get("lcm_shards")
+        raise _StopAfterLoader()
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.deepseek41.bootstrap.inspect_indexed_checkpoint",
+        lambda _snap: SimpleNamespace(shards=(), metadata_path=tmp_path, snapshot=tmp_path),
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.model.validate_max_position_embeddings",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.deepseek41.trellismx.resolve_trellismx_source",
+        lambda *a, **k: SimpleNamespace(manifest_sha256="a" * 64, sidecar_dir=tmp_path),
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.deepseek41.trellismx.trellismx_predictor_model_tag",
+        lambda _s: "deepseek41-trellismx",
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe_offload.TieredMoeAttachment.configure",
+        classmethod(lambda cls, *a, **k: SimpleNamespace(shares_resident_slabs=False, packer=None)),
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.deepseek41.bootstrap.ModelWeights.load",
+        classmethod(lambda cls, *a, **k: _capture_loader(*a, **k)),
+    )
+
+    from contextlib import nullcontext
+
+    fake_storage = SimpleNamespace(transient=nullcontext, peer_storage=None)
+    with core_snapshot.export_options(tmp_path / "cache", lcm_shards=2):
+        plan = planning.fit(RECIPE, checkpoint, (gpu,), parameters=parameters)
+        manifest = rebuild_manifest.from_plan(ResolvedModel(RECIPE, checkpoint), plan)
+        with pytest.raises(_StopAfterLoader):
+            bootstrap.prepare_rank(tmp_path, config, rank=0, group=None, core_storage=fake_storage)
+
+    assert seen["lcm_shards"] == 2
+    assert seen["policy"].memory.markov_embed_host is True
+    values = {p["key"]: p["value"] for p in manifest["parameters"]}
+    assert values["deepseek41.draft_weight_layout_fingerprint"] == {
+        "string_value": seen["policy"].draft_weight_layout_fingerprint()
+    }
+
+
 def test_bootstrap_admission_host_allocator_applies_at_world_size_1():
     sentinel_alloc = object()
     pol_tp1_host = DeepSeek41TP3Policy.resolve(
