@@ -715,8 +715,10 @@ class PreparationConfig(BasePreparationConfig):
 
         if self.policy is None:
             assert resolved_sm121 is not None
+            shards = self.lcm_shards if self.lcm_shards is not None else core_snapshot.current_lcm_shards()
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
+                multi_tp=shards is not None and shards != len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
                 row_shard_prefill=self.row_shard_prefill,
                 row_shard_attention=self.row_shard_attention,
