@@ -1323,6 +1323,18 @@ def persist_p8_runtime_fields(
             moved[key] = copied
         return copied
 
+    if bool(getattr(p8_rt, "is_v9_e2m1", False)):
+        for attr in p8_rt.persistent_tensors:
+            old = getattr(p8_rt, attr)
+            if isinstance(old, torch.Tensor) and old.is_cuda:
+                pt = _move(old)
+                record_numeric_tensor(pt)
+                setattr(p8_rt, attr, pt)
+                del old
+        if persist and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return storage_map if return_storage_map else None
+
     if include_streams:
         streams_moved = False
         for attr in ("w13_stream", "w2_stream"):
