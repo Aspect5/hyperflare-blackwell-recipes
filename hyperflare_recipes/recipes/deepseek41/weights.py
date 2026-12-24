@@ -693,11 +693,19 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 device=self.device,
             )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
+        place_weights = None
+        if draft and self.policy is not None and self.policy.memory.draft_expert_host_layers:
+            if layer is None or self._host_allocator is None:
+                raise ValueError("mapped DSpark experts require a layer index and host allocator")
+            if layer >= self.config.draft.layers - self.policy.memory.draft_expert_host_layers:
+                def place_weights(name, tensor):
+                    return _park_on_host(self._host_allocator, f"mtp.{layer}.ffn.experts.{name}", tensor)
+
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
-            shared_columns=self._shared_reads())
+            shared_columns=self._shared_reads(), place_weights=place_weights)
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
