@@ -442,8 +442,8 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_source: object | None = None
     is_exl3: bool = False
     policy: DeepSeek41TP3Policy | None = None
-    _auto_policy: bool = field(default=False, init=False, repr=False)
-    _resolved_sm121: bool | None = field(default=None, init=False, repr=False)
+    _auto_policy: bool = field(default=False, init=False, repr=False, compare=False)
+    _resolved_sm121: bool | None = field(default=None, init=False, repr=False, compare=False)
 
     def resolve_policy_for(self, *, lcm_shards: int | None) -> DeepSeek41TP3Policy:
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
@@ -472,6 +472,7 @@ class PreparationConfig(BasePreparationConfig):
                 roce_chain=self.roce_chain,
             ),
             tiered_offload=self.tiered_moe_offload.enabled,
+            shared_extents=bool(not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents),
             trellismx=self.trellismx_sidecar_sha256 is not None,
             dcp=self.dcp,
             dcp_degree=self.dcp_degree if self.dcp else None,
@@ -2815,8 +2816,10 @@ def _prepare_rank_impl(
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     policy = config.policy
-    if config._auto_policy and config.lcm_shards is None and lcm_shards is not None:
+    if config._auto_policy and config.lcm_shards is None:
         policy = config.resolve_policy_for(lcm_shards=lcm_shards)
+        if policy != config.policy:
+            config = replace(config, policy=policy)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path

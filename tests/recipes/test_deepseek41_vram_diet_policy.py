@@ -400,10 +400,39 @@ def test_prepare_rank_re_resolves_markov_placement_for_combined_export_context(m
 
     assert seen["lcm_shards"] == 2
     assert seen["policy"].memory.markov_embed_host is True
+    assert config.policy.memory.markov_embed_host is False
     values = {p["key"]: p["value"] for p in manifest["parameters"]}
     assert values["deepseek41.draft_weight_layout_fingerprint"] == {
         "string_value": seen["policy"].draft_weight_layout_fingerprint()
     }
+
+    # Inverse direction: auto-policy built inside export_options(lcm_shards=2)
+    # re-resolves to standalone TP1 when prepare_rank runs outside export_options.
+    with core_snapshot.export_options(tmp_path / "cache", lcm_shards=2):
+        combined_config = bootstrap.PreparationConfig(
+            parameters=parameters,
+            devices=(0,),
+            is_sm121=False,
+            trellismx_sidecar_sha256="a" * 64,
+            lcm_shards=None,
+        )
+    assert combined_config.policy.memory.markov_embed_host is True
+    seen.clear()
+    with pytest.raises(_StopAfterLoader):
+        bootstrap.prepare_rank(tmp_path, combined_config, rank=0, group=None, core_storage=fake_storage)
+    assert seen["lcm_shards"] is None
+    assert seen["policy"].memory.markov_embed_host is False
+
+    # Explicit and auto-resolved configs with identical fields compare equal.
+    explicit_config = bootstrap.PreparationConfig(
+        parameters=parameters,
+        devices=(0,),
+        is_sm121=False,
+        trellismx_sidecar_sha256="a" * 64,
+        lcm_shards=None,
+        policy=config.policy,
+    )
+    assert explicit_config == config
 
 
 def test_bootstrap_admission_host_allocator_applies_at_world_size_1():
