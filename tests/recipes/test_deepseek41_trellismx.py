@@ -285,11 +285,12 @@ def test_merge_tp2_layer_to_tp1_is_bit_exact_and_validates_invariants(tmp_path):
 
 
 @pytest.mark.parametrize("rows, cols", [(1, 8), (32_768, 16), (32_769, 13)])
-def test_row_base_csf_encoding_does_not_depend_on_the_row_split(rows, cols):
+def test_row_base_csf_encoding_does_not_depend_on_the_row_split(rows, cols, monkeypatch):
     generator = torch.Generator().manual_seed(1214)
     plane = torch.randint(100, 103, (rows, cols), dtype=torch.uint8, generator=generator)
     plane[-1, -1] = 255
     whole = trellismx._encode_row_base_csf_rows(plane)
+    monkeypatch.setattr(trellismx, "cpu_workers", lambda: 8)
     threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
