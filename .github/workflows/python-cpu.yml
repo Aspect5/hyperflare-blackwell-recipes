@@ -278,6 +278,7 @@ jobs:
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \
+            tests/recipes/test_ergo_shared_expert_schedule.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_muse_glimmer_steering.py \
             tests/recipes/test_glm53_weights.py \
