@@ -644,6 +644,7 @@ class PreparedPagedKVWriter:
             if caller_owned_placeholders and key_cache.dtype == torch.bfloat16:
                 self.arguments["dummy_scale"] = torch.empty((1,), dtype=torch.float32, device=key.device)
             kv_dtype = key_cache.dtype
+        self.caller_owned_placeholders = bool(caller_owned_placeholders)
         self.plan = paged_kv_write.plan(paged_kv_write.Caps(device=key.device, num_kv_heads=key.shape[1],
             head_dim_k=key.shape[2], head_dim_v=value.shape[2], page_size=key_cache.shape[1], kv_dtype=kv_dtype,
             caller_owned_placeholders=caller_owned_placeholders))
@@ -673,7 +674,10 @@ class _FunctionalPagedKVWriter:
         self.nvfp4 = getattr(prepared, "nvfp4", False)
         self.arguments = {name: value for name, value in prepared.arguments.items()
                           if name not in ("key", "value", "slot_mapping", "dummy_scale")}
-        self.caller_owned_placeholders = "dummy_scale" in prepared.arguments
+        self.caller_owned_placeholders = bool(
+            getattr(prepared, "caller_owned_placeholders", "dummy_scale" in prepared.arguments)
+        )
+        self._needs_dummy_scale = "dummy_scale" in prepared.arguments
 
     def __call__(self, key, value, slots, *, k_cache=None, v_cache=None, k_scales=None, v_scales=None):
         if not self.nvfp4 and (k_scales is not None or v_scales is not None):
@@ -696,7 +700,7 @@ class _FunctionalPagedKVWriter:
         if arguments["k_cache"] is None or arguments["v_cache"] is None:
             raise ValueError("functional cache writing requires cache tensors at invocation")
         dummy_scale = (torch.empty((1,), dtype=torch.float32, device=key.device)
-                       if self.caller_owned_placeholders else None)
+                       if self._needs_dummy_scale else None)
         paged_kv_write.run(self.plan, key=key, value=value,
             slot_mapping=slots, dummy_scale=dummy_scale, **arguments)
 
