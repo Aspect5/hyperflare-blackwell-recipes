@@ -41,7 +41,6 @@ from hyperflare_recipes.recipes.glm54.dcp import (
     Glm54DcpHeadExchange,
     PreparedGlm54DcpReconstruct,
     _dcp_q_ag_op,
-    _dcp_reconstruct_slab_op,
     _repack_dcp_index_pages_op,
     build_dcp_chunk_swa_slots_op,
     build_dcp_swa_indices,
@@ -585,8 +584,17 @@ def test_glm54_dcp4_fake_tensor_meta_ops():
         cache_lat = torch.empty((4, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device="meta")
         dst_lat = torch.empty((4, PAGE_RECORDS, LATENT_RECORD_BYTES), dtype=torch.uint8, device="meta")
         start_sp = torch.empty((1,), dtype=torch.int32, device="meta")
-        _dcp_reconstruct_slab_op(
-            cache_lat, bt[:1], dst_lat, start_sp, end_sp, [cache_lat], 1, PAGE_RECORDS * LATENT_RECORD_BYTES, LATENT_RECORD_BYTES
+        from hyperflare_recipes.components.collectives import _dcp_kv_reconstruct_dynamic_op
+
+        _dcp_kv_reconstruct_dynamic_op(
+            cache_lat.view(4, PAGE_RECORDS * LATENT_RECORD_BYTES),
+            bt[:1],
+            dst_lat.view(4, PAGE_RECORDS * LATENT_RECORD_BYTES),
+            start_sp,
+            end_sp,
+            [cache_lat],
+            1,
+            False,
         )
 
 

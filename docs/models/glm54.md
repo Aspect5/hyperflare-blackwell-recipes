@@ -185,12 +185,24 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   `mrope_delta` + decode parity; SM120 CUDA synthetic looped-stack, dynamic
   `STATE_ROWS` ring-SWA, and 4-GPU TP4 collective parity suites; and
   single-rank real-checkpoint BF16-vs-MXFP8, NVFP4, and lossless CSF parity on
-  `RadixArk/GLM-5.4-NVFP4`; and 4-GPU SM120 `TP=4` Pure `DCP=4` (`--dcp`)
+  `RadixArk/GLM-5.4-NVFP4`; 4-GPU SM120 `TP=4` Pure `DCP=4` (`--dcp`)
   reconstruct, head-exchange, dual-bank SWA, multi-step MTP `IndexShare`
-  saturation-boundary, CUDA-graph replay, and SM-40 component parity suites.
+  saturation-boundary, CUDA-graph replay, and SM-40 component parity suites;
+  and full 78-layer `RadixArk/GLM-5.4-NVFP4` (`--gpus 0,1,2,3 --dcp
+  --enable-offload --offload-only --language-model-only --mtp-draft-tokens 5
+  --include-no-mtp --prefill-chunk-size 4096`) `ignition export` (`12.46 GiB`/GPU
+  fixed core mappings, `61` graphs/rank, `256`-token superpages, `1,048,576`-token
+  context) plus live `flare 0.7.11 run --verify-weights --kv-cache-extend off`
+  serving in both No-MTP and MTP-5 modes (`4,096` pure-VRAM KV pages =
+  `1,048,576` tokens in `13.4 GiB`/GPU, up to `6,393` pages = `1,636,608` tokens
+  in `21.04 GiB`/GPU uncapped; `256`-token superpage-boundary prompts; `4,391`-,
+  `8,826`-, and `17,866`-token chunked prefill needle retrieval; `8,974`-token
+  multi-turn prefix reuse; and multi-step MTP-5 speculative decoding at
+  top-`2,048` saturation).
 - **Unqualified / unsupported:** Full 78-layer exported-core `flare run`
-  serving (text, image, and MP4/NVDEC video; TP4 `--enable-offload --offload-only`
-  with and without `--dcp` on 4× SM120, resident TP8 on 8× SM120, resident TP4
-  on `>= 128 GiB` GPUs, SM121, and SM103), vision capacities `4096`–`32768` live
-  serving, `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving,
-  and `--dcp` on any known capability `!= (12, 0)` (SM103, SM110, SM121, mixed), multi-host, or non-TP4 topologies.
+  serving for multimodal (image and MP4/NVDEC video), non-DCP TP4
+  `--enable-offload --offload-only` on 4× SM120, resident TP8 on 8× SM120,
+  resident TP4 on `>= 128 GiB` GPUs, SM121, and SM103; vision capacities
+  `4096`–`32768` live serving; `--paged-swa`, `--host-embedding`, and
+  `--prompt-logprobs` live serving; and `--dcp` on any known capability
+  `!= (12, 0)` (SM103, SM110, SM121, mixed), multi-host, or non-TP4 topologies.

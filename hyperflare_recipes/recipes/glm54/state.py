@@ -265,6 +265,7 @@ class MLAState:
                 page_tokens=page_tokens,
                 window_tokens=loop_window_tokens,
                 ring_capacity=0,
+                dcp_size=dcp_size,
             )
         else:
             loop = None

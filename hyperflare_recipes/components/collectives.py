@@ -3315,3 +3315,248 @@ def release_preparation_session_owners(
     reclaim_programs = getattr(session, "reclaim_programs", None)
     if callable(reclaim_programs):
         reclaim_programs()
+
+
+_DYNAMIC_DCP_RECON_HANDLES = itertools.count(1)
+_DYNAMIC_DCP_RECON_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+@torch.library.custom_op("flare::dcp_kv_reconstruct_dynamic", mutates_args=("dst",))
+def _dcp_kv_reconstruct_dynamic_op(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    dst: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+    planar_index: bool = False,
+) -> None:
+    del dependencies
+    _DYNAMIC_DCP_RECON_OWNERS[handle]._execute(
+        cache,
+        page_table,
+        dst,
+        start_sp,
+        end_sp,
+        planar_index=bool(planar_index),
+    )
+
+
+@_dcp_kv_reconstruct_dynamic_op.register_fake
+def _dcp_kv_reconstruct_dynamic_fake(
+    cache,
+    page_table,
+    dst,
+    start_sp,
+    end_sp,
+    dependencies,
+    handle,
+    planar_index=False,
+) -> None:
+    return None
+
+
+class PreparedDynamicDcpReconstruct:
+    """Shared dynamic-``(start_sp, end_sp)`` SM-P2P DCP reconstruct op over ``PCIeDCPKVReconstruct``."""
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+        runtime,
+        session=None,
+        device,
+        dst_shape: tuple[int, int] | None = None,
+        coordinator=None,
+        name: str | None = None,
+        examples: dict | None = None,
+        example_label: str | None = None,
+        require_session_on_cuda: bool = True,
+        is_pcie_reconstruct: bool | None = None,
+    ) -> None:
+        self.max_superpages = int(max_superpages)
+        self.local_page_bytes = int(local_page_bytes)
+        self.group_bytes = int(group_bytes)
+        self.planar_index = bool(planar_index)
+        self.runtime = runtime
+        self.device = torch.device(device)
+        self.dst_shape = tuple(dst_shape) if dst_shape is not None else None
+        self.example_label = example_label
+        self.plan = None
+        cap_fn = getattr(runtime, "capture", None)
+        self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
+        self.handle = next(_DYNAMIC_DCP_RECON_HANDLES)
+        _DYNAMIC_DCP_RECON_OWNERS[self.handle] = self
+
+        has_group = (
+            getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)
+        ) is not None
+        is_recon = _dcp_kv_reconstruct(runtime) if is_pcie_reconstruct is None else bool(is_pcie_reconstruct)
+        if require_session_on_cuda:
+            if is_recon:
+                if self.device.type == "cuda" and (
+                    session is None or not has_group or self.dst_shape is None
+                ):
+                    raise ValueError(
+                        "CUDA PreparedDCPKVReconstruct requires a PreparationSession, dst_shape, "
+                        "and an established process group on the runtime"
+                    )
+                if session is not None and has_group and self.dst_shape is not None:
+                    self.declare(
+                        session=session,
+                        coordinator=coordinator,
+                        examples=examples,
+                        name=name,
+                    )
+        else:
+            if session is not None:
+                self.declare(
+                    session=session,
+                    coordinator=coordinator,
+                    examples=examples,
+                    name=name,
+                )
+            elif callable(getattr(runtime, "prepare_kernel", None)):
+                runtime.prepare_kernel(bounds_i64=False, planar_index=self.planar_index)
+
+    def declare(
+        self,
+        *,
+        session,
+        coordinator,
+        examples: dict | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Declare this reconstruct geometry to ``session`` via ``b12x.comm.pcie`` owner plans."""
+        if self.plan is not None:
+            return
+        from b12x.comm import pcie
+        from ignition.preparation.examples import declaration_tensor
+        from ignition.preparation.tuning import declare
+
+        if self.dst_shape is None:
+            world_size = int(getattr(self.runtime, "world_size", 1))
+            dst_shape = (self.max_superpages * world_size, self.local_page_bytes)
+        else:
+            dst_shape = self.dst_shape
+
+        ex_map = examples if examples is not None else {}
+        if self.example_label is not None:
+            cache_key = f"dcp_kv_recon.cache.{self.example_label}"
+            dst_key = f"dcp_kv_recon.dst.{self.example_label}"
+        else:
+            cache_key = f"dcp_kv_recon.cache.{self.local_page_bytes}.{int(self.planar_index)}"
+            dst_key = (
+                f"dcp_kv_recon.dst.{dst_shape[0]}x{dst_shape[1]}.{int(self.planar_index)}"
+            )
+
+        pt = declaration_tensor(
+            ex_map,
+            "dcp_kv_recon.page_table",
+            (1, self.max_superpages),
+            torch.int32,
+            self.device,
+        )
+        start_sp = declaration_tensor(
+            ex_map, "dcp_kv_recon.start_sp", (1,), torch.int32, self.device
+        )
+        end_sp = declaration_tensor(
+            ex_map, "dcp_kv_recon.end_sp", (1,), torch.int32, self.device
+        )
+        cache = declaration_tensor(
+            ex_map, cache_key, (1, self.local_page_bytes), torch.uint8, self.device
+        )
+        dst = declaration_tensor(ex_map, dst_key, dst_shape, torch.uint8, self.device)
+        call = dict(
+            cache=cache,
+            page_table=pt,
+            dst=dst,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            max_superpages=self.max_superpages,
+            local_page_bytes=self.local_page_bytes,
+            group_bytes=self.group_bytes,
+            planar_index=self.planar_index,
+        )
+        query = pcie.owner_query_from_runtime(
+            self.runtime, surface="DcpKvReconstruct.reconstruct", call=call
+        )
+        self.plan = pcie.owner_plan(query, runtime=self.runtime)
+        if session is not None:
+            req_name = name or f"dcp_kv_reconstruct.planar_{int(self.planar_index)}"
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=req_name,
+                        prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
+                        collective=pcie.owner_collective(self.runtime, key=req_name),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+
+    def _execute(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        planar_index: bool = False,
+    ) -> None:
+        capture = getattr(self.runtime, "capture", None)
+        recon_kwargs: dict[str, object] = dict(
+            max_superpages=self.max_superpages,
+            local_page_bytes=self.local_page_bytes,
+            group_bytes=self.group_bytes,
+            planar_index=bool(planar_index or self.planar_index),
+        )
+        if self.plan is not None:
+            recon_kwargs["plan"] = self.plan
+        if (
+            cache.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and callable(capture)
+            and not _runtime_in_capture_context(self.runtime)
+        ):
+            with enter_runtime_capture(
+                self.runtime,
+                stream=torch.cuda.current_stream(cache.device),
+                accepts_stream=self._accepts_stream,
+            ):
+                self.runtime.reconstruct(
+                    cache, page_table, dst, start_sp, end_sp, **recon_kwargs
+                )
+        else:
+            self.runtime.reconstruct(
+                cache, page_table, dst, start_sp, end_sp, **recon_kwargs
+            )
+
+    def __call__(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+        planar_index: bool | None = None,
+    ) -> torch.Tensor:
+        _dcp_kv_reconstruct_dynamic_op(
+            cache,
+            page_table,
+            dst,
+            start_sp,
+            end_sp,
+            [*dependencies, cache, page_table, start_sp, end_sp],
+            self.handle,
+            self.planar_index if planar_index is None else bool(planar_index),
+        )
+        return dst

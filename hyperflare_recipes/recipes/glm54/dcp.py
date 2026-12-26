@@ -41,6 +41,7 @@ import triton
 import triton.language as tl
 
 from hyperflare_recipes.components.collectives import (
+    PreparedDynamicDcpReconstruct,
     _capture_accepts_stream,
     _runtime_in_capture_context,
     enter_runtime_capture,
@@ -690,47 +691,6 @@ def _dcp_q_ag_fake(local_q, out_q, dependencies, handle) -> None:
     return None
 
 
-@torch.library.custom_op(
-    "flare::glm54_dcp_reconstruct_slab", mutates_args=("dst",)
-)
-def _dcp_reconstruct_slab_op(
-    cache: torch.Tensor,
-    page_table: torch.Tensor,
-    dst: torch.Tensor,
-    start_sp: torch.Tensor,
-    end_sp: torch.Tensor,
-    dependencies: list[torch.Tensor],
-    handle: int,
-    local_page_bytes: int,
-    group_bytes: int,
-) -> None:
-    del dependencies
-    _RECON_OWNERS[handle]._run(
-        cache,
-        page_table,
-        dst,
-        start_sp,
-        end_sp,
-        local_page_bytes=int(local_page_bytes),
-        group_bytes=int(group_bytes),
-    )
-
-
-@_dcp_reconstruct_slab_op.register_fake
-def _dcp_reconstruct_slab_fake(
-    cache,
-    page_table,
-    dst,
-    start_sp,
-    end_sp,
-    dependencies,
-    handle,
-    local_page_bytes,
-    group_bytes,
-) -> None:
-    return None
-
-
 class Glm54DcpHeadExchange:
     """TP=4 64-head Query AllGather + LSE Reduce-Scatter over ``DcpAllToAll`` (0 head padding)."""
 
@@ -945,7 +905,7 @@ class Glm54DcpHeadExchange:
         return lse_ex(partial_out, partial_lse)
 
 class PreparedGlm54DcpReconstruct:
-    """Dynamic ``[0, end_sp)`` SM-P2P prefill slab reconstructor on stock ``PCIeDCPKVReconstruct``."""
+    """Dynamic ``[0, end_sp)`` SM-P2P prefill slab reconstructor over ``PreparedDynamicDcpReconstruct``."""
 
     def __init__(
         self,
@@ -966,15 +926,37 @@ class PreparedGlm54DcpReconstruct:
             torch.zeros((1,), dtype=torch.int32, device=self.device)
         )
         record_numeric_tensor(self._zero_i32)
-        cap_fn = getattr(runtime, "capture", None)
-        self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
-        self._plans: dict[tuple[int, int], object] = {}
-        self.handle = next(_RECON_HANDLES)
-        _RECON_OWNERS[self.handle] = self
-        if session is not None:
-            self.declare(session=session, coordinator=coordinator, examples=examples, name=name)
-        else:
-            runtime.prepare_kernel(bounds_i64=False, planar_index=False)
+        self._latent_page_bytes = PAGE_RECORDS * LATENT_RECORD_BYTES  # 41,984
+        self._latent_op = PreparedDynamicDcpReconstruct(
+            max_superpages=self.max_superpages,
+            local_page_bytes=self._latent_page_bytes,
+            group_bytes=LATENT_RECORD_BYTES,
+            planar_index=False,
+            runtime=runtime,
+            session=session,
+            device=self.device,
+            dst_shape=(self.max_superpages * self.world_size, self._latent_page_bytes),
+            coordinator=coordinator,
+            name=f"{name}.latent",
+            examples=examples,
+            example_label="latent",
+            require_session_on_cuda=False,
+        )
+        self._index_op = PreparedDynamicDcpReconstruct(
+            max_superpages=self.max_superpages,
+            local_page_bytes=_INDEX_PAGE_BYTES,
+            group_bytes=_INDEX_PAGE_BYTES,
+            planar_index=False,
+            runtime=runtime,
+            session=session,
+            device=self.device,
+            dst_shape=(self.max_superpages * self.world_size, _INDEX_PAGE_BYTES),
+            coordinator=coordinator,
+            name=f"{name}.index",
+            examples=examples,
+            example_label="index",
+            require_session_on_cuda=False,
+        )
 
     def declare(
         self,
@@ -985,115 +967,18 @@ class PreparedGlm54DcpReconstruct:
         name: str = "glm54.dcp_kv_reconstruct",
     ) -> None:
         """Declare latent (656 B) and index (8448 B) reconstruction plans to ``session``."""
-        from b12x.comm import pcie
-        from ignition.preparation.tuning import declare
-
-        ex_map = examples if examples is not None else {}
-        pt = declaration_tensor(
-            ex_map,
-            "dcp_kv_recon.page_table",
-            (1, self.max_superpages),
-            torch.int32,
-            self.device,
+        self._latent_op.declare(
+            session=session,
+            coordinator=coordinator,
+            examples=examples,
+            name=f"{name}.latent",
         )
-        start_sp = declaration_tensor(
-            ex_map, "dcp_kv_recon.start_sp", (1,), torch.int32, self.device
+        self._index_op.declare(
+            session=session,
+            coordinator=coordinator,
+            examples=examples,
+            name=f"{name}.index",
         )
-        end_sp = declaration_tensor(
-            ex_map, "dcp_kv_recon.end_sp", (1,), torch.int32, self.device
-        )
-        specs = (
-            ("latent", PAGE_RECORDS * LATENT_RECORD_BYTES, LATENT_RECORD_BYTES),
-            ("index", _INDEX_PAGE_BYTES, _INDEX_PAGE_BYTES),
-        )
-        for label, local_page_bytes, group_bytes in specs:
-            key = (local_page_bytes, group_bytes)
-            if key in self._plans:
-                continue
-            cache = declaration_tensor(
-                ex_map,
-                f"dcp_kv_recon.cache.{label}",
-                (1, local_page_bytes),
-                torch.uint8,
-                self.device,
-            )
-            dst = declaration_tensor(
-                ex_map,
-                f"dcp_kv_recon.dst.{label}",
-                (self.max_superpages * self.world_size, local_page_bytes),
-                torch.uint8,
-                self.device,
-            )
-            call = dict(
-                cache=cache,
-                page_table=pt,
-                dst=dst,
-                start_sp=start_sp,
-                end_sp=end_sp,
-                max_superpages=self.max_superpages,
-                local_page_bytes=local_page_bytes,
-                group_bytes=group_bytes,
-                planar_index=False,
-            )
-            query = pcie.owner_query_from_runtime(
-                self.runtime, surface="DcpKvReconstruct.reconstruct", call=call
-            )
-            plan = pcie.owner_plan(query, runtime=self.runtime)
-            self._plans[key] = plan
-            if session is not None:
-                req_name = f"{name}.{label}"
-                declare(
-                    session,
-                    (
-                        plan.request(
-                            name=req_name,
-                            prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
-                            collective=pcie.owner_collective(self.runtime, key=req_name),
-                        ),
-                    ),
-                    coordinator=coordinator,
-                )
-
-    def _run(
-        self,
-        cache: torch.Tensor,
-        page_table: torch.Tensor,
-        dst: torch.Tensor,
-        start_sp: torch.Tensor,
-        end_sp: torch.Tensor,
-        *,
-        local_page_bytes: int,
-        group_bytes: int,
-    ) -> None:
-        flat_cache = cache.view(cache.shape[0], local_page_bytes)
-        flat_dst = dst.view(self.max_superpages * self.world_size, local_page_bytes)
-        plan = self._plans.get((int(local_page_bytes), int(group_bytes)))
-        kwargs = dict(
-            max_superpages=self.max_superpages,
-            local_page_bytes=local_page_bytes,
-            group_bytes=group_bytes,
-            planar_index=False,
-            plan=plan,
-        )
-        capture = getattr(self.runtime, "capture", None)
-        if (
-            flat_cache.is_cuda
-            and torch.cuda.is_current_stream_capturing()
-            and callable(capture)
-            and not _runtime_in_capture_context(self.runtime)
-        ):
-            with enter_runtime_capture(
-                self.runtime,
-                stream=torch.cuda.current_stream(flat_cache.device),
-                accepts_stream=self._accepts_stream,
-            ):
-                self.runtime.reconstruct(
-                    flat_cache, page_table, flat_dst, start_sp, end_sp, **kwargs
-                )
-        else:
-            self.runtime.reconstruct(
-                flat_cache, page_table, flat_dst, start_sp, end_sp, **kwargs
-            )
 
     def reconstruct_latent(
         self,
@@ -1104,17 +989,13 @@ class PreparedGlm54DcpReconstruct:
         *,
         dependencies: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        local_page_bytes = PAGE_RECORDS * LATENT_RECORD_BYTES  # 41,984
-        _dcp_reconstruct_slab_op(
-            cache,
+        self._latent_op(
+            cache.view(cache.shape[0], self._latent_page_bytes),
             page_table[:1].contiguous(),
-            dst,
+            dst.view(self.max_superpages * self.world_size, self._latent_page_bytes),
             self._zero_i32,
             end_sp.to(torch.int32).view(1).contiguous(),
-            [*dependencies, cache, page_table, self._zero_i32, end_sp],
-            self.handle,
-            local_page_bytes,
-            LATENT_RECORD_BYTES,
+            dependencies=dependencies,
         )
         return dst
 
@@ -1129,16 +1010,13 @@ class PreparedGlm54DcpReconstruct:
         dependencies: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
         end_i32 = end_sp.to(torch.int32).view(1).contiguous()
-        _dcp_reconstruct_slab_op(
-            cache,
+        self._index_op(
+            cache.view(cache.shape[0], _INDEX_PAGE_BYTES),
             page_table[:1].contiguous(),
-            raw_scratch,
+            raw_scratch.view(self.max_superpages * self.world_size, _INDEX_PAGE_BYTES),
             self._zero_i32,
             end_i32,
-            [*dependencies, cache, page_table, self._zero_i32, end_sp],
-            self.handle,
-            _INDEX_PAGE_BYTES,
-            _INDEX_PAGE_BYTES,
+            dependencies=dependencies,
         )
         _repack_dcp_index_pages_op(
             raw_scratch.view(-1),
