@@ -2140,7 +2140,7 @@ class TieredMoeAttachment:
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
         if mode == "router":
-            fields["tiered_moe_router_threshold"] = str(params.router_threshold)
+            fields["tiered_moe_router_threshold"] = str(getattr(params, "router_threshold", 1.1))
         if getattr(params, "placement_profile", None) is not None:
             fields["tiered_moe_placement_sha256"] = params.placement_sha256
             fields["tiered_moe_placement_rate_sha256"] = params.placement_rate_sha256

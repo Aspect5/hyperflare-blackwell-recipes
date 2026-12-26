@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# TrellisMX projections by Claude; Recipes port and tests by OpenAI Codex GPT-6.
 
 """Independent hybrid TrellisMX decoder and FP64 matrix products for synthetic sidecars."""
 

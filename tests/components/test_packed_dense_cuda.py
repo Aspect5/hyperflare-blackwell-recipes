@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Codex (GPT-6) device checks for the scaled FP8 design by Claude.
 
 """Compare every scaled value to independent FP32 arithmetic, including signs of zeros."""
 

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude wrote hres.cuh, hpack.cu and hfull.cu. Codex (GPT-6) ported the
-// decoder and projection, bounded exception reads and added the encoder,
+// Decoder and projection, bounded exception reads, and the encoder,
 // validation, tensor bindings and tests.
 #include <ATen/ATen.h>
 #include <ATen/MemoryOverlap.h>

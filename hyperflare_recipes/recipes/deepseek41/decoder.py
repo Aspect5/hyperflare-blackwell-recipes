@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Batched embedding loads: Claude (g12x/src/embed.cu), Triton port and checks by OpenAI Codex GPT-6.
 
 """Tensor-parallel DeepSeek text stack with lagged hyperconnections."""
 
@@ -2434,7 +2433,6 @@ def _split_mhc_qkv_encoded(weights, source: torch.Tensor, tokens: int, session, 
         return None
     qkv_weight = weights.attention.get("qkv_a")
     q_b_weight = weights.attention.get("q_b")
-    # Preserve the activation policy with Claude's packed query format (Codex GPT-6).
     from hyperflare_recipes.components.packed_dense import LAYOUTS, PackedMXFP8
 
     if (
@@ -12973,10 +12971,6 @@ class PreparedDecoder:
         skip_embed_prefetch: bool = False,
     ):
         source_metadata = metadata
-        if getattr(self, "macro_tile", 0):
-            from .macro_prefill import run_macro_prefill
-
-            return run_macro_prefill(self, metadata, prepublished_raw_history)
         token_scale = getattr(metadata, "steering_scale", None)
         if getattr(self.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")

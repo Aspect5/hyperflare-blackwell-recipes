@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the scaled FP8 format; Codex (GPT-6) wrote the Recipes adapter.
 
 """Select packed projection layouts before loading weights or GPU libraries."""
 

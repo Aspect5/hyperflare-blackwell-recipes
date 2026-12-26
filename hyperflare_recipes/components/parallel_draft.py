@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-# for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
 
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
@@ -432,7 +430,6 @@ class PreparedParallelDraftRound:
             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
         )
         self.vocab_fused_summary = bool(getattr(decode_policy, "vocab_fused_summary", False))
-        # OpenAI Codex GPT-6: opt into Claude's samp.cu verification kernels.
         self.fuse_chain_checks = getattr(decode_policy, "fuse_chain_checks", False)
         self.fuse_target_sampling = getattr(decode_policy, "fuse_target_sampling", False)
         self.overlap_logprobs = bool(

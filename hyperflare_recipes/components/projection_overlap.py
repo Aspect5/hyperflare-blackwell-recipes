@@ -536,8 +536,7 @@ class ConcurrentProjectionChain:
 def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base,
                            output, workspace, dense_handle, angles, head_dim, rope_dim, *, stream=None,
                            short_rows=False):
-    # Claude's packed query kernel, integrated by Codex (GPT-6). The scale
-    # plane is part of the packed tensor. Stay on the caller's auxiliary stream.
+    # The scale plane is part of the packed tensor. Stay on the caller's auxiliary stream.
     if weight_mma_base is None:
         if head_dim != 512 or rope_dim != 64:
             raise ValueError("packed query requires 512-wide heads and 64 rotary coordinates")

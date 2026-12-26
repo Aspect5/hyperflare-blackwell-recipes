@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-# for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
 
 """Exact four-token law under a causal, variable-length block offer."""
 

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Codex (GPT-6) tests of Claude's scaled E4M3 storage format.
 
 """Check geometry and rejection before a model can publish packed weights."""
 

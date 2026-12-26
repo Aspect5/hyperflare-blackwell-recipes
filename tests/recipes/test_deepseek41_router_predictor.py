@@ -17,12 +17,11 @@ from hyperflare_recipes.recipes.deepseek41.decoder import _router_residual
 from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope
-from tests.recipes.test_deepseek41_offload_draft_experts import _export
+from tests.recipes.deepseek41_export_helper import _export
 
 
 def test_router_cli():
     params, context = _export("--offload-predictor", "router", "--offload-defer-predict-join")
-    assert params.tiered_moe_offload.router_threshold == 1.1
     assert params.tiered_moe_offload.predictor_weights is None
     args = params.reproduction_args(context)
     assert args[args.index("--offload-predictor") + 1] == "router"
@@ -41,7 +40,7 @@ def test_router_export(tmp_path):
     group.add_arguments(parser, context)
     flags = [
         "--enable-offload", "--offload-predictor", "router",
-        "--offload-router-threshold", "0.9", "--offload-defer-predict-join",
+        "--offload-defer-predict-join",
     ]
     resolved = group.resolve(parser.parse_args(flags), None, "", context)
     params = replace(defaults, tiered_moe_offload=resolved)
@@ -54,24 +53,20 @@ def test_router_export(tmp_path):
     assert params.offload_decode_tokens(world_size=1, trellismx=True) == 16
     entries = params.manifest_parameters(context)
     assert ("offload_predictor", ParameterScope.DEPLOYMENT, "router") in entries
-    assert ("offload_router_threshold", ParameterScope.DEPLOYMENT, 0.9) in entries
     restored = group.from_manifest({key: value for key, _, value in entries})
-    assert restored.predictor_mode == "router" and restored.router_threshold == 0.9
+    assert restored.predictor_mode == "router"
     identity = TieredMoeAttachment.identity_fields_for(resolved, world_size=1)
     assert identity["tiered_moe_weights"] == ""
     assert identity["tiered_moe_offload"] == "router"
-    assert identity["tiered_moe_router_threshold"] == "0.9"
+    assert identity["tiered_moe_router_threshold"] == "1.1"
     resident, offload = params.unified_export_entries(context, kernel_cache=tmp_path)
     assert resident.parameters.tiered_moe_offload.predictor_mode == "auto"
-    assert resident.parameters.tiered_moe_offload.router_threshold == 1.1
     assert "--offload-router-threshold" in resident.strip_flags
-    assert offload.parameters.tiered_moe_offload.router_threshold == 0.9
     with pytest.raises(UsageError, match="TrellisMX"):
         params.offload_decode_tokens(world_size=1, trellismx=False)
     with pytest.raises(UsageError, match="TP2 cross-layer slabs"):
         resolved.validate(replace(context, world_size=2))
-    for updates in (dict(predictor_weights="external"), dict(router_threshold=float("nan")),
-                    dict(router_threshold=-0.1), dict(predictor_mode="direct")):
+    for updates in (dict(predictor_weights="external"), dict(predictor_mode="direct")):
         with pytest.raises(UsageError):
             replace(resolved, **updates).validate(context)
 

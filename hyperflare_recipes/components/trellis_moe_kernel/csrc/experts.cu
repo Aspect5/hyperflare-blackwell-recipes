@@ -1,7 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Projections and rotations from Claude's g12x/src/fc_b.cu and fc_kern.cu.
-// OpenAI Codex GPT-6 adapted routing, launches and merging for Recipes and wrote the tests.
 
 #include "../../tiered_moe_kernel/csrc/arrival.cuh"
 #include "../../tiered_moe_kernel/csrc/routes.cuh"

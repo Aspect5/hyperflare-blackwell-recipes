@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Static DSpark selection from Claude's dsel.cu, ported by OpenAI GPT-6 Codex."""
 
 import torch
 from ignition.preparation.persistent import persistent_copy

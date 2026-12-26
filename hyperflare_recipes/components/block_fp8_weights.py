@@ -297,7 +297,6 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         # The four-group TP2 WO-A tile duplicate cannot share the packed representation.
         if 2 in pack_output:
             tiled = False
-        # Claude's packed format, Codex (GPT-6) transient storage and fallback.
         pack_transient = bool(contiguous_pair or pack_output)
         a, sa, ra, ca = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=pack_transient)
         b, sb, rb, cb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=pack_transient)

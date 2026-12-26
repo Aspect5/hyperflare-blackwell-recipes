@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the five-block clusters. Codex (GPT-6) wrote the Recipes adapter.
 
 """Lagged residual mixing for a single SM120 device, one to sixteen tokens."""
 

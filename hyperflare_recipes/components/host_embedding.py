@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Batched embedding loads: Claude (g12x/src/embed.cu), Triton port and checks by OpenAI Codex GPT-6.
 
 """Vectorized 16-byte host-table embedding gather for decode, verification, draft, and row-sharded prefill.
 

@@ -3,8 +3,7 @@
 
 """Online verification cost for serialized TP1 DSpark rounds.
 
-Claude designed the fading fit and confidence model. GPT-6 Codex ported
-them to Recipes. A verifier that tests the last inspected draw may charge
+A verifier that tests the last inspected draw may charge
 its learned cost directly. Other rounds use the proposal mean, since the
 decision to test a draft must precede any inspection of its value.
 """

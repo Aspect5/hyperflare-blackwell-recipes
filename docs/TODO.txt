@@ -1,6 +1,6 @@
-[ ] Qualify DeepSeek V4.1 SM120 cross-layer slabs with tiered DSpark, packed
+[ ] Qualify DeepSeek V4.1 SM120 cross-layer slabs with packed
     dense and vocabulary projections, and dense L2 prefetch on TP1 and TP2.
-    Include TP1 row pricing, draft route cutoff and both prefill ring sizes.
+    Include draft route cutoff.
     Require checkpoint replay, no compute wait before logits, and mean absolute
     forced-token logprob change below 0.001 nats on each independent start.
 

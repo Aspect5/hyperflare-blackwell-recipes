@@ -1,8 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Magnitude prediction and threshold search by Claude. Native integration,
-// page encoding and tests by OpenAI Codex GPT-6. Persistent fused scale
-// expansion by Gemini.
 #include "derived.cuh"
 #include "derived_launch.cuh"
 

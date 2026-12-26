@@ -1,7 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude designed the resident-first scheduler and software pipeline in g12v/src/fc_b.cu.
-// OpenAI GPT-6 Codex adapted the scheduler and completion protocol for Recipes.
 
 // Included in namespace trellis after the projection and rotation helpers.
 

@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Batched embedding loads: Claude (g12x/src/embed.cu), Triton port and checks by OpenAI Codex GPT-6.
 
-# Row pricing: Claude designed the price rule (price/price.cuh); port2
-# (GPT-6 Codex) wrote the causal cost patch. Depth (GPT-6 Codex) adapted it
 # for measured single-rank replay and checked the CPU policy.
 
 """Prepare DeepSeek text weights, file-backed Engram tables, and native graph catalogs."""
@@ -166,14 +163,9 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
 
     if isinstance(getattr(weights, "head", None), ResidualHead):
         ns["residual_vocabulary"] = "nvfp4-residual-v1"
-    if policy is not None and policy.memory.draft_expert_host_layers:
-        ns["draft_expert_host_layers"] = policy.memory.draft_expert_host_layers
-    if policy is not None and policy.memory.tiered_draft_experts:
-        ns["tiered_draft_experts"] = True
     if policy is not None and policy.memory.batch_embedding_loads:
         ns["batch_embedding_loads"] = True
     steering = getattr(weights, "steering", None)
-    # OpenAI Codex GPT-6: separate forwards using Claude's samp.cu verification kernels.
     if policy is not None and policy.decode.fuse_chain_checks:
         ns["fuse_chain_checks"] = True
     if policy is not None and policy.decode.fuse_target_sampling:
@@ -184,10 +176,6 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
             ns["dense_l2_prefetch_fused"] = True
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
-    if policy is not None and policy.tiered_offload and policy.decode.persistent_decode:
-        ns["offload_persistent_decode"] = True
-    if policy is not None and policy.decode.offload_split_mhc:
-        ns["offload_split_mhc"] = True
     if policy is not None and getattr(policy.decode, "offload_short_attention", False):
         ns["offload_short_attention"] = True
     if policy is not None and getattr(policy.decode, "offload_cluster_mhc", False):
@@ -195,7 +183,6 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     if policy is not None and getattr(policy.decode, "draft_int2_tensor_cores", False):
         ns["draft_int2_tensor_cores"] = True
     # A rejected matrix retains b12x storage. Cache by actual representation,
-    # not just by the requested packing policy (Claude format, Codex GPT-6 port).
     from hyperflare_recipes.components.packed_dense import PackedMXFP8
 
     for key, label in (("qkv_a", "qkv"), ("q_b", "query")):
@@ -519,10 +506,8 @@ class PreparationConfig(BasePreparationConfig):
             row_shard_prefill=self.row_shard_prefill,
             row_shard_attention=self.row_shard_attention,
             packed_prefill=self.packed_prefill,
-            offload_persistent_decode=self.parameters.offload_persistent_decode,
             dense_l2_prefetch_nonblocking=self.parameters.dense_l2_prefetch_nonblocking,
             dense_l2_prefetch_fused=self.parameters.dense_l2_prefetch_fused,
-            offload_split_mhc=self.parameters.offload_split_mhc,
             vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
             stream_overlap=self.stream_overlap,
             dspark=self.dspark,
@@ -542,8 +527,6 @@ class PreparationConfig(BasePreparationConfig):
             batch_embedding_loads=self.parameters.batch_embedding_loads,
             fuse_chain_checks=self.parameters.fuse_chain_checks,
             fuse_target_sampling=self.parameters.fuse_target_sampling,
-            draft_expert_host_layers=self.parameters.draft_expert_host_layers,
-            tiered_draft_experts=self.parameters.offload_draft_experts == "tiered",
             trellismx=self.trellismx_sidecar_sha256 is not None,
             dcp=self.dcp,
             dcp_degree=self.dcp_degree if self.dcp else None,
@@ -664,14 +647,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def stationary_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
-        if not getattr(self.parameters, "layer_stationary_prefill", False):
-            return ()
-        chunk = self.prefill_chunk_size
-        return tuple(
-            (batch, chunk // batch, chunk)
-            for batch in (2, 4, 8, 16)
-            if batch <= self.max_active and chunk // batch >= 8192
-        )
+        return ()
 
     @property
     def packed_prefill_max_tokens(self) -> int:
@@ -725,8 +701,6 @@ class PreparationConfig(BasePreparationConfig):
         from hyperflare_recipes.components.compressed_mla import validate_mla_compute_mode
 
         validate_mla_compute_mode(self.mla_compute_mode)
-        if self.parameters.dspark_intermediate_widths and (self.is_dfly2 or not self.draft_tokens or self.sm103):
-            raise ValueError("--dspark-intermediate-widths requires positive DSpark depth on SM120 or SM121")
         self.speculative_shapes
         self.packed_speculative_shapes
         drafting = self.dspark and self.draft_tokens > 0
@@ -803,8 +777,6 @@ class PreparationConfig(BasePreparationConfig):
                 "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, TP1/TP2/TP3/TP6 with EXL3, "
                 "or explicit SM103 TP1 preparation"
             )
-        # Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-        # for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
         if self.parameters.draft_block_verification and (self.sm103 is not None or len(self.devices) != 1):
             raise ValueError("block verification requires a single standard DSpark rank")
         if self.is_dfly2 and len(self.devices) < 2:
@@ -886,9 +858,6 @@ class PreparationConfig(BasePreparationConfig):
             stream_overlap=self.stream_overlap,
             supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
         )
-        if getattr(self.parameters, "prefill_tile", 0):
-            return tuple(n for n in (256, 512, 1024, 2048, 4096, 8192, 32768, 65536, 131072)
-                         if n <= self.prefill_chunk_size)
         ladder = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
         policy = getattr(self, "policy", None)
         kept = None if policy is None else policy.prefill.prefill_graphs
@@ -920,14 +889,10 @@ class PreparationConfig(BasePreparationConfig):
             if width == 1) if self.dspark else ()
 
     @property
-    def dspark_intermediate_widths(self):
-        return self.parameters.dspark_intermediate_widths
-
-    @property
     def packed_speculative_depths(self):
         # Grammar delivery sizes its buffer from the same catalogs as
         # capture. A width-only budget need not cover every draft depth.
-        return self.sm103 is not None or self.dspark_intermediate_widths
+        return self.sm103 is not None
 
     @property
     def packed_speculative_shapes(self):
@@ -945,15 +910,6 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_speculative_depth_shapes(self):
-        if self.dspark_intermediate_widths:
-            from ignition.components.capacity import sparse_speculative_widths
-
-            cap = self.speculative_token_capacity
-            if self.policy is not None and self.policy.decode.prune_wide_p64:
-                cap = min(cap, 64)
-            return _packed_speculative_depth_shapes(
-                self.max_active, sparse_speculative_widths(self.draft_tokens), cap, self.speculative_graph_budget,
-            )
         return _packed_speculative_depth_shapes(self.max_active, self.speculative_widths,
             self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
 
@@ -1033,9 +989,6 @@ _SPECULATION_POLICY = _SpeculationPolicy()
 
 def _packed_rounds(config):
     """Return batch, advertised width, packed target rows and proposal depth."""
-    if getattr(config, "dspark_intermediate_widths", False):
-        return tuple((batch, width, tokens, width - 1)
-                     for batch, width, tokens in config.packed_speculative_depth_shapes)
     return tuple((batch, max(config.speculative_widths), tokens,
                   config.draft_tokens if config.is_dfly2 else _packed_proposal_depth(batch, tokens, config.draft_tokens))
                  for batch, tokens in config.packed_speculative_shapes)
@@ -1078,15 +1031,12 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             "speculative_prefix_limits",
         )
         rounds = _packed_rounds(config)
-        compact = getattr(config, "dspark_intermediate_widths", False)
         proposals = {}
         backbones = {}
         for batch, depth in sorted({(b, d) for b, _, _, d in rounds}, reverse=True):
             name = f"proposal{batch}x{depth + 1}"
             options = {}
-            if compact:
-                options["draft_block_size"] = depth
-            elif batch in backbones:
+            if batch in backbones:
                 options["draft_backbone"] = backbones[batch]
             source = glue(PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                 proposal_only=True, **options))
@@ -1100,7 +1050,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                             source.full_proposal, (PreparedMarkovProposals, PreparedVocabularySoftmax)))):
                     raise ValueError("speculative streams require 64-bit draft sampling")
             proposals[(batch, depth)] = source
-            if not compact and not config.is_dfly2:
+            if not config.is_dfly2:
                 backbones.setdefault(batch, getattr(source, "draft", None))
     else:
         rounds = ()
@@ -2953,7 +2903,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 def _prepare_rank_impl(
     snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
 ):
-    if (config.parameters.draft_row_pricing or config.parameters.draft_adaptive_pricing) and (config.sm103 is not None or len(config.devices) != 1):
+    if config.parameters.draft_adaptive_pricing and (config.sm103 is not None or len(config.devices) != 1):
         raise ValueError("measured draft pricing requires a single standard DSpark rank")
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
@@ -3012,21 +2962,8 @@ def _prepare_rank_impl(
         )
     )
     model_tag = trellismx_predictor_model_tag(tmx_source)
-    if config.parameters.compact_expert_scales and tmx_source is None:
-        raise ValueError("--compact-expert-scales requires a TrellisMX checkpoint")
     offload_params = config.tiered_moe_offload
-    mapped_layers = config.parameters.draft_expert_host_layers
-    tiered_draft = config.parameters.offload_draft_experts == "tiered"
-    draft_tp = tiered_draft and offload_params.cross_layer_slabs and shard.world_size == 2
-    if (mapped_layers or tiered_draft) and (
-        tmx_source is None or not offload_params.enabled or not offload_params.offload_only
-        or (shard.world_size != 1 and not draft_tp) or lcm_shards not in (None, 1, shard.world_size)
-        or not config.dspark or config.is_dfly2
-        or torch.cuda.get_device_capability(device) != (12, 0)
-        or policy is None or policy.memory.draft_expert_host_layers != mapped_layers
-        or policy.memory.tiered_draft_experts != tiered_draft
-    ):
-        raise ValueError("draft expert offload requires SM120 TrellisMX DSpark on TP1 or tiered TP2 slabs")
+    tiered_draft = False
     if tmx_source is not None and offload_params.enabled:
         offload_params = replace(
             offload_params,
@@ -3071,19 +3008,6 @@ def _prepare_rank_impl(
         world_size=shard.world_size,
         lcm_shards=lcm_shards,
     )
-    tile = config.parameters.prefill_tile
-    if tile:
-        if (
-            shard.world_size != 1 or not tiered.enabled or tmx_source is None
-            or config.prompt_logprobs or config.steering_sidecar or config.is_dfly2
-            or any(n > tile and n % tile for n in config.prefill_capacities)
-        ):
-            raise ValueError("tiled prefill requires TP1 TrellisMX offload without scoring, steering or DFly2")
-        tiered.config = replace(
-            tiered.config, prefill_tile=tile, macro_tokens=config.prefill_chunk_size, decoder_start=20,
-            prefill_ring_slots=config.parameters.prefill_ring_slots,
-            max_host_pool_bytes=config.parameters.prefill_ring_host_bytes,
-        )
     if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
         progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
@@ -3098,7 +3022,6 @@ def _prepare_rank_impl(
                                     dspark=config.dspark and not config.is_dfly2,
                                     draft_expert_ids=config.parameters.draft_expert_ids,
                                     draft_quantization=config.parameters.draft_expert_quantization,
-                                    compact_expert_scales=config.parameters.compact_expert_scales,
                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
                                     expert_scale_compression=config.expert_scale_compression,
                                     draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
@@ -3115,7 +3038,6 @@ def _prepare_rank_impl(
                                         config.parameters.pack_vocabulary_head and offload_params.enabled
                                         and tmx_source is not None
                                     ),
-                                    # Claude's exact packing, wired by Codex (GPT-6).
                                     pack_dense_weights=(config.parameters.pack_dense_weights
                                                         if offload_params.enabled and tmx_source is not None else None),
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -3226,7 +3148,7 @@ def _prepare_rank_impl(
         shard=shard,
         lcm_shards=lcm_shards,
         extra_readiness_intervals=1,
-        engram_staging_host=bool(tile or (policy is not None and policy.memory.engram_staging_host)),
+        engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
@@ -3544,19 +3466,15 @@ def _prepare_rank_impl(
             tuning_payload["draft_expert_quantization"] = config.parameters.draft_expert_quantization
             if config.parameters.draft_expert_ids is not None:
                 tuning_payload["draft_expert_ids"] = config.parameters.draft_expert_ids
-        if config.parameters.compact_expert_scales:
-            tuning_payload["compact_expert_scales"] = True
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         draft_options = {
             key: getattr(config.parameters, key)
-            for key in ("offload_draft_rcut", "draft_confidence_cutoff")
+            for key in ("offload_draft_rcut",)
             if getattr(config.parameters, key)
         }
         if pinned_draft_ids is not None:
             draft_options["pinned_draft_ids"] = pinned_draft_ids
         identity_payload = {**tuning_payload, **tiered.identity_fields(), **draft_options}
-        if mapped_layers:
-            identity_payload["draft_expert_host_layers"] = mapped_layers
         if tiered_draft:
             identity_payload["tiered_draft_experts"] = True
         if getattr(weights, "vision_host_region", None) is not None:
@@ -3566,17 +3484,8 @@ def _prepare_rank_impl(
             forward_ns["draft_expert_quantization"] = config.parameters.draft_expert_quantization
             if config.parameters.draft_expert_ids is not None:
                 forward_ns["draft_expert_ids"] = config.parameters.draft_expert_ids
-        if config.parameters.compact_expert_scales:
-            forward_ns["compact_expert_scales"] = True
         if config.parameters.offload_miss_slots is not None:
             forward_ns["offload_miss_slots"] = config.parameters.offload_miss_slots
-        if tile:
-            ring = dict(prefill_tile=tile, prefill_ring_slots=config.parameters.prefill_ring_slots,
-                        prefill_ring_host_bytes=config.parameters.prefill_ring_host_bytes)
-            if stationary_shapes:
-                ring["stationary_prefill_shapes"] = stationary_shapes
-            identity_payload.update(ring)
-            forward_ns.update(ring)
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         if config.dcp_degree > 1:
             forward_ns["dcp_degree"] = config.dcp_degree
@@ -3584,8 +3493,6 @@ def _prepare_rank_impl(
             forward_ns["draft_adaptive_pricing"] = True
         if _uses_speculative_streams(config):
             forward_ns["adaptive_admission_streams"] = True
-        if config.parameters.draft_row_pricing:
-            forward_ns["draft_row_pricing"] = True
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -3629,14 +3536,14 @@ def _prepare_rank_impl(
         else:
             def _new_examples_pool():
                 return contextlib.nullcontext()
-        scratch_tokens = tile or config.prefill_chunk_size
+        scratch_tokens = config.prefill_chunk_size
         candidate_tokens = scratch_tokens
         if (weights.config.decoder_start is not None
                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
             candidate_tokens = max(min(candidate_tokens, 128), packed_max_tokens)
         engram_chunk_rows = 0 if policy is None else int(policy.prefill.engram_chunk_rows)
         share_engram_residual = bool(policy is not None and policy.memory.share_engram_residual)
-        prefill_engram_chunk_rows = 0 if load_engram_full or tile else engram_chunk_rows
+        prefill_engram_chunk_rows = 0 if load_engram_full else engram_chunk_rows
         scratch_options = dict(
             engram_chunk_rows=engram_chunk_rows,
             share_engram_residual=share_engram_residual,
@@ -3795,8 +3702,6 @@ def _prepare_rank_impl(
     has_terminal_prefill = has_terminal_op and weights.config.decoder_start is not None
     if has_terminal_prefill:
         skip_spec = None if policy is None else policy.prefill.prefill_skip_suffix
-        if tile:
-            skip_spec = tuple(n for n in config.prefill_capacities if n >= 4096)
         if skip_spec is not None:
             terminal_capacities = frozenset(
                 encoder_capacities(skip_spec, config.prefill_capacities, chunk=config.prefill_chunk_size)
@@ -3999,11 +3904,8 @@ def _prepare_rank_impl(
             examples_released = True
             release_unused()
             torch.cuda.empty_cache()
-        price_states = [] if config.parameters.draft_row_pricing or config.parameters.draft_adaptive_pricing else None
-        share_pads = (
-            config.dspark_intermediate_widths and policy is not None and policy.world_size == 1 and policy.tiered_offload
-        )
-        with share_catalog_mma_pads() if share_pads else contextlib.nullcontext():
+        price_states = [] if config.parameters.draft_adaptive_pricing else None
+        with contextlib.nullcontext():
             confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
                 price_states=price_states,
                 forward_inputs=forward_inputs,
@@ -4288,7 +4190,6 @@ def _prepare_rank_impl(
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
         + sum(r.nbytes for r in extra_host_regions if hasattr(r, "nbytes"))
-        + mapped_layers * DRAFT_EXPERT_LAYER_BYTES
     )
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,

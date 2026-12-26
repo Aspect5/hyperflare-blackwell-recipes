@@ -96,7 +96,7 @@ def test_cross_layer_slabs(tmp_path):
         top_k=6, kernel_cache=tmp_path, external_experts=True,
     )
     assert attached.config.cross_layer_slabs and attached.config.predictor_mode == "none"
-    for options in (dict(offload_only=False), dict(window_eviction=True),
+    for options in (dict(offload_only=False),
                     dict(predictor_mode="learned"), dict(predictor_mode="direct"), dict(predictor_mode="router")):
         with pytest.raises(UsageError):
             replace(group, **options).validate(context)
@@ -188,7 +188,7 @@ def test_cross_layer_lookahead(tmp_path, wide, mode):
     if mode == "learned":
         flags.extend(["--offload-predictor-weights", str(tmp_path / "predictor.safetensors")])
     else:
-        flags.append("--offload-reuse-bypass-slots")
+        pass
     if wide:
         flags.extend(["--offload-wide-prediction", "--offload-defer-predict-join"])
     params = defaults.resolve(parser.parse_args(flags), None, "", context)
@@ -208,21 +208,17 @@ def test_cross_layer_lookahead(tmp_path, wide, mode):
     assert config.wide_prediction == config.defer_predict_join == wide
     rows = 16 if wide or mode == "router" else 8
     assert config.prediction_rows == rows
-    assert replace(config, cross_layer_slabs=False, reuse_bypass_slots=False).prediction_rows == rows
+    assert replace(config, cross_layer_slabs=False).prediction_rows == rows
     assert attached.identity_fields()["tiered_moe_cross_layer_slabs"] == "1"
     assert attached.identity_fields()["tiered_moe_offload"] == mode
     with pytest.raises(ValueError, match="single-strict"):
         replace(config, prefetch_policy="adaptive")
     if mode == "router":
-        assert config.reuse_bypass_slots and config.predictor_weights_path is None
+        assert config.predictor_weights_path is None
         assert attached.identity_fields()["tiered_moe_weights"] == ""
         group.validate(replace(context, world_size=2))
         with pytest.raises(UsageError):
-            replace(group, cross_layer_slabs=False, reuse_bypass_slots=False).validate(replace(context, world_size=2))
-        with pytest.raises(UsageError, match="same-layer"):
-            replace(group, router_threshold=0.85).validate(context)
-        with pytest.raises(ValueError, match="same-layer"):
-            replace(config, router_threshold=0.85)
+            replace(group, cross_layer_slabs=False).validate(replace(context, world_size=2))
 
 
 def test_early_router(tmp_path):
@@ -273,33 +269,27 @@ def test_shared_slab_policy(tmp_path):
     )
     parser = argparse.ArgumentParser()
     defaults.add_arguments(parser, context)
-    reuse = "--offload-reuse-bypass-slots"
     flags = [
-        "--enable-offload", "--offload-only", "--offload-cross-layer-slabs", reuse,
+        "--enable-offload", "--offload-only", "--offload-cross-layer-slabs",
         "--offload-decayed-admission", "--offload-idle-refill", "--offload-refill-window-us", "1600",
     ]
-    assert not defaults.tiered_moe_offload.reuse_bypass_slots
     params = defaults.resolve(parser.parse_args(flags), None, "", context)
     context = replace(context, root=params)
     params.validate(context)
     group = params.tiered_moe_offload
     assert set(group.reproduction_args(context)) == set(flags)
     values = {k: v for k, _, v in params.manifest_parameters(context)}
-    assert values["offload_reuse_bypass_slots"] is True
     restored = defaults.from_manifest(values).tiered_moe_offload
-    assert restored.reuse_bypass_slots and restored.idle_refill and restored.decayed_admission
+    assert restored.idle_refill and restored.decayed_admission
     assert restored.refill_window_us == 1600
     attached = TieredMoeAttachment.configure(
         group, model_tag="deepseek41", num_layers=40, num_experts=384, hidden_size=5120, intermediate_size=2304,
         top_k=6, kernel_cache=tmp_path, external_experts=True,
     )
-    assert attached.config.reuse_bypass_slots and attached.config.idle_refill and attached.config.decayed_admission
-    assert attached.identity_fields()["tiered_moe_reuse_bypass_slots"] == "1"
-    with pytest.raises(UsageError, match=reuse):
-        replace(group, cross_layer_slabs=False, decayed_admission=False).validate(context)
+    assert attached.config.idle_refill and attached.config.decayed_admission
     group.validate(replace(context, world_size=2))
     with pytest.raises(UsageError, match="idle-refill"):
-        replace(group, cross_layer_slabs=False, reuse_bypass_slots=False, decayed_admission=False).validate(
+        replace(group, cross_layer_slabs=False, decayed_admission=False).validate(
             replace(context, world_size=2)
         )
 

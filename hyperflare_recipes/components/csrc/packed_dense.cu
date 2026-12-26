@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude designed and wrote pkf.cuh, feed.cuh and gemv_pack.cu.
-// Codex (GPT-6) ported the kernels, bounded the exception lookup, added
-// non-finite rejection, explicit storage, bindings and tests.
+// Non-finite rejection, explicit storage, bindings and tests.
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -405,7 +403,6 @@ __global__ __launch_bounds__(256) void expand(uint8_t* values, uint8_t* scales, 
 #include "packed_query.cuh"
 #include "packed_bf16.cuh"
 
-// Tensor integration and validation by Codex (GPT-6).
 namespace {
 using Pair = std::tuple<at::Tensor, at::Tensor>;
 template <class Op>

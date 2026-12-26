@@ -474,45 +474,6 @@ def test_persistent_offload_requires_sm120_tp1_trellismx_opt_in():
         assert not DeepSeek41TP3Policy.resolve(**(opts | change)).decode.persistent_decode
 
 
-@pytest.mark.parametrize("predictor", ["learned", "direct", "none"])
-def test_persistent_offload_export_preserves_predictor(predictor):
-    from ignition.cli import parse_args, preparation
-    from ignition.errors import UsageError
-    from ignition.parameters import ParameterContext
-    from hyperflare_recipes.recipes import recipes, resolve
-    from hyperflare_recipes.recipes.deepseek41.bootstrap import build_forward_namespace
-
-    alias = "deepseek-v4.1-flash-1214"
-    model = resolve(alias)
-    args = parse_args(
-        ["export", alias, "--enable-offload", "--offload-only", "--offload-predictor", predictor,
-         "--offload-persistent-decode", "--draft-resident-experts", "48", "--offload-miss-slots", "64",
-         "--offload-window-eviction", "--dspark-intermediate-widths", "--mtp-draft-tokens", "7"],
-        recipes=recipes(),
-    )
-    params = preparation.resolve_parameters(model, args)
-    context = ParameterContext(
-        recipe=model.recipe, checkpoint=model.checkpoint, command="export",
-        world_size=1, root=params, defaults=model.recipe.parameters,
-    )
-    params.validate(context)
-    assert params.tiered_moe_offload.resolved_predictor_mode(world_size=1) == predictor
-    policy = params.resolve_policy(context, trellismx=True)
-    assert policy.decode.persistent_decode
-    assert build_forward_namespace(None, policy)["offload_persistent_decode"]
-    assert params.without_speculation().resolve_policy(context, trellismx=True).decode.persistent_decode
-    assert params.draft_resident_experts == 48 and params.offload_miss_slots == 64
-    assert params.dspark_intermediate_widths and params.tiered_moe_offload.window_eviction
-    for options in (
-        dict(fuse_trellis_experts=True),
-        dict(resident_first=True, concurrent_wait=True, fuse_trellis_experts=True, single_pass_trellis_experts=True),
-        dict(request_before_shared=True),
-    ):
-        incompatible = replace(params, tiered_moe_offload=replace(params.tiered_moe_offload, **options))
-        with pytest.raises(UsageError, match="--offload-persistent-decode"):
-            incompatible.validate(replace(context, root=incompatible))
-
-
 def test_offloaded_trellis_requires_a_bound_p8_pool():
     from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
 

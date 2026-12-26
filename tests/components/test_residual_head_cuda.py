@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Codex (GPT-6) tested Claude's paired vocabulary format and projection.
 
 """Check all residuals, full-vocabulary logits, output guards and replay."""
 

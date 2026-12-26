@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude's g12-8 tile scheduling, adapted for Recipes by OpenAI GPT-6 Codex.
 
 #pragma once
 #include <cstdint>

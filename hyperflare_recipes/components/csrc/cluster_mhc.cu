@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude wrote the hc8 cluster algorithm. Codex (GPT-6) adapted it to Recipes.
 // Five blocks exchange row sums in cluster memory. Arithmetic order and rounding
 // are explicit, including the BF16 boundaries between the two mixing operations.
 #include <ATen/ATen.h>

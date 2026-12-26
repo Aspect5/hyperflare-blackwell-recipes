@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the paired layout. Codex (GPT-6) adapted the layout
-# checks from port1's residual_head.py and wrote the Recipes projection.
+# Layout checks and the Recipes projection.
 
 """Restore every BF16 vocabulary weight from an immutable NVFP4 draft and residual."""
 

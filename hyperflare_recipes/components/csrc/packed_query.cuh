@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude designed and wrote gemm_q.cu and gemv_pk4.cu.
-// Codex (GPT-6) ported the query projection to stream-ordered execution,
-// shared the one- and two-group paths and made rotation optional.
+// Shares the one- and two-group paths and makes rotation optional.
 #pragma once
 #include <cuda_runtime.h>
 namespace gq {

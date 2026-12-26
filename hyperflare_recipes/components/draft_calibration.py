@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
+"""Fitted DSpark overlap coefficients.
 
-"""Fitted DSpark overlap coefficients from Claude's conf_tab.inc.
-
-GPT-6 Codex converted the FP32 values to Python literals. Layout: hidden
-projection [5120], input [16,4], position bias [7,16], output [16],
+Layout: hidden projection [5120], input [16,4], position bias [7,16], output [16],
 linear terms [4] and position intercept [7].
 """
 

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the scaled FP8 format; Codex (GPT-6) wrote the Recipes adapter.
 
 """Lossless scaled E4M3 storage for SM12x dense projections."""
 

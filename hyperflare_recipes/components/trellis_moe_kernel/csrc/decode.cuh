@@ -1,7 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// TrellisMX decoder and MMA from Claude's g12x/src/fc_b.cu.
-// OpenAI Codex GPT-6 adapted the scale reader, ported the kernels and wrote the tests.
 
 #pragma once
 #include <cstdint>

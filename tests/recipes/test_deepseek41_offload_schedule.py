@@ -12,7 +12,7 @@ from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope
 
 
-@pytest.mark.parametrize("option", ["request_before_shared", "defer_predict_join", "defer_shared_launch"])
+@pytest.mark.parametrize("option", ["request_before_shared", "defer_predict_join"])
 def test_offload_schedule(tmp_path, option):
     defaults = RECIPE.parameters
     field = "offload_" + option

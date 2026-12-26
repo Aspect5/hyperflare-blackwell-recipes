@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Codex (GPT-6) adapted Claude's packed projection to the b12x split-K contract.
 
 """Consume packed Q/KV down weights without changing the normalization or cache format."""
 

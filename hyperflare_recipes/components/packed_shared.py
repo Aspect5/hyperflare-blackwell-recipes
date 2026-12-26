@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the CUDA projection. Codex (GPT-6) wrote the shared-expert adapter.
 
 """Run the shared gate/up projection with scratch owned by the fork and join."""
 

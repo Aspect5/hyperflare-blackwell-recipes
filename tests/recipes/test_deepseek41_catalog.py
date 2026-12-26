@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-# for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
 
 """V4.1 registers packed rounds while retaining target-only DSpark continuations."""
 

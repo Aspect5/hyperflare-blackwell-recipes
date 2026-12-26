@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Batched embedding loads: Claude (g12x/src/embed.cu), Triton port and checks by OpenAI Codex GPT-6.
 
 """Typed capability- and VRAM-driven policy for DeepSeek-V4.1 TP=3 and TP=4 serving.
 
@@ -529,7 +528,6 @@ class DecodeFusionPolicy:
     verify_correction_block: int = 256
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
-    # OpenAI Codex GPT-6: dispatch for Claude's samp.cu verification kernels.
     fuse_chain_checks: bool = False
     fuse_target_sampling: bool = False
     dense_l2_prefetch_nonblocking: bool = False

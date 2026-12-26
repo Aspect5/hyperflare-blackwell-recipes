@@ -592,7 +592,6 @@ void tiered_moe_init(
 // Supports both standalone single-extent TrellisMX (atoms_per_expert <= 1) and canonical multi-atom
 // TrellisMX (atoms_per_expert > 1, C extents per expert, followed by GDDR7 in-place de-interleave).
 
-// Claude's DSpark selection, ported to the shared directory by GPT-6 Codex.
 constexpr int PINNED_DRAFT_COUNT = 200;
 
 __global__ void tiered_moe_init_varrate_kernel(

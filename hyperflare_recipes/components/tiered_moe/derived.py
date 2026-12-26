@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# TrellisMX scale integration by OpenAI Codex GPT-6.
 
 """Lossless target scales for the hybrid TrellisMX external pool."""
 

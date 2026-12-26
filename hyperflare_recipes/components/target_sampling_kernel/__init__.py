@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed and wrote tgt.cu. OpenAI Codex GPT-6 ported the kernels and wrote the Recipes integration and tests.
 
 """Single-rank speculative target filtering. Sampling and RNG reservations stay in FlashInfer."""
 

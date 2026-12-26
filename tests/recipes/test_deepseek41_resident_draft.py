@@ -20,12 +20,21 @@ def _profile(count):
     return {str(layer): [(11 * i + layer) % 128 for i in range(count)] for layer in range(3)}
 
 
-def test_resident_expert_cli_and_weight_identity(tmp_path):
+def _profile(count=None):
+    counts = (count, count, count) if count is not None else (100, 64, 36)
+    return {str(layer): [(11 * i + layer) % 128 for i in range(counts[layer])] for layer in range(3)}
+
+
+def _int2(profile):
+    return replace(RECIPE.parameters, draft_expert_quantization="int2", draft_resident_profile=profile)
+
+
+def test_resident_profile_cli_and_weight_identity(tmp_path):
     context = ParameterContext()
     path = tmp_path / "profile.json"
-    profile = _profile(48)
+    profile = _profile()
     path.write_text(json.dumps(profile))
-    flags = ["--draft-resident-experts", "48", "--draft-resident-profile", str(path)]
+    flags = ["--draft-quantization", "int2", "--draft-resident-profile", str(path)]
     params = RECIPE.parameters
     parser = argparse.ArgumentParser()
     params.add_arguments(parser, context)
@@ -40,9 +49,7 @@ def test_resident_expert_cli_and_weight_identity(tmp_path):
         return {key: value for key, scope, value in parameters.manifest_parameters(context)
                 if scope is ParameterScope.DRAFT_WEIGHT}
 
-    assert "draft_resident_experts" not in identity(params)
     original = identity(parsed)
-    assert original["draft_resident_experts"] == 48
     saved = {key: value for key, _, value in parsed.manifest_parameters(context)}
     assert json.loads(saved["draft_resident_profile"]) == {k: sorted(v) for k, v in profile.items()}
     profile["0"].reverse()
@@ -58,37 +65,28 @@ def test_resident_expert_cli_and_weight_identity(tmp_path):
 
 
 @pytest.mark.parametrize("bad", [None, [], {}, {"0": [1, 2, 3]}, *(
-    {**_profile(3), "1": ids} for ids in ([0, 1], [1, 1, 2], [0, -1, 2], [1, 2, 128], [False, 1, 2], [0, 1.0, 2])
+    {**_profile(), "1": ids} for ids in ([0, 1], list(range(62)) + [1, 1], list(range(63)) + [-1],
+                                        list(range(63)) + [128], [False, *range(63)], [1.0, *range(63)])
 )])
 def test_invalid_resident_profiles(tmp_path, bad):
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps(bad))
-    params = replace(RECIPE.parameters, draft_resident_experts=3, draft_resident_profile=str(profile))
+    params = _int2(str(profile))
     with pytest.raises(UsageError):
         params.validate(ParameterContext())
 
 
-@pytest.mark.parametrize("count", [2, 129, True, 3.5])
-def test_invalid_counts(count):
-    with pytest.raises(UsageError):
-        _ = replace(RECIPE.parameters, draft_resident_experts=count).draft_expert_ids
-
-
 def test_duplicate_layer_rejected():
-    profile = '{"0":[0,1,2],"0":[2,3,4],"1":[0,1,2],"2":[0,1,2]}'
-    params = replace(RECIPE.parameters, draft_resident_experts=3, draft_resident_profile=profile)
+    profile = '{"0":' + json.dumps(_profile()["0"]) + ',"0":' + json.dumps(_profile()["0"]) + ',"1":' + json.dumps(_profile()["1"]) + ',"2":' + json.dumps(_profile()["2"]) + '}'
+    params = _int2(profile)
     with pytest.raises(UsageError, match="duplicate layer"):
         params.validate(ParameterContext())
 
 
-def test_profile_requires_positive_dspark_depth():
-    params = RECIPE.parameters
-    with pytest.raises(UsageError):
-        _ = replace(params, draft_resident_profile="profile.json").draft_expert_ids
-    for spec in (None, replace(params.speculation, method="dfly2", draft_tokens=5)):
-        with pytest.raises(UsageError):
-            _ = replace(params, draft_resident_experts=32, speculation=spec).draft_expert_ids
-    assert replace(params, draft_resident_experts=16).draft_expert_ids == (tuple(range(16)),) * 3
+def test_profile_requires_int2():
+    params = replace(RECIPE.parameters, draft_resident_profile=json.dumps(_profile()))
+    with pytest.raises(UsageError, match="requires --draft-quantization int2"):
+        _ = params.draft_expert_ids
 
 
 @pytest.mark.parametrize("count", COUNTS)
@@ -152,13 +150,13 @@ def _compact_routes(logits, bias):
 def test_compact_top3_matches_masked_checkpoint(tmp_path, count):
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(_profile(count)))
-    params = replace(RECIPE.parameters, draft_resident_experts=count, draft_resident_profile=str(path))
+    layers = tuple(tuple(sorted(v)) for v in _profile(count).values())
     # Include exact ties, rank changes from correction bias and removed unmasked winners.
     columns = torch.arange(128, dtype=torch.float32)
     logits = torch.stack((columns / 8, -columns / 8, torch.zeros_like(columns), columns.remainder(7)))
     bias = columns.remainder(5) / 4
     scores = torch.nn.functional.softplus(logits).sqrt()
-    for layer in params.draft_expert_ids:
+    for layer in layers:
         ids = torch.tensor(layer)
         indices = ids if count < 128 else None
         active = torch.zeros(128, dtype=torch.bool).index_fill_(0, ids, True)

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# OpenAI Codex GPT-6 wrote the policy checks for the Triton port of Claude's samp.cu.
 
 """Keep fused verification local to single-rank TrellisMX offload with DSpark."""
 

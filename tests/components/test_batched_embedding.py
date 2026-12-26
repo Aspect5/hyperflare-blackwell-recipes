@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# OpenAI Codex GPT-6 wrote these checks for the Triton port of Claude's embed.cu.
 
 """Check the decode embedding policy, cached noise row and captured live masks."""
 

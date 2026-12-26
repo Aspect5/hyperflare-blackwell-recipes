@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed the packed kernels. Codex (GPT-6) wrote the b12x output adapter.
 
 """Keep grouped attention weights compressed between calls, independently for each matrix."""
 

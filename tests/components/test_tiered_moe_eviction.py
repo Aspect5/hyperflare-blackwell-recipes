@@ -145,29 +145,3 @@ def test_protection_and_strict_replacement(eviction_binary):
     # Tied victims use expert ID, tied arrivals use first occurrence.
     assert simulate(eviction_binary, [[3, 2], [5]], [3, 2])[-1] == ((5,), (2,))
     assert simulate(eviction_binary, [[5, 4], [5]], [3]) == [((5, 4), (3,)), ((), ())]
-
-
-@pytest.mark.parametrize("decayed", [False, True])
-def test_window_export(tmp_path, decayed):
-    from hyperflare_recipes.components.tiered_moe import TieredMoeAttachment
-    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
-
-    ctx = ParameterContext(command="export", world_size=1, root=RECIPE.parameters)
-    params = RECIPE.parameters.tiered_moe_offload
-    assert not params.window_eviction
-    with pytest.raises(UsageError, match="requires --enable-offload"):
-        replace(params, window_eviction=True).validate(ctx)
-    params = replace(
-        params, enabled=True, window_eviction=True, predictor_mode="none",
-        decayed_eviction=decayed, decayed_admission=decayed,
-    )
-    params.validate(ctx)
-    assert "--offload-window-eviction" in params.reproduction_args(ctx)
-    assert ("offload_window_eviction", ParameterScope.DEPLOYMENT, True) in params.manifest_parameters(ctx)
-    resident, pool = params.unified_export_variants(ctx, kernel_cache=tmp_path)
-    assert "--offload-window-eviction" in resident.strip_flags
-    assert not resident.group.window_eviction and pool.group.window_eviction
-    assert pool.group.decayed_eviction == pool.group.decayed_admission == decayed
-    base = replace(pool.group, window_eviction=False)
-    assert pool.group.adjust_weights_bytes(0, ctx) - base.adjust_weights_bytes(0, ctx) == 40 * 769 * 8
-    assert TieredMoeAttachment.identity_fields_for(base) != TieredMoeAttachment.identity_fields_for(pool.group)

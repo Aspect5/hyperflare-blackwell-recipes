@@ -17,7 +17,6 @@ from ignition.parameters import ParameterContext, ParameterScope
 from ignition.planning import UsageError
 
 from hyperflare_recipes.components.draft_int2 import Int2Projection, PreparedInt2Experts, pack_int2
-from hyperflare_recipes.components.tiered_moe.experts import _requires_tiling
 from hyperflare_recipes.components.tiered_moe.packer import SizeClassLayout
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
 from hyperflare_recipes.recipes import recipes, resolve
@@ -80,7 +79,7 @@ def _parameters(world):
     alias = "deepseek-v4.1-flash-1214"
     model = resolve(alias)
     flags = ["--enable-offload", "--offload-only", "--offload-predictor", "none",
-             "--draft-quantization", "int2", "--offload-single-prefill-bank", "--compact-expert-scales"]
+             "--draft-quantization", "int2"]
     args = parse_args(["export", alias, *flags], recipes=recipes())
     params = preparation.resolve_parameters(model, args)
     ctx = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint, command="export",
@@ -112,7 +111,7 @@ def test_tp2_compact_int2():
     stored = sum(int2_draft_bytes(2, 200))
     assert stored == 200 * (3 * 5120 * 1152 * 17 // 64 + 4 * (2 * 1152 + 5120))
     assert before - params.adjust_weights_bytes(original, ctx) == sum(int2_draft_bytes(2)) - stored
-    for invalid in (replace(params, draft_resident_profile=None), replace(params, draft_confidence_cutoff=.5),
+    for invalid in (replace(params, draft_resident_profile=None),
                     replace(params, tiered_moe_offload=base.tiered_moe_offload)):
         with pytest.raises(UsageError):
             invalid.validate(replace(ctx, root=invalid))
@@ -123,18 +122,15 @@ def test_reclaim_export(world, tmp_path):
     params, ctx = _parameters(world)
     entries = params.manifest_parameters(ctx)
     assert ("draft_expert_quantization", ParameterScope.DRAFT_WEIGHT, "int2") in entries
-    assert ("compact_expert_scales", ParameterScope.TARGET_WEIGHT, True) in entries
-    assert ("offload_single_prefill_bank", ParameterScope.DEPLOYMENT, True) in entries
     saved = {k: v for k, _, v in entries}
     rebuilt = ctx.defaults.from_manifest(saved)
     assert rebuilt.draft_expert_quantization == "int2"
-    assert rebuilt.offload_single_prefill_bank and rebuilt.compact_expert_scales
     baseline = replace(params, draft_expert_quantization=None)
     original = ctx.recipe.base_weights_bytes(ctx.checkpoint, world, params.speculation)
     before = baseline.adjust_weights_bytes(original, replace(ctx, root=baseline))
     saved = sum(draft_expert_savings(0, world)) - sum(int2_draft_bytes(world))
     assert before - params.adjust_weights_bytes(original, ctx) == saved
-    for flag in ("--draft-quantization", "--offload-single-prefill-bank", "--compact-expert-scales"):
+    for flag in ("--draft-quantization",):
         assert flag in params.reproduction_args(ctx)
         assert flag not in ctx.defaults.reproduction_args(ctx)
     staging = params.offload_staging(trellismx=True)
@@ -143,25 +139,9 @@ def test_reclaim_export(world, tmp_path):
         hidden_size=5120, intermediate_size=2304 // world, top_k=6, kernel_cache=tmp_path,
         external_experts=True, world_size=world, **staging,
     ).config
-    assert config.s_active_max == 96
+    assert config.s_active_max == 128
     assert config.prefill_wave_cap == 64
-    # Deliberately place the largest class first. A full cold wave must fit
-    # even when every transfer belongs to that class.
-    sizes = (17694720, 8847360, 9584640, 10321920, 11427840, 12533760, 13271040, 14008320)
-    for n in range(1, 9):
-        rates = tuple(b // world for b in sizes[:n])
-        layout = SizeClassLayout(rates, max(rates), 40 * 384 * max(rates))
-        bank = config.s_active_max * layout.max_slab_bytes
-        assert max(rates) * config.prefill_wave_cap <= bank < max(rates) * 2 * config.prefill_wave_cap
-        assert 16 * config.top_k * max(rates) <= bank
-    for tokens in (1, 8, 16, 17, 64, 128, 8192, 18432):
-        assert _requires_tiling(config, tokens, 6, variable_rate=True) == (tokens > 16)
-    with pytest.raises(ValueError, match="direct decode"):
-        replace(config, max_decode_tokens=17)
-    with pytest.raises(ValueError, match="prompt wave"):
-        replace(config, s_active_prefill=48)
-    for conflict in (dict(offload_draft_experts="tiered"), dict(draft_resident_experts=16),
-                     dict(offload_miss_slots=128), dict(speculation=None)):
+    for conflict in (dict(speculation=None),):
         with pytest.raises(UsageError):
             replace(params, **conflict).validate(ctx)
 

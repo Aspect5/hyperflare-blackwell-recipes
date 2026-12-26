@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Row pricing: Claude designed the price rule (price/price.cuh); port2
-# (GPT-6 Codex) wrote the causal cost patch. Depth (GPT-6 Codex) adapted it
-# for measured single-rank replay and checked the CPU policy.
+# Checked the CPU policy for measured single-rank replay.
 
 """Calibrate the cost of verification rows per packed graph and active count."""
 

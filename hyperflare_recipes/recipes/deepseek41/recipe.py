@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Batched embedding loads: Claude (g12x/src/embed.cu), Triton port and checks by OpenAI Codex GPT-6.
 
-# Row pricing: Claude designed the price rule (price/price.cuh); port2
-# (GPT-6 Codex) wrote the causal cost patch. Depth (GPT-6 Codex) adapted it
 # for measured single-rank replay and checked the CPU policy.
 
 """DeepSeek V4.1 Flash checkpoint, parameters, and tensor-parallel memory geometry."""
@@ -70,10 +67,6 @@ def int2_draft_bytes(world_size: int, experts: int = 384) -> tuple[int, int]:
     elements = experts * 3 * 5120 * (2304 // world_size)
     rows = experts * (2 * (2304 // world_size) + 5120)
     return elements // 4, elements // 64 + rows * 4
-
-
-def _draft_expert_placement(value: str) -> int | str:
-    return value if value == "tiered" else int(value)
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -270,15 +263,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         default_label="off",
         help="share slots by expert size class across layers with decayed eviction and full RAM backing",
     )
-    reuse_bypass_slots: bool = param(
-        False,
-        flag="--offload-reuse-bypass-slots",
-        manifest_key="offload_reuse_bypass_slots",
-        dict_key="offload_reuse_bypass_slots",
-        scope=ParameterScope.DEPLOYMENT,
-        default_label="off",
-        help="reuse completed bypass copies in cross-layer slabs until their slots are overwritten",
-    )
     saved_victims: bool = param(
         False,
         flag="--offload-saved-victims",
@@ -298,14 +282,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         help="on SM120 TP1, admit experts from first demand, split router scoring from issue "
              "and lower the cost of an extra verification row for a single request",
     )
-    window_eviction: bool = param(
-        False,
-        flag="--offload-window-eviction",
-        manifest_key="offload_window_eviction",
-        dict_key="offload_window_eviction",
-        scope=ParameterScope.DEPLOYMENT,
-        help="rank TrellisMX cache admissions by distinct demand over 32 decode visits at eight or more live rows",
-    )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         size = super().adjust_weights_bytes(weights_bytes, context)
@@ -316,9 +292,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
                 size += (2 + 2 * 1024 + 4) * 8
             if self.saved_victims:
                 size += 41 * 8 * 9 * 8
-        if self.enabled and self.window_eviction and (self.offload_only or context.command != "export"):
-            # One visit clock, one timestamp and one 32-bit visit mask per expert in int64 storage.
-            size += 40 * (1 + 2 * 384) * 8
         return size
 
     def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
@@ -369,16 +342,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         default_label="off",
         help="forecast residents at attention and one following-layer copy during expert execution",
     )
-    router_threshold: float = param(
-        1.1,
-        flag="--offload-router-threshold",
-        min_value=0.0,
-        max_value=1.1,
-        manifest_key="offload_router_threshold",
-        dict_key="offload_router_threshold",
-        scope=ParameterScope.DEPLOYMENT,
-        help="minimum same-layer router probability to prefetch; values above one only protect residents",
-    )
     prefetch_policy: str = param(
         "adaptive",
         flag="--offload-prefetch-policy",
@@ -397,16 +360,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         scope=ParameterScope.DEPLOYMENT,
         default_label="off",
         help="issue variable-size expert requests before concurrent shared computation in decode and verify",
-    )
-    defer_shared_launch: bool = param(
-        False,
-        flag="--offload-defer-shared-launch",
-        manifest_key="offload_defer_shared_launch",
-        dict_key="offload_defer_shared_launch",
-        scope=ParameterScope.DEPLOYMENT,
-        default_label="off",
-        help="submit routed work before concurrent shared experts in decode and verification; "
-             "requires --offload-request-before-shared",
     )
     defer_predict_join: bool = param(
         False,
@@ -480,9 +433,9 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         if self.prefetch_policy not in ("adaptive", "single-strict"):
             raise ValueError(f"unsupported prefetch_policy {self.prefetch_policy!r}")
         for field in (
-            "request_before_shared", "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
-            "fuse_trellis_experts", "single_pass_trellis_experts", "window_eviction", "cross_layer_slabs",
-            "reuse_bypass_slots", "derived_scales", "saved_victims", "prefill_workspace", "latency_profile",
+            "request_before_shared", "defer_predict_join", "resident_first", "concurrent_wait",
+            "fuse_trellis_experts", "single_pass_trellis_experts", "cross_layer_slabs",
+            "derived_scales", "saved_victims", "prefill_workspace", "latency_profile",
         ):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
@@ -501,8 +454,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
             raise UsageError("--offload-prefill-workspace requires cross-layer slabs, derived scales and saved victims")
         if self.derived_scales and not (self.fuse_trellis_experts and self.cross_layer_slabs):
             raise UsageError("--offload-derived-scales requires --fuse-trellis-experts and --offload-cross-layer-slabs")
-        if self.reuse_bypass_slots and not self.cross_layer_slabs:
-            raise UsageError("--offload-reuse-bypass-slots requires --offload-cross-layer-slabs")
         if self.saved_victims and not (
             self.cross_layer_slabs and self.decayed_admission and self.idle_refill and getattr(self, "early_router", False)
         ):
@@ -519,18 +470,12 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
             if (not self.enabled or not self.offload_only or context.world_size not in (None, 1, 2)
                     or context.lcm_shards not in (None, 1, context.world_size)):
                 raise UsageError("--offload-cross-layer-slabs requires TP1 or TP2 single-extent --enable-offload --offload-only")
-            if self.predictor_mode not in ("auto", "none", "learned", "router") or self.window_eviction:
-                raise UsageError("--offload-cross-layer-slabs excludes direct prediction and window eviction")
+            if self.predictor_mode not in ("auto", "none", "learned", "router"):
+                raise UsageError("--offload-cross-layer-slabs excludes direct prediction")
             if self.predictor_mode in ("learned", "router") and self.prefetch_policy != "single-strict":
                 raise UsageError("prediction with cross-layer slabs requires --offload-prefetch-policy single-strict")
-            if self.predictor_mode == "router" and self.router_threshold != 1.1:
-                raise UsageError("cross-layer slabs exclude same-layer copies; leave --offload-router-threshold at 1.1")
-        if self.window_eviction and not self.enabled:
-            raise UsageError("--offload-window-eviction requires --enable-offload")
         if self.request_before_shared and not local:
             raise UsageError("--offload-request-before-shared requires single-GPU offload or TP2 cross-layer slabs")
-        if self.defer_shared_launch and not self.request_before_shared:
-            raise UsageError("--offload-defer-shared-launch requires --offload-request-before-shared")
         if self.resident_first and not local:
             raise UsageError("--offload-resident-first requires single-GPU offload or TP2 cross-layer slabs")
         if self.concurrent_wait and not self.resident_first:
@@ -545,8 +490,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         if mode == "router" and (not local or self.predictor_weights is not None):
             raise UsageError("--offload-predictor router requires TP1 offload or TP2 cross-layer slabs "
                              "without predictor weights")
-        if not 0.0 <= self.router_threshold <= 1.1 or (mode != "router" and self.router_threshold != 1.1):
-            raise UsageError("--offload-router-threshold requires router prediction and a value in [0, 1.1]")
         calibrated = local and (mode == "router" or (mode == "learned" and context.world_size in (None, 1)))
         if self.prefetch_policy != "adaptive" and not calibrated:
             raise UsageError("--offload-prefetch-policy single-strict requires single-GPU learned offload or router prediction")
@@ -557,8 +500,6 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         args = super().reproduction_args(context)
         if self.enabled and self.cross_layer_slabs:
             args.append("--offload-cross-layer-slabs")
-            if self.reuse_bypass_slots:
-                args.append("--offload-reuse-bypass-slots")
             if self.saved_victims:
                 args.append("--offload-saved-victims")
             if self.latency_profile:
@@ -567,22 +508,16 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
                 args.append("--offload-derived-scales")
             if self.prefill_workspace:
                 args.append("--offload-prefill-workspace")
-        if self.enabled and self.window_eviction:
-            args.append("--offload-window-eviction")
         if self.enabled and self.fuse_trellis_experts:
             args.append("--fuse-trellis-experts")
         if self.enabled and self.single_pass_trellis_experts:
             args.append("--single-pass-trellis-experts")
         if self.enabled and self.early_router:
             args.append("--offload-early-router")
-        if self.enabled and self.router_threshold != 1.1:
-            args.extend(["--offload-router-threshold", str(self.router_threshold)])
         if self.enabled and self.prefetch_policy != "adaptive":
             args.extend(["--offload-prefetch-policy", self.prefetch_policy])
         if self.enabled and self.request_before_shared:
             args.append("--offload-request-before-shared")
-        if self.enabled and self.defer_shared_launch:
-            args.append("--offload-defer-shared-launch")
         if self.enabled and self.defer_predict_join:
             args.append("--offload-defer-predict-join")
         if self.enabled and self.resident_first:
@@ -599,10 +534,10 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         return replace(
             resident,
             group=replace(
-                resident.group, request_before_shared=False, prefetch_policy="adaptive", router_threshold=1.1,
-                resident_first=False, concurrent_wait=False, defer_predict_join=False, defer_shared_launch=False,
+                resident.group, request_before_shared=False, prefetch_policy="adaptive",
+                resident_first=False, concurrent_wait=False, defer_predict_join=False,
                 derived_scales=False, prefill_workspace=False, latency_profile=False,
-                fuse_trellis_experts=False, single_pass_trellis_experts=False, window_eviction=False,
+                fuse_trellis_experts=False, single_pass_trellis_experts=False,
             ),
             strip_flags=(
                 *resident.strip_flags, "--offload-request-before-shared", "--offload-prefetch-policy",
@@ -639,20 +574,6 @@ class DeepSeek41Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    compact_expert_scales: bool = param(
-        False,
-        flag="--compact-expert-scales",
-        group="advanced options",
-        scope=ParameterScope.TARGET_WEIGHT,
-        help="encode dense or redundant TrellisMX scale rows as lossless inline P8 planes",
-    )
-    offload_single_prefill_bank: bool = param(
-        False,
-        flag="--offload-single-prefill-bank",
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        help="reuse 96 decode slots for one 64-expert prompt wave at a time, without next-wave prefetch",
-    )
     offload_miss_slots: int | None = param(
         None,
         flag="--offload-miss-slots",
@@ -663,24 +584,6 @@ class DeepSeek41Parameters(RecipeParameters):
         default_label="128",
         help="reserve temporary slots in each TrellisMX pool; each prompt wave uses half",
         status_label=lambda v: f"{v} expert miss slots" if v is not None else None,
-    )
-    offload_draft_resident_first: bool = param(
-        False,
-        flag="--offload-draft-resident-first",
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        requires_speculation=True,
-        help="unsupported dynamic draft routing; use --offload-draft-profile",
-    )
-    offload_draft_profile: str | None = param(
-        None,
-        flag="--offload-draft-profile",
-        metavar="PATH_OR_JSON",
-        value_type=str,
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        requires_speculation=True,
-        help="pin and route to 100, 64 and 36 tiered DSpark experts from a JSON object keyed by layer 0, 1 and 2",
     )
     offload_draft_rcut: int = param(
         0,
@@ -693,17 +596,6 @@ class DeepSeek41Parameters(RecipeParameters):
         default_label="off",
         help="restrict later DSpark rows to experts selected by the first N positions of each active block",
     )
-    draft_confidence_cutoff: float = param(
-        0.0,
-        flag="--draft-confidence-cutoff",
-        group="advanced options",
-        min_value=0.0,
-        max_value=1.0,
-        scope=ParameterScope.DEPLOYMENT,
-        requires_speculation=True,
-        default_label="off",
-        help="stop offering DSpark tokens after the sampled prefix probability falls below this value",
-    )
     draft_expert_quantization: str | None = param(
         None,
         flag="--draft-quantization",
@@ -712,17 +604,6 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.DRAFT_WEIGHT,
         requires_speculation=True,
         help="pack resident DSpark routed experts into two-bit weights with four-bit block scales",
-    )
-    offload_draft_experts: int | str | None = param(
-        None,
-        flag="--offload-draft-experts",
-        group="advanced options",
-        value_type=_draft_expert_placement,
-        choices=(1, 2, 3, "tiered"),
-        scope=ParameterScope.DRAFT_WEIGHT,
-        requires_speculation=True,
-        default_label="off",
-        help="map the last N DSpark expert layers in host memory or share the TrellisMX pool with all three (tiered)",
     )
     expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
@@ -741,32 +622,10 @@ class DeepSeek41Parameters(RecipeParameters):
         help="learn verification cost by token and live request count across TP1 DSpark graphs. "
              "Each admission uses fresh speculative draws even when the seed repeats",
     )
-    draft_row_pricing: bool = param(
-        False,
-        flag="--draft-row-pricing",
-        group="advanced options",
-        scope=ParameterScope.COMBINE,
-        manifest_key="speculation.draft_row_pricing",
-        requires_speculation=True,
-        help="measure the cost of verification rows on the serving GPU and stop unprofitable draft prefixes",
-        in_dict=False,
-    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
-    )
-    draft_resident_experts: int | None = param(
-        None,
-        flag="--draft-resident-experts",
-        metavar="K",
-        value_type=int,
-        min_value=3,
-        max_value=128,
-        group="advanced options",
-        scope=ParameterScope.DRAFT_WEIGHT,
-        requires_speculation=True,
-        help="restrict each DSpark router and expert bank to K experts (first K IDs without a profile)",
     )
     draft_resident_profile: str | None = param(
         None,
@@ -778,15 +637,6 @@ class DeepSeek41Parameters(RecipeParameters):
         requires_speculation=True,
         help="JSON mapping layers 0, 1 and 2 to K checkpoint IDs each, or 100/64/36 for INT2 without K",
     )
-    offload_persistent_decode: bool = param(
-        False,
-        flag="--offload-persistent-decode",
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        default_label="off",
-        help="fuse post-attention decode for SM120 TP1 TrellisMX offload and resident DSpark layers",
-        status_label=lambda v: "persistent offload decode" if v else None,
-    )
     mla_compute_mode: str = param(
         "bf16",
         flag="--mla-compute-mode",
@@ -796,7 +646,6 @@ class DeepSeek41Parameters(RecipeParameters):
         repro_always=True,
         help="constrain MLA arithmetic while retaining packed KV storage and compatible kernel tuning",
     )
-    # OpenAI Codex GPT-6: export control for Claude's samp.cu verification kernels.
     fuse_chain_checks: bool = param(
         False,
         flag="--fuse-chain-checks",
@@ -807,7 +656,6 @@ class DeepSeek41Parameters(RecipeParameters):
         help="combine draft and target probability checks for single-rank TrellisMX offload",
         status_label=lambda v: "fused chain checks" if v else None,
     )
-    # OpenAI Codex GPT-6: export control for Claude's tgt.cu target filters.
     fuse_target_sampling: bool = param(
         False,
         flag="--fuse-target-sampling",
@@ -884,46 +732,6 @@ class DeepSeek41Parameters(RecipeParameters):
         default_label="off",
         help="publish the preload position from alternating dense and expert prefetch streams",
     )
-    offload_split_mhc: bool = param(
-        False,
-        flag="--offload-split-mhc",
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        default_label="off",
-        help="compute residual mixing coefficients alongside attention and experts in single-GPU TrellisMX decode",
-    )
-    dspark_intermediate_widths: bool = param(
-        False,
-        flag="--dspark-intermediate-widths",
-        group="advanced options",
-        requires_speculation=True,
-        scope=ParameterScope.DEPLOYMENT,
-        help="divide the packed graph budget across geometric DSpark verification widths and the full width",
-    )
-    prefill_tile: int = param(
-        0,
-        flag="--prefill-tile",
-        value_type=int,
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        help="tile TP1 TrellisMX prefill attention while sharing routed weights across the chunk (0 disables)",
-    )
-    prefill_ring_slots: int = param(
-        24,
-        flag="--prefill-ring-slots",
-        value_type=int,
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        help="use 24 or 32 bypass slots in two banks during tiled prefill",
-    )
-    prefill_ring_host_bytes: int = param(
-        0,
-        flag="--prefill-ring-host-bytes",
-        value_type=int,
-        group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
-        help="cap host expert storage in bytes, aligned to 2 MiB (0 uses the full expert size)",
-    )
     batch_embedding_loads: bool = param(
         False,
         flag="--batch-embedding-loads",
@@ -963,17 +771,6 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
-    layer_stationary_prefill: bool = param(
-        False,
-        flag="--layer-stationary-prefill",
-        boolean_optional=True,
-        group="advanced options",
-        scope=ParameterScope.COMBINE,
-        default_label="off",
-        help="share a wide prefill expert sweep across text requests; requires --prefill-tile and --packed-prefill",
-    )
-    # Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-    # for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
     draft_block_verification: bool = param(
         False,
         flag="--draft-block-verification",
@@ -1029,7 +826,6 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
     )
-    # Claude designed the packed projections. Codex (GPT-6) added recipe selection.
     pack_dense_weights: str | None = param(
         None,
         flag="--pack-dense-mxfp8",
@@ -1042,7 +838,6 @@ class DeepSeek41Parameters(RecipeParameters):
              "(comma-separated: qkv-down,q-up,output-down,output-up,shared-up)",
         status_label=lambda v: f"packed MXFP8 ({v})" if v else None,
     )
-    # Claude designed the SM120 kernels. Codex (GPT-6) integrated the short-row schedules.
     offload_short_attention: bool = param(
         False,
         flag="--offload-short-attention",
@@ -1115,7 +910,7 @@ class DeepSeek41Parameters(RecipeParameters):
     def __post_init__(self):
         for field in (
             "offload_wide_decode", "offload_wide_prediction", "offload_grouped_demand", "dense_l2_prefetch_nonblocking",
-            "dense_l2_prefetch_fused", "offload_split_mhc",
+            "dense_l2_prefetch_fused",
         ):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
@@ -1123,8 +918,6 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("pack_vocabulary_head must be a boolean")
         if self.offload_miss_slots is not None and type(self.offload_miss_slots) is not int:
             raise TypeError("offload_miss_slots must be an integer")
-        if self.offload_draft_experts not in (None, "tiered") and type(self.offload_draft_experts) is not int:
-            raise TypeError("offload_draft_experts must be an integer or 'tiered'")
         for field in ("offload_short_attention", "offload_cluster_mhc", "draft_int2_tensor_cores"):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
@@ -1270,10 +1063,8 @@ class DeepSeek41Parameters(RecipeParameters):
             row_shard_prefill=self.row_shard_prefill,
             row_shard_attention=self.row_shard_attention,
             packed_prefill=self.packed_prefill,
-            offload_persistent_decode=self.offload_persistent_decode,
             dense_l2_prefetch_nonblocking=self.dense_l2_prefetch_nonblocking,
             dense_l2_prefetch_fused=self.dense_l2_prefetch_fused,
-            offload_split_mhc=self.offload_split_mhc,
             vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
             fuse_chain_checks=self.fuse_chain_checks,
             fuse_target_sampling=self.fuse_target_sampling,
@@ -1288,8 +1079,6 @@ class DeepSeek41Parameters(RecipeParameters):
             offload_short_attention=self.offload_short_attention,
             offload_cluster_mhc=self.offload_cluster_mhc,
             draft_int2_tensor_cores=self.draft_int2_tensor_cores,
-            draft_expert_host_layers=self.draft_expert_host_layers,
-            tiered_draft_experts=self.offload_draft_experts == "tiered",
             batch_embedding_loads=self.batch_embedding_loads,
             shared_extents=shared_extents,
             multi_tp=multi_tp,
@@ -1302,14 +1091,13 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
-        if (self.offload_miss_slots is not None or self.offload_draft_experts is not None
-                or self.tiered_moe_offload.cross_layer_slabs):
-            limit = 2 if self.tiered_moe_offload.cross_layer_slabs and self.offload_draft_experts in (None, "tiered") else 1
+        if self.offload_miss_slots is not None or self.tiered_moe_offload.cross_layer_slabs:
+            limit = 2 if self.tiered_moe_offload.cross_layer_slabs else 1
             sizes = tuple(size for size in sizes if size <= limit)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
-        if self.draft_expert_quantization or self.offload_single_prefill_bank or self.compact_expert_scales:
+        if self.draft_expert_quantization:
             sizes = tuple(size for size in sizes if size in (1, 2))
         if is_exl3:
             # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
@@ -1351,9 +1139,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
-        if (self.draft_row_pricing or self.draft_adaptive_pricing or self.prefill_tile
-                or (self.offload_draft_rcut and not self._compact_int2_slabs)
-                or self.offload_draft_profile is not None or self.draft_confidence_cutoff):
+        if (self.draft_adaptive_pricing
+                or (self.offload_draft_rcut and not self._compact_int2_slabs)):
             sizes = tuple(size for size in sizes if size == 1)
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
@@ -1378,31 +1165,17 @@ class DeepSeek41Parameters(RecipeParameters):
 
     @cached_property
     def draft_expert_ids(self) -> tuple[tuple[int, ...], ...] | None:
-        count = self.draft_resident_experts
         path = self.draft_resident_profile
-        if count is None:
-            if path is not None and self.draft_expert_quantization == "int2":
-                return self._draft_profile(path, "--draft-resident-profile", (100, 64, 36))
-            if path is not None:
-                raise UsageError("--draft-resident-profile requires --draft-resident-experts")
-            return None
-        if self.offload_draft_experts is not None:
-            raise UsageError("--draft-resident-experts cannot be combined with --offload-draft-experts")
-        if type(count) is not int or not 3 <= count <= 128:
-            raise UsageError("--draft-resident-experts must be an integer from 3 through 128")
-        if self.speculation is None or self.speculation.draft_tokens < 1 or self.speculation.method == "dfly2":
-            raise UsageError("--draft-resident-experts requires positive DSpark draft depth")
-        if path is None:
-            return (tuple(range(count)),) * 3
-        return self._draft_profile(path, "--draft-resident-profile", (count,) * 3)
+        if path is not None and self.draft_expert_quantization == "int2":
+            return self._draft_profile(path, "--draft-resident-profile", (100, 64, 36))
+        if path is not None:
+            raise UsageError("--draft-resident-profile requires --draft-quantization int2")
+        return None
 
     @cached_property
     def pinned_draft_ids(self) -> tuple[int, ...] | None:
         """Sorted offsets in the shared DSpark directory row, without compacting checkpoint weights."""
-        if self.offload_draft_profile is None:
-            return None
-        layers = self._draft_profile(self.offload_draft_profile, "--offload-draft-profile", (100, 64, 36))
-        return tuple(128 * layer + expert for layer, ids in enumerate(layers) for expert in ids)
+        return None
 
     @staticmethod
     def _draft_profile(path: str, flag: str, counts: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
@@ -1427,16 +1200,10 @@ class DeepSeek41Parameters(RecipeParameters):
         # Compact ID order must preserve descending checkpoint ID ties in the router.
         return tuple(tuple(sorted(profile[str(i)])) for i in range(3))
 
-    @property
-    def draft_expert_host_layers(self) -> int:
-        return self.offload_draft_experts if isinstance(self.offload_draft_experts, int) else 0
-
     def offload_staging(self, *, trellismx: bool) -> dict[str, int | bool]:
         """Size the shared bypass ring for both decode and tiled prompt loads."""
         if self.tiered_moe_offload.idle_refill and not trellismx:
             raise UsageError("--offload-idle-refill requires a TrellisMX checkpoint")
-        if self.offload_single_prefill_bank:
-            return {"s_active_decode": 96, "s_active_prefill": 64, "single_prefill_bank": True}
         slots = self.offload_miss_slots
         if slots is None:
             slots = 128
@@ -1494,33 +1261,23 @@ class DeepSeek41Parameters(RecipeParameters):
         ):
             raise UsageError("--offload-latency-profile requires TP1 and --draft-adaptive-pricing")
         if self.tiered_moe_offload.prefill_workspace and (
-            self.offload_draft_experts is not None or self.prefill_tile or self.multi_host
+            self.multi_host
         ):
-            raise UsageError("--offload-prefill-workspace requires a local export without tiered draft or prefill tiling")
+            raise UsageError("--offload-prefill-workspace requires a local export")
         if self.tiered_moe_offload.early_router and self.multi_host:
             raise UsageError("--offload-early-router requires both TP2 ranks on one host")
-        if self.offload_miss_slots is not None or self.offload_draft_experts is not None:
+        if self.offload_miss_slots is not None:
             offload = self.tiered_moe_offload
-            slabs = offload.cross_layer_slabs and self.offload_draft_experts in (None, "tiered")
-            local = (None, 1, 2) if slabs else (None, 1)
+            local = (None, 1, 2) if offload.cross_layer_slabs else (None, 1)
             if (
                 not offload.enabled or not offload.offload_only
                 or self.tensor_parallel not in local or context.world_size not in local
                 or context.lcm_shards not in local
             ):
-                flag = "--offload-miss-slots" if self.offload_miss_slots is not None else "--offload-draft-experts"
-                raise UsageError(f"{flag} requires single-GPU --enable-offload --offload-only or TP2 tiered slabs")
-        if self.offload_draft_resident_first:
-            raise UsageError("--offload-draft-resident-first can freeze draft routing; use --offload-draft-profile")
-        if self.pinned_draft_ids is not None and (
-            self.offload_draft_experts != "tiered" or not self.tiered_moe_offload.cross_layer_slabs
-            or context.lcm_shards not in (None, 1)
-        ):
-            raise UsageError("--offload-draft-profile requires TP1 --offload-draft-experts tiered "
-                             "and --offload-cross-layer-slabs")
-        if self.offload_draft_rcut or self.pinned_draft_ids is not None or self.draft_confidence_cutoff:
+                raise UsageError("--offload-miss-slots requires single-GPU --enable-offload --offload-only or TP2 tiered slabs")
+        if self.offload_draft_rcut:
             spec = self.speculation
-            tp2 = self._compact_int2_slabs and self.offload_draft_rcut and not self.draft_confidence_cutoff
+            tp2 = self._compact_int2_slabs and self.offload_draft_rcut
             sizes = (None, 1, 2) if tp2 else (None, 1)
             if (spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1
                     or self.tensor_parallel not in sizes or context.world_size not in sizes):
@@ -1528,17 +1285,6 @@ class DeepSeek41Parameters(RecipeParameters):
                                  "or --offload-draft-rcut alone with compact INT2 on TP2 cross-layer slabs")
             if self.offload_draft_rcut and not self.tiered_moe_offload.enabled:
                 raise UsageError("--offload-draft-rcut requires --enable-offload")
-            if not 0 <= self.draft_confidence_cutoff <= 1:
-                raise UsageError("--draft-confidence-cutoff must be in [0, 1]")
-        if self.offload_draft_experts is not None:
-            spec = self.speculation
-            if spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1:
-                raise UsageError("--offload-draft-experts requires positive DSpark draft depth")
-            if any(gpu.capability != (12, 0) for gpu in context.gpus):
-                raise UsageError("--offload-draft-experts requires SM120")
-            if (self.offload_draft_experts == "tiered" and "--expert-scale-compression" in context.explicit_flags
-                    and self.expert_scale_compression.encoding is not None):
-                raise UsageError("tiered draft experts require --expert-scale-compression native")
         if self.draft_expert_ids is not None and (
             _is_exl3_checkpoint(context.checkpoint) or any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
@@ -1593,12 +1339,6 @@ class DeepSeek41Parameters(RecipeParameters):
                 check_b12x=True,
                 error_cls=UsageError,
             )
-        if self.dspark_intermediate_widths and (
-            self.speculation is None or self.speculation.draft_tokens < 1 or self.speculation.method == "dfly2"
-            or not self.speculation.adaptive
-            or any(gpu.capability == (10, 3) for gpu in context.gpus)
-        ):
-            raise UsageError("--dspark-intermediate-widths requires adaptive DSpark verification on SM120 or SM121")
         if self.draft_block_verification:
             spec = self.speculation
             if (spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1
@@ -1627,16 +1367,13 @@ class DeepSeek41Parameters(RecipeParameters):
             if (not self.tiered_moe_offload.enabled or not self.tiered_moe_offload.offload_only
                     or context.world_size not in sizes or self.tensor_parallel not in sizes or self.row_shard_attention):
                 raise UsageError("--pack-vocabulary-head requires TP1 or TP2 slabs with --enable-offload --offload-only")
-        if self.draft_adaptive_pricing or self.draft_row_pricing:
-            pricing = "--draft-adaptive-pricing" if self.draft_adaptive_pricing else "--draft-row-pricing"
-            if self.draft_adaptive_pricing and self.draft_row_pricing:
-                raise UsageError("choose only one of --draft-adaptive-pricing and --draft-row-pricing")
+        if self.draft_adaptive_pricing:
             spec = self.speculation
             if (spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1
                     or not spec.packed_verification or spec.draft_prefix_selection != "gpu"):
-                raise UsageError(f"{pricing} requires positive learned DSpark depth and GPU prefix selection")
-            if self.draft_adaptive_pricing and (
-                spec.draft_tokens > 7 or not self.vocabulary_parallel_sampling or self.draft_confidence_cutoff
+                raise UsageError("--draft-adaptive-pricing requires positive learned DSpark depth and GPU prefix selection")
+            if (
+                spec.draft_tokens > 7 or not self.vocabulary_parallel_sampling
             ):
                 raise UsageError("--draft-adaptive-pricing requires --vocabulary-parallel-sampling, "
                                  "at most seven drafts and no confidence cutoff")
@@ -1655,31 +1392,6 @@ class DeepSeek41Parameters(RecipeParameters):
                     raise UsageError(
                         f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                     )
-        if self.layer_stationary_prefill and (
-            not self.packed_prefill or not self.prefill_tile or (self.max_concurrency or 0) < 2
-        ):
-            raise UsageError("--layer-stationary-prefill requires --packed-prefill, --prefill-tile and concurrency >= 2")
-        if self.prefill_ring_slots not in (24, 32) or (
-            not self.prefill_tile and (self.prefill_ring_slots != 24 or "--prefill-ring-slots" in context.explicit_flags)
-        ):
-            raise UsageError("--prefill-ring-slots requires --prefill-tile and 24 or 32 slots")
-        if self.prefill_ring_host_bytes and (
-            not self.prefill_tile or self.prefill_ring_host_bytes < 0 or self.prefill_ring_host_bytes % (2 << 20)
-        ):
-            raise UsageError("--prefill-ring-host-bytes requires --prefill-tile and a positive multiple of 2 MiB")
-        if self.prefill_tile and (
-            self.prefill_tile not in (4096, 8192)
-            or self.prefill_chunk not in (32768, 65536, 131072)
-            or not self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
-            or (self.speculation is not None and self.speculation.method == "dfly2")
-            or context.world_size not in (None, 1) or self.tensor_parallel not in (None, 1)
-            or self.steering_sidecar is not None
-            or (self.prompt_logprobs is not None and self.prompt_logprobs.enabled)
-        ):
-            raise UsageError(
-                "--prefill-tile requires 4096 or 8192 rows, a 32K, 64K or 128K chunk, "
-                "TP1 offload-only without DFly2, scoring or steering"
-            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -1690,7 +1402,7 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.offload_short_attention or self.offload_cluster_mhc:
             if (
-                not self.tiered_moe_offload.enabled or self.offload_persistent_decode
+                not self.tiered_moe_offload.enabled
                 or self.tensor_parallel not in (None, 1) or context.world_size not in (None, 1)
                 or any(gpu.capability != (12, 0) for gpu in context.gpus)
                 or (self.speculation is not None and self.speculation.method == "dfly2")
@@ -1703,25 +1415,11 @@ class DeepSeek41Parameters(RecipeParameters):
             self.draft_expert_quantization != "int2" or not self.tiered_moe_offload.enabled
         ):
             raise UsageError("--draft-int2-tensor-cores requires --draft-quantization int2 and --enable-offload")
-        if self.offload_cluster_mhc and (self.offload_split_mhc or not self.stream_overlap.enabled):
-            raise UsageError("--offload-cluster-mhc requires stream overlap and replaces --offload-split-mhc")
+        if self.offload_cluster_mhc and not self.stream_overlap.enabled:
+            raise UsageError("--offload-cluster-mhc requires stream overlap")
         if self.offload_short_attention:
             if not packed_dense_selection(self.pack_dense_weights).intersection((0, 1, 2, 3)):
                 raise UsageError("--offload-short-attention requires packed attention weights in --pack-dense-mxfp8")
-        if self.offload_persistent_decode and not self.tiered_moe_offload.enabled:
-            raise UsageError("--offload-persistent-decode requires --enable-offload")
-        if self.offload_persistent_decode:
-            offload = self.tiered_moe_offload
-            if offload.fuse_trellis_experts or offload.resident_first:
-                raise UsageError(
-                    "--offload-persistent-decode requires unreduced P8 routes and cannot accompany "
-                    "--fuse-trellis-experts, --single-pass-trellis-experts or --offload-resident-first"
-                )
-            if offload.request_before_shared or offload.defer_predict_join:
-                raise UsageError(
-                    "--offload-persistent-decode runs the shared gate before demand and joins prediction before post; "
-                    "omit --offload-request-before-shared and --offload-defer-predict-join"
-                )
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -1742,22 +1440,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
             raise UsageError("--resident-max-concurrency cannot accompany --offload-max-concurrency")
-        if self.compact_expert_scales and (
-            not self.tiered_moe_offload.offload_only or not self.tiered_moe_offload.enabled
-            or self.tensor_parallel not in (None, 1, 2) or context.world_size not in (None, 1, 2)
-        ):
-            raise UsageError("--compact-expert-scales requires TP1 or TP2 --enable-offload --offload-only")
-        if self.offload_single_prefill_bank:
-            offload = self.tiered_moe_offload
-            if (not offload.enabled or not offload.offload_only or self.tensor_parallel not in (None, 1, 2)
-                    or context.world_size not in (None, 1, 2) or self.prefill_tile
-                    or self.offload_miss_slots is not None or self.offload_draft_experts == "tiered"):
-                raise UsageError("--offload-single-prefill-bank requires TP1 or TP2 --offload-only "
-                                 "without tiled prefill, custom miss slots or tiered draft experts")
         if self.draft_expert_quantization is not None:
             spec = self.speculation
             if (self.draft_expert_quantization != "int2" or spec is None or spec.method not in (None, "dspark")
-                    or spec.draft_tokens < 1 or self.offload_draft_experts is not None
+                    or spec.draft_tokens < 1
                     or _is_exl3_checkpoint(context.checkpoint) or _preencoded_mxfp4_csf(context.checkpoint)):
                 raise UsageError("--draft-quantization int2 requires resident MXFP4 DSpark experts and positive depth")
             if self.offload_draft_rcut and self.draft_expert_ids is None:
@@ -1808,17 +1494,15 @@ class DeepSeek41Parameters(RecipeParameters):
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
         decode_options = (
-            "offload_wide_decode", "offload_wide_prediction", "offload_grouped_demand", "offload_persistent_decode",
-            "dense_l2_prefetch_nonblocking", "dense_l2_prefetch_fused", "offload_split_mhc",
+            "offload_wide_decode", "offload_wide_prediction", "offload_grouped_demand",
+            "dense_l2_prefetch_nonblocking", "dense_l2_prefetch_fused",
         )
         active = {key: False for key in decode_options if getattr(self, key)}
-        for key in ("offload_draft_resident_first", "draft_adaptive_pricing"):
+        for key in ("draft_adaptive_pricing",):
             if getattr(self, key):
                 active[key] = False
         if self.offload_draft_rcut:
             active["offload_draft_rcut"] = 0
-        if self.offload_draft_profile is not None:
-            active["offload_draft_profile"] = None
         for key in (
             "offload_short_attention", "offload_cluster_mhc", "draft_int2_tensor_cores",
         ):
@@ -1948,10 +1632,6 @@ class DeepSeek41Parameters(RecipeParameters):
         policy = self.resolve_policy(context)
         if policy.memory.graph_overhead_bytes is not None:
             costs = replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
-        if self.prefill_tile and self.tiered_moe_offload.cross_layer_slabs:
-            from hyperflare_recipes.components.trellis_prefill import layout
-
-            costs = replace(costs, graph_bytes=costs.graph_bytes + sum(layout(self.prefill_chunk)))
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -2018,12 +1698,6 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
         if policy is not None and policy.memory.tiered_draft_experts:
             weights_bytes = max(0, weights_bytes - 3 * DRAFT_EXPERT_LAYER_BYTES // context.world_size)
-        if (self.draft_resident_experts is not None and context.world_size is not None
-                and self.draft_expert_quantization is None):
-            values, scales = draft_expert_savings(self.draft_resident_experts, context.world_size)
-            if self.expert_scale_compression.encoding == "csf" or _preencoded_mxfp4_csf(context.checkpoint):
-                scales = 0
-            weights_bytes = max(0, weights_bytes - values - scales)
         if self.draft_expert_quantization == "int2" and context.world_size is not None:
             values, scales = draft_expert_savings(0, context.world_size)
             if self.expert_scale_compression.encoding == "csf" and not native_weight_estimate:
@@ -2047,11 +1721,6 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if not self.tiered_moe_offload.prefill_workspace:
             entries = [entry for entry in entries if entry[0] != "offload_prefill_workspace"]
-        if self.pinned_draft_ids is not None:
-            profile = {str(i): [e % 128 for e in self.pinned_draft_ids if e // 128 == i] for i in range(3)}
-            encoded = json.dumps(profile, separators=(",", ":"))
-            entries = [(key, scope, encoded if key == "offload_draft_profile" else value)
-                       for key, scope, value in entries]
         if self.draft_resident_profile is not None:
             # Rebuilds must not depend on the original profile path.
             profile = {str(i): ids for i, ids in enumerate(self.draft_expert_ids)}
@@ -2085,14 +1754,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
-        if not self.offload_draft_resident_first:
-            entries = [item for item in entries if item[0] != "offload_draft_resident_first"]
         if not self.tiered_moe_offload.latency_profile:
             entries = [item for item in entries if item[0] != "offload_latency_profile"]
         if not self.draft_adaptive_pricing:
             entries = [item for item in entries if item[0] != "speculation.draft_adaptive_pricing"]
-        if not self.draft_row_pricing:
-            entries = [item for item in entries if item[0] != "speculation.draft_row_pricing"]
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
@@ -2136,7 +1801,6 @@ class DeepSeek41Parameters(RecipeParameters):
                 **({"draft_block_verification": True} if self.draft_block_verification else {}),
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
                 **({"draft_adaptive_pricing": True} if self.draft_adaptive_pricing else {}),
-                **({"draft_row_pricing": True} if self.draft_row_pricing else {}),
             }
         return result
 
@@ -2164,8 +1828,6 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
-    if plan.parameters.offload_draft_experts is not None and tmx_source is None:
-        raise UsageError("--offload-draft-experts requires a TrellisMX checkpoint")
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )

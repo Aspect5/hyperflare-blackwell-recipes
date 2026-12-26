@@ -14,11 +14,11 @@ import torch
 from hyperflare_recipes.components.packed_speculation import cap_proposal_lengths
 from ignition.errors import UsageError
 from ignition.parameters import ParameterScope
-from tests.recipes.test_deepseek41_offload_draft_experts import _export
+from tests.recipes.deepseek41_export_helper import _export
 
 
 def test_draft_policy():
-    flags = ["--offload-draft-rcut", "3", "--draft-confidence-cutoff", "0.8"]
+    flags = ["--offload-draft-rcut", "3"]
     params, ctx = _export(*flags)
     params.validate(ctx)
     for flag, value in zip(flags[::2], flags[1::2], strict=True):
@@ -29,8 +29,6 @@ def test_draft_policy():
         assert not getattr(params.without_speculation(), key)
     with pytest.raises(UsageError):
         params.validate(replace(ctx, world_size=2))
-    with pytest.raises(UsageError):
-        replace(params, draft_confidence_cutoff=float("nan")).validate(ctx)
     with pytest.raises(UsageError):
         replace(params, speculation=replace(params.speculation, method="dfly2")).validate(ctx)
 

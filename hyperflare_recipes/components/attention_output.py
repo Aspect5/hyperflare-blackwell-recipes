@@ -732,8 +732,6 @@ class PreparedGroupedOutputProjection:
         return self
 
     def _finalize_functional(self):
-        # Claude's packed BF16 projection must match the tuned activation
-        # contract. Codex (GPT-6) keeps the b12x path on other plans.
         if getattr(self, "packed_output", False):
             self.packed_bf16 = packed_output.supports_bf16(self)
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())

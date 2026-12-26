@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Block verification: Depth (GPT-6 Codex) wrote the integration and tests
-# for the Recipes verifier (Sun et al.). Claude wrote the separate depth.cu experiment.
 
 """A deterministic proposal backbone drives real validation and stochastic commit.
 

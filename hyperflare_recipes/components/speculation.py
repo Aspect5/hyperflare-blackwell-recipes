@@ -1161,7 +1161,6 @@ class PreparedStochasticVerification:
                  workspace=None, dummy=None, consume_inputs=False, inplace_mask=False, fuse_chain_checks=False,
                  target_offset_in_blocks=False):
         batch, width, vocab = target_probs.shape
-        # OpenAI Codex GPT-6: dispatch for the Triton port of Claude's samp.cu.
         if type(fuse_chain_checks) is not bool:
             raise TypeError("fuse_chain_checks must be a boolean")
         self.fuse_chain_checks = fuse_chain_checks and 2 <= width <= 8 and token_limits is not None

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Claude designed and wrote g12x/src/samp.cu. OpenAI Codex GPT-6 ported the
-# validation, masking and acceptance kernels to Triton and wrote the checks.
+# Validation, masking and acceptance kernels in Triton, with checks.
 
 """Validate both sides of a fixed-width FlashInfer chain before consuming them.
 

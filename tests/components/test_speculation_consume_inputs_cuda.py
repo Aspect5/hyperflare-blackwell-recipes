@@ -24,7 +24,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# OpenAI Codex GPT-6: compare the Triton port of Claude's samp.cu with a
 # complete snapshot under the same compiler and FlashInfer draw reservation.
 @pytest.mark.parametrize("limited,init_consume_inputs,fused,width,vocab,strided", [
     (limited, consume, False, 4, 256, False) for limited in (False, True) for consume in (False, True)

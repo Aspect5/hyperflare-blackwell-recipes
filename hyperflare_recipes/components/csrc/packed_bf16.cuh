@@ -1,7 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude designed and wrote gemv_seg.cu and gemv_pk4.cu.
-// Codex (GPT-6) ported the BF16 path to per-call storage and grouped input tiles.
 #pragma once
 
 namespace sg {

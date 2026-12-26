@@ -111,7 +111,6 @@ extern "C" __global__ void x_l2pf(const __grid_constant__ Ranges ranges, int me)
         preload<4>(ranges, me, 0);
 }
 
-// Claude's g12-8 position publication, adapted by OpenAI Codex GPT-6.
 // Opposite phases run on separate streams. A late block must never undo a
 // later publication, even at position zero. The compute stream owns reset.
 extern "C" __global__ void x_l2pf_fused(

@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Claude wrote the four-stream forecast. OpenAI GPT-6 Codex adapted both
-// horizons to per-engine history, live-row masking and native CUDA streams.
+// Per-engine history, live-row masking and native CUDA streams.
 #pragma once
 
 #include <cuda/atomic>

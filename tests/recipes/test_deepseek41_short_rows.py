@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-# Codex (GPT-6) wrote the native comparison and replay checks.
 
 """Native comparisons for single-device packed attention and residual mixing."""
 
@@ -43,7 +42,6 @@ def test_short_row_export(tmp_path):
     for invalid, flag in (
         (replace(params, pack_dense_weights=None), flags[0]),
         (replace(params, pack_dense_weights="shared-up"), flags[0]),
-        (replace(params, offload_split_mhc=True), flags[1]),
         (replace(params, stream_overlap=replace(params.stream_overlap, enabled=False)), flags[1]),
     ):
         with pytest.raises(UsageError, match=flag):
@@ -70,14 +68,12 @@ def test_short_row_policy():
     assert ordinary.draft_weight_layout_fingerprint() == experimental.draft_weight_layout_fingerprint()
     for policy in (
         ordinary, resolve(both, world=2), resolve(both, trellis=False), resolve(both, is_sm121=True),
-        resolve(replace(both, offload_persistent_decode=True)),
         resolve(replace(params, offload_short_attention=True, offload_cluster_mhc=True)),
     ):
         assert not policy.decode.offload_short_attention
         assert not policy.decode.offload_cluster_mhc
     for p in (
         replace(both, stream_overlap=replace(both.stream_overlap, enabled=False)),
-        replace(both, offload_split_mhc=True),
     ):
         assert resolve(p).decode.offload_short_attention
         assert not resolve(p).decode.offload_cluster_mhc

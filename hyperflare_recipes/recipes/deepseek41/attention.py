@@ -3441,7 +3441,6 @@ class PreparedAttention:
             attended_buf = declaration_tensor(
                 examples, "row_shard.attn_attended", (mla_tokens, num_heads, head_dim), torch.bfloat16, device,
             )
-        # Claude's packed query projection, integrated by Codex (GPT-6).
         # Keep declaration operands local to tuning, including on cached exports.
         self.packed_query = q_b_weight if isinstance(q_b_weight, packed_dense.PackedMXFP8) else None
         if self.packed_query is not None:
