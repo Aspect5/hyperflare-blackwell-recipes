@@ -130,6 +130,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
+    mapping each Engram layer and canonical LCM bucket to pre-sharded
+    `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`
+    blob spans (for example, already-exported Engram blobs in Flare's blob
+    cache), allowing re-export without retaining the 188.8 GiB unsharded base
+    Engram shards. Rank 0 validates every bucket for core assembly; multi-host
+    non-zero ranks validate only their own rank's local blobs. Unsupported on
+    EXL3 checkpoints and reference SM103 preparation.
   - `--dcp` / `--dcp-degree N`: opt-in grouped-superpage decode context
     parallelism (`D in {2, 3, 4}`, `1` to disable; `page_tokens = 128 * D` with
     `GROUP_TOKENS = 16` chunk interleaving and `tokens_per_record = ratio * D`).
