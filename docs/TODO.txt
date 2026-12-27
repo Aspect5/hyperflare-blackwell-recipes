@@ -1127,3 +1127,11 @@
     extract the shared `b12x.sequence` `short_conv`/`kda_prefill`/`gdn_decode`
     wrapper across `glm53`, `kimi3`, and `ling33` into
     `hyperflare_recipes/components/`.
+
+[ ] Qualify `dots_ocr` (`--online-mxfp8 --online-mxfp8-scope bf16kv-fp8vit`) and
+    `ovis_ocr3` (`--online-mxfp8 --online-mxfp8-scope llm-fp8kv-fp8vit`)
+    end-to-end exported cores (`ignition export` + live `flare run CORE`) on
+    SM121 (GB10) once full checkpoints are present on host, and verify
+    discrete SM120 non-regression on `test_dots_ocr_cuda.py` and
+    `test_ovis_ocr3_cuda.py`. Close once SM121 exported-core serving and
+    SM120 CUDA runs pass.

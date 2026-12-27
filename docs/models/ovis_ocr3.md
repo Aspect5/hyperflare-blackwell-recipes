@@ -40,7 +40,7 @@
   {bf16kv, fp8kv} x {bf16vit, mxfp8vit, fp8vit}` (default
   `llm-bf16kv-bf16vit`). Sensitive layers (embeddings, norms, conv1d, GDN
   `A_log`/`dt_bias` FP32, GDN `in_proj_ba`, and ViT patch/pos/merger layers)
-  remain BF16/FP32. FP8 vision attention (`*-fp8vit`) validates SM120
+  remain BF16/FP32. FP8 vision attention (`*-fp8vit`) validates SM120/SM121
   capability and FlashInfer ragged FMHA availability before weight load.
 - **Frontend assets and budgets:** Uses the shared Helios Qwen 3D mRoPE image
   contract (`QWEN_IMAGE_PREPARATION`, `QWEN_IMAGE_LAYOUT`) and SHA-256-pinned
