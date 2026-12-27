@@ -1127,3 +1127,15 @@
     extract the shared `b12x.sequence` `short_conv`/`kda_prefill`/`gdn_decode`
     wrapper across `glm53`, `kimi3`, and `ling33` into
     `hyperflare_recipes/components/`.
+
+[ ] Qualify DeepSeek-V4.1-Flash direct O_DIRECT sidecar loading and host
+    SHA-256 verification (`hyperflare_recipes/recipes/deepseek41/trellismx.py`,
+    `load_trellismx_layer_payload` and `load_ds41_trellis_experts`) through
+    full 40-layer `ignition export` and live `flare run CORE` serving on a
+    released DS41 TrellisMX checkpoint across SM121 (GB10), discrete SM120,
+    and SM103 hosts. Verified so far: CPU unit/fallback/alignment/stream-skip
+    tests, SM121 CUDA bitwise parity and tamper-rejection tests, and
+    single-layer 1.555 GiB interleaved A/B/B/A CoreStorage benchmarks on GB10;
+    full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
+    hardware were unavailable on the test host. Close once a full exported core
+    passes end-to-end serving parity on SM121 and discrete SM120/SM103.
