@@ -13,7 +13,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 from safetensors import safe_open
@@ -195,6 +195,20 @@ def resolve_trellismx_source(
     return None
 
 
+_CSF_ROWS = 16_384
+
+
+def _map_cpu(function: Callable[[int], Any], items: Sequence[int]) -> list[Any]:
+    """Apply ``function`` in order, on threads when the CPU budget allows more than one."""
+    # The loader runs PyTorch with one intra-op thread. Allow for larger teams in direct calls.
+    workers = min(len(items), 16, cpu_workers() // torch.get_num_threads())
+    # Inference mode doesn't carry over to other threads.
+    if workers <= 1 or torch.is_inference_mode_enabled():
+        return [function(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(function, items))
+
+
 def decode_row_base_csf_plane(
     row_base: torch.Tensor,
     bitplane: torch.Tensor,
@@ -216,20 +230,23 @@ def decode_row_base_csf_plane(
     if bp.dtype != torch.uint8 or tuple(bp.shape) != (rows, packed_cols):
         raise ValueError(f"bitplane expected uint8 {(rows, packed_cols)}, got {bp.dtype} {tuple(bp.shape)}")
     shifts = torch.arange(8, dtype=torch.uint8)
-    unpacked = ((bp[..., None] >> shifts) & 1).reshape(rows, -1)[:, :cols]
-    summed = rb[:, None].to(torch.int16) + unpacked.to(torch.int16)
-    if summed.numel() and int(summed.max().item()) > 255:
-        raise ValueError("row-base CSF decoded scale overflows uint8 (> 255)")
-    out = summed.to(torch.uint8).contiguous()
+    out = torch.empty((rows, cols), dtype=torch.uint8)
+
+    def decode(start: int) -> None:
+        part = slice(start, start + _CSF_ROWS)
+        unpacked = ((bp[part][..., None] >> shifts) & 1).flatten(1)[:, :cols]
+        summed = rb[part, None].to(torch.int16) + unpacked.to(torch.int16)
+        if summed.numel() and int(summed.max().item()) > 255:
+            raise ValueError("row-base CSF decoded scale overflows uint8 (> 255)")
+        out[part] = summed
+
+    _map_cpu(decode, range(0, rows, _CSF_ROWS))
     if exc.numel():
         flat_idx = idx.to(torch.int64)
         if int(flat_idx.min().item()) < 0 or int(flat_idx.max().item()) >= rows * cols:
             raise ValueError("row-base CSF exception index out of bounds")
         out.reshape(-1)[flat_idx] = exc
     return out.reshape(shape).contiguous()
-
-
-_CSF_ENCODE_ROWS = 16_384
 
 
 def encode_row_base_csf_plane(
@@ -240,17 +257,11 @@ def encode_row_base_csf_plane(
         raise TypeError(f"UE8M0 scale plane must be uint8, got {plane.dtype}")
     flat = plane.detach().cpu().contiguous().reshape(-1, plane.shape[-1])
     rows, cols = flat.shape
-    starts = range(0, rows, _CSF_ENCODE_ROWS)
-    # The loader runs PyTorch with one intra-op thread. Allow for larger teams in direct calls.
-    workers = min(len(starts), 16, cpu_workers() // torch.get_num_threads())
-    if workers <= 1:
-        return _encode_row_base_csf_rows(flat)
 
     def encode(start):
-        return _encode_row_base_csf_rows(flat[start:start + _CSF_ENCODE_ROWS], start * cols)
+        return _encode_row_base_csf_rows(flat[start:start + _CSF_ROWS], start * cols)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        parts = list(pool.map(encode, starts))
+    parts = _map_cpu(encode, range(0, max(rows, 1), _CSF_ROWS))
     base, bitplane, exceptions, exc_index = (torch.cat(tensors) for tensors in zip(*parts, strict=True))
     return base, bitplane, exceptions, exc_index
 
@@ -352,7 +363,26 @@ def _slice_tp2_pair_along_dim(
             parts.append(b.narrow(dim, lo1, hi1 - lo1))
     if len(parts) == 1:
         return parts[0].contiguous()
-    return torch.cat(parts, dim=dim).contiguous()
+    other_sizes = [(half.dtype, half.shape[:dim], half.shape[dim + 1:]) for half in parts]
+    if other_sizes[0] != other_sizes[1]:
+        raise ValueError(f"TrellisMX rank streams don't match: {tuple(a.shape)} {a.dtype}, {tuple(b.shape)} {b.dtype}")
+    shape = list(a.shape)
+    shape[dim] = end - start
+    out = torch.empty(shape, dtype=a.dtype)
+    # One copy per expert. The w13 streams hold both projections before the experts.
+    lead = 2 if dim == 3 else 1
+    halves = [part.flatten(0, lead - 1) for part in parts]
+    target = out.flatten(0, lead - 1)
+
+    def copy(index: int) -> None:
+        at = 0
+        for half in halves:
+            size = half.shape[dim - lead + 1]
+            target[index].narrow(dim - lead, at, size).copy_(half[index])
+            at += size
+
+    _map_cpu(copy, range(target.shape[0]))
+    return out
 
 
 def _normalize_intermediate_scales(tensors: Mapping[str, torch.Tensor], source_desc: str) -> torch.Tensor:

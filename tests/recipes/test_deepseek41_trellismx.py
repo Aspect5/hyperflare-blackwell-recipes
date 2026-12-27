@@ -295,11 +295,41 @@ def test_row_base_csf_encoding_does_not_depend_on_the_row_split(rows, cols, monk
     try:
         torch.set_num_threads(1)
         split = trellismx.encode_row_base_csf_plane(plane)
+        decoded = decode_row_base_csf_plane(*split, shape=(rows, cols))
     finally:
         torch.set_num_threads(threads)
     for actual, expected in zip(split, whole, strict=True):
         assert actual.dtype == expected.dtype and torch.equal(actual, expected)
-    assert torch.equal(decode_row_base_csf_plane(*split, shape=(rows, cols)), plane)
+    assert torch.equal(decoded, plane)
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("shape, dim", [((5, 6), 1), ((5, 3, 6), 2), ((5, 6, 4, 3), 1), ((2, 5, 3, 6, 4), 3)])
+@pytest.mark.parametrize("start, end", [(0, 12), (2, 11), (0, 6), (7, 12)])
+def test_joined_halves_match_a_plain_concatenation(shape, dim, start, end, workers, monkeypatch):
+    a, b = torch.arange(2 * torch.Size(shape).numel(), dtype=torch.int32).reshape(2, *shape)
+    monkeypatch.setattr(trellismx, "cpu_workers", lambda: workers * torch.get_num_threads())
+    joined = trellismx._slice_tp2_pair_along_dim(a, b, dim=dim, start=start, end=end, split=6)
+    assert joined.is_contiguous()
+    assert torch.equal(joined, torch.cat((a, b), dim=dim).narrow(dim, start, end - start))
+
+
+@pytest.mark.parametrize("b", [torch.zeros(5, 6, 1), torch.zeros(1, 6, 3), torch.zeros(5, 6, 3, dtype=torch.int16)])
+def test_joining_halves_rejects_other_shapes_and_dtypes(b):
+    with pytest.raises(ValueError, match="rank streams don't match"):
+        trellismx._slice_tp2_pair_along_dim(torch.zeros(5, 6, 3), b, dim=1, start=0, end=12, split=6)
+
+
+def test_tp2_layer_loads_in_inference_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(trellismx, "cpu_workers", lambda: 8 * torch.get_num_threads())
+    monkeypatch.setattr(trellismx, "_CSF_ROWS", 16)
+    _write_synthetic_sidecar_dir(tmp_path, tp_size=2, num_layers=1, experts=5)
+    source = resolve_trellismx_source(tmp_path, world_size=1, num_layers=1)
+    expected, _ = load_trellismx_layer_payload(source, layer=0, rank=0)
+    with torch.inference_mode():
+        loaded, _ = load_trellismx_layer_payload(source, layer=0, rank=0)
+    assert loaded.keys() == expected.keys()
+    assert all(torch.equal(loaded[name], tensor) for name, tensor in expected.items())
 
 
 def test_row_base_csf_exception_limit_includes_the_chunk_offset():
