@@ -350,6 +350,8 @@ def test_glm54_dcp4_stack_forward_non_dcp_and_dcp_wiring():
 
     def _make_stub_stack(*, mode: str, dcp_ctx=None, use_ring_swa_staging: bool = False):
         stack = object.__new__(PreparedGlm54Stack)
+        stack._use_index_active_width = False
+        stack._index_active_width = None
         stack.weights = SimpleNamespace(steering=None)
         stack._tiered_moe = None
         stack.vision = None
@@ -475,6 +477,7 @@ def test_glm54_dcp4_indexer_merge_and_prefill_guards(monkeypatch):
     idx.inv_freq = None
     idx.index_topk = INDEX_TOPK
     idx._sm103 = False
+    idx._use_active_width = True
 
     meta = IndexMetadata.allocate(2, 2, 4, "cpu")
     meta.positions.copy_(torch.tensor([10, 20], dtype=torch.int64))
@@ -523,6 +526,7 @@ def test_glm54_dcp4_indexer_merge_and_prefill_guards(monkeypatch):
         seen_pt["shape"] = tuple(pt.shape)
         seen_pt["stride"] = tuple(pt.stride())
         seen_pt["cache_shape"] = tuple(cache.shape)
+        seen_pt["active_width"] = None if aw is None else int(aw.item())
         return torch.zeros((q_fp8.shape[0], INDEX_TOPK), dtype=torch.int32)
 
     idx.selectors = (_fake_selector,)
@@ -540,6 +544,7 @@ def test_glm54_dcp4_indexer_merge_and_prefill_guards(monkeypatch):
     assert seen_pt["shape"] == (2, 8)
     assert seen_pt["stride"] == (0, 1)
     assert seen_pt["cache_shape"] == (16, PAGE_RECORDS * INDEX_RECORD_BYTES)
+    assert seen_pt["active_width"] == 21
 
 
 def test_glm54_dcp4_fake_tensor_meta_ops():
@@ -640,7 +645,7 @@ def test_glm54_dcp4_real_decode_stack_and_cycle1_construction(monkeypatch):
     class _DummyLayer:
         def __init__(self, *args, **kwargs):
             assert kwargs.get("swa_slot_builder") is None
-            self.attention = SimpleNamespace(swa_slot_builder=None)
+            self.attention = SimpleNamespace(swa_slot_builder=None, indexer=None)
 
         def prepare_cycle1(self, *args, **kwargs):
             assert kwargs.get("swa_slot_builder") is None
