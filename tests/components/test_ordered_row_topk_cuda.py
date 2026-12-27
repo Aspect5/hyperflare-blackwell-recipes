@@ -238,10 +238,20 @@ def test_radix_underfull_widths_preserve_bits_padding_and_guarded_replay(compile
             graph.reset()
 
 
-@pytest.mark.parametrize('width', [64, 512, 1024])
-@pytest.mark.parametrize('radix', [True, False])
+@pytest.mark.parametrize(
+    ("width", "topk", "radix"),
+    [
+        (64, 512, True),
+        (64, 512, False),
+        (512, 512, True),
+        (512, 512, False),
+        (1024, 512, True),
+        (1024, 512, False),
+        (4096, 2048, False),
+    ],
+)
 @torch.no_grad()
-def test_guarded_and_compiled_functional_boundary_rows(width, radix, monkeypatch):
+def test_guarded_and_compiled_functional_boundary_rows(width, topk, radix, monkeypatch):
     from ignition import runtime_patches
     from ignition.preparation.tuning import RecordedPreparationSession
     from hyperflare_recipes.components import ordered_row_topk as ort
@@ -250,7 +260,6 @@ def test_guarded_and_compiled_functional_boundary_rows(width, radix, monkeypatch
     device = torch.device('cuda', 0)
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         pytest.skip('requires SM120 or SM121')
-    topk = 512
     source, lengths, ids = valid_boundary_rows(width, topk=topk)
     with RecordedPreparationSession(device=device, checkpoint='ordered-length-bounds',
             workload_schema='ordered-row-topk', numerical_policy='ordered-uint32-input-ties') as session:
