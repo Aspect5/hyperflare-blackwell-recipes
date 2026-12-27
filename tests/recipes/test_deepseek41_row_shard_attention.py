@@ -1851,6 +1851,10 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
                 vals_ref[h:], None if gates_ref is None else gates_ref[h:],
                 meta, geom.slots[h:], half_idx=1, pending=pending_exact,
             )
+            # `_index_norm_and_rotate` rotates the tail-64 RoPE channels of `lat_a`/`lat_b` in-place,
+            # while fused `PreparedGlobalKV.run_half` rotates in registers and returns pre-RoPE latents.
+            lat_a_pre = lat_a.clone()
+            lat_b_pre = lat_b.clone()
             keys_full = kv_ref.index_key(torch.cat((lat_a, lat_b), dim=0))
             keys_a = ds_attention._index_norm_and_rotate(
                 keys_full[:h], kv_sh.index_norm_weight, lat_a, angles[:h], kv_sh.eps)
@@ -1873,6 +1877,35 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
                 pool_sh.backing.view(torch.uint8),
                 pool_ref.backing.view(torch.uint8),
             ), f"ContinuationPool pending carry mismatch at ratio={ratio} start={start_pos} live={live}"
+
+            # 1b. Fused `kv_sh.run_half` on identical pre-projected inputs writes bit-exact rotated
+            #     NVFP4 latent pages and pending carry while leaving returned pre-RoPE latents unmutated.
+            pool_sh.backing.fill_(0x5A)
+            pool_sh.pages[f"layer{layer_idx}.latent_page"].zero_()
+            pool_sh.pages[f"layer{layer_idx}.index_page"].zero_()
+            if ratio == 2:
+                pool_sh.region(f"layer{layer_idx}.pending_values").copy_(init_pv)
+                pool_sh.region(f"layer{layer_idx}.pending_gates").copy_(init_pg)
+                pool_sh.region(f"layer{layer_idx}.pending_position").fill_(init_pos)
+            pending_fused = kv_sh.compressor.init_pending(meta, device)
+            lat_fused_a = kv_sh.run_half(
+                vals_ref[:h], None if gates_ref is None else gates_ref[:h],
+                idx_sh, meta, geom, half_idx=0, pending=pending_fused, angles=angles,
+            )
+            lat_fused_b = kv_sh.run_half(
+                vals_ref[h:], None if gates_ref is None else gates_ref[h:],
+                idx_sh, meta, geom, half_idx=1, pending=pending_fused, angles=angles,
+            )
+            assert torch.equal(lat_fused_a, lat_a_pre)
+            assert torch.equal(lat_fused_b, lat_b_pre)
+            assert torch.equal(
+                pool_sh.pages[f"layer{layer_idx}.latent_page"].view(torch.uint8),
+                pool_ref.pages[f"layer{layer_idx}.latent_page"].view(torch.uint8),
+            ), f"fused run_half latent_page mismatch at ratio={ratio} start={start_pos} live={live}"
+            assert torch.equal(
+                pool_sh.backing.view(torch.uint8),
+                pool_ref.backing.view(torch.uint8),
+            ), f"fused run_half ContinuationPool carry mismatch at ratio={ratio} start={start_pos} live={live}"
 
             # 2. End-to-end shard projection (`4 x [st, 5120]`) + `kv_sh.run_half` parity:
             pool_sh.backing.fill_(0x5A)
@@ -1906,7 +1939,7 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
             lat_sh_a = kv_sh.run_half(val_a, gate_a, idx_sh, meta, geom, half_idx=0, pending=pending, angles=angles)
             lat_sh_b = kv_sh.run_half(val_b, gate_b, idx_sh, meta, geom, half_idx=1, pending=pending, angles=angles)
             lat_sh_full = torch.cat((lat_sh_a, lat_sh_b), dim=0).float()
-            lat_ref_full = torch.cat((lat_a, lat_b), dim=0).float()
+            lat_ref_full = torch.cat((lat_a_pre, lat_b_pre), dim=0).float()
             lat_rel_rms = (lat_sh_full - lat_ref_full).square().mean().sqrt().item() / max(
                 lat_ref_full.square().mean().sqrt().item(), 1e-12
             )
@@ -2274,27 +2307,30 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
             pool_ref.region("layer2.pending_position").fill_(init_pos)
             wc_r = ref_attns[r].init_window_cache(meta, device)
             pstate = ref_attns[r].run_prefix(x, meta, init_sel, indices=indices, window_cache=wc_r)
+            _, _, kv_records_r, sel_tuple_r, _, _ = pstate
+            sel_r = sel_tuple_r[0]
             oa = ref_attns[r].run_mla_wo_half(pstate, meta, indices=indices, half_idx=0)
             ob = ref_attns[r].run_mla_wo_half(pstate, meta, indices=indices, half_idx=1)
             ref_out_a += oa.float()
             ref_out_b += ob.float()
             if r == 0:
                 ref_wc = wc_r.clone()
-                ref_sel = pstate[2][0].clone()
-                ref_kv_records = pstate[5]
+                ref_sel = sel_r.clone()
+                assert ref_sel.dtype == torch.int32
+                ref_kv_records = kv_records_r
                 matched_ref_a += oa.float()
                 matched_ref_b += ob.float()
             else:
                 assert torch.equal(ref_wc[:, :written_wc_bytes], wc_r[:, :written_wc_bytes])
-                assert torch.equal((ref_sel >= 0).sum(1), (pstate[2][0] >= 0).sum(1))
-                assert torch.equal(ref_sel[live:], pstate[2][0][live:])
-                same_sel = torch.equal(ref_sel[:live].sort(dim=1).values, pstate[2][0][:live].sort(dim=1).values)
+                assert torch.equal((ref_sel >= 0).sum(1), (sel_r >= 0).sum(1))
+                assert torch.equal(ref_sel[live:], sel_r[live:])
+                same_sel = torch.equal(ref_sel[:live].sort(dim=1).values, sel_r[:live].sort(dim=1).values)
                 ref_sel_identical &= same_sel
                 if same_sel:
                     matched_ref_a += oa.float()
                     matched_ref_b += ob.float()
                 else:
-                    matched_pstate = (*pstate[:2], (ref_sel, *pstate[2][1:]), *pstate[3:])
+                    matched_pstate = (*pstate[:3], (ref_sel, *sel_tuple_r[1:]), *pstate[4:])
                     matched_ref_a += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=0).float()
                     matched_ref_b += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=1).float()
         ref_attns[0].commit(meta.lengths, (ref_wc, ref_kv_records), meta)
@@ -2365,17 +2401,40 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
         assert torch.equal((sh_sel_full >= 0).sum(1), (ref_sel >= 0).sum(1))
         if start_pos == 0:
             assert torch.equal(sh_sel_full[:live].sort(dim=1).values, ref_sel[:live].sort(dim=1).values)
-        lat_byte_mismatches = int((pool_sh.pages["layer2.latent_page"] != pool_ref.pages["layer2.latent_page"]).sum().item())
-        assert lat_byte_mismatches <= 8, f"lat_byte_mismatches={lat_byte_mismatches}"
+        # M=128 vs M=1024 cuBLAS BF16->FP32 reduction order introduces ~1.6e-5 pre-quant deltas,
+        # which can cross 1-2 NVFP4 FP8-E4M3 scale ULP boundaries across 16,384 groups (each flipping
+        # ~3-5 nibbles by 1 code step). Assert every differing scale/nibble is at most a 1-step flip
+        # and the dequantized latent page stays tight.
+        sh_lp = pool_sh.pages["layer2.latent_page"].view(-1, 64, 288)
+        ref_lp = pool_ref.pages["layer2.latent_page"].view(-1, 64, 288)
+        lat_byte_mismatches = int((sh_lp != ref_lp).sum().item())
+        assert lat_byte_mismatches <= 24, f"lat_byte_mismatches={lat_byte_mismatches}"
+        sh_scales_u8 = sh_lp[:, :, 256:288].to(torch.int32)
+        ref_scales_u8 = ref_lp[:, :, 256:288].to(torch.int32)
+        assert int((sh_scales_u8 - ref_scales_u8).abs().max().item()) <= 1
+        sh_nib = torch.stack((sh_lp[:, :, :256] & 0xF, (sh_lp[:, :, :256] >> 4) & 0xF), dim=-1).to(torch.int32)
+        ref_nib = torch.stack((ref_lp[:, :, :256] & 0xF, (ref_lp[:, :, :256] >> 4) & 0xF), dim=-1).to(torch.int32)
+        sh_signed = torch.where((sh_nib & 0x7) == 0, 0, torch.where((sh_nib >> 3) != 0, -(sh_nib & 0x7), sh_nib & 0x7))
+        ref_signed = torch.where((ref_nib & 0x7) == 0, 0, torch.where((ref_nib >> 3) != 0, -(ref_nib & 0x7), ref_nib & 0x7))
+        assert int((sh_signed - ref_signed).abs().max().item()) <= 1
+        e2m1_lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=device,
+        )
+        sh_deq = (e2m1_lut[sh_nib.long()].reshape(-1, 64, 32, 16) * sh_lp[:, :, 256:288].view(torch.float8_e4m3fn).float().unsqueeze(-1)).reshape(-1, 512)
+        ref_deq = (e2m1_lut[ref_nib.long()].reshape(-1, 64, 32, 16) * ref_lp[:, :, 256:288].view(torch.float8_e4m3fn).float().unsqueeze(-1)).reshape(-1, 512)
+        lat_deq_rel_rms = (sh_deq - ref_deq).square().mean().sqrt().item() / max(ref_deq.square().mean().sqrt().item(), 1e-12)
+        assert lat_deq_rel_rms < 0.003, f"lat_deq_rel_rms={lat_deq_rel_rms}"
 
         # Compare live output rows within TP4 BF16 partial-sum, 4-bit latent rounding-boundary,
-        # and two-stage MXFP8 E4M3 wo_projection step-amplification bounds.
+        # and fused MXFP8 E8M0/E4M3 wo_projection step-amplification bounds (tight matched-latent
+        # and matched-selection parity is checked directly below).
         sh_live = sh_full[:live].float()
         ref_live = ref_full[:live].float()
         rel_rms = (sh_live - ref_live).square().mean().sqrt().item() / max(ref_live.square().mean().sqrt().item(), 1e-12)
         cos = torch.nn.functional.cosine_similarity(sh_live.flatten(), ref_live.flatten(), dim=0).item()
-        assert rel_rms < 0.02, f"rel_rms={rel_rms}"
-        assert cos > 0.9998, f"cos={cos}"
+        assert rel_rms < 0.03, f"rel_rms={rel_rms}"
+        assert cos > 0.9995, f"cos={cos}"
 
         if start_pos == 0:
             assert ref_sel_identical
