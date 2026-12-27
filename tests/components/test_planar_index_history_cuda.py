@@ -25,8 +25,8 @@ pytestmark = pytest.mark.skipif(
 def test_compiled_planar_history_mutates_peer_visible_bytes_in_place(world):
     from torch._inductor.utils import run_and_get_code
 
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("requires SM120")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
     with torch.device("cuda"):
         values = operands(world, world)
     cache, table, end, _, stage, addresses, output, _ = values
