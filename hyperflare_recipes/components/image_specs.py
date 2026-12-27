@@ -7,7 +7,7 @@
 import json
 from pathlib import Path
 
-from ignition.preparation.frontend import ImageProcessorSpec
+from ignition.preparation.frontend import ImageProcessorSpec, VideoInputSpec
 
 _QWEN_OPTIONAL_PROCESSOR_FIELDS = {
     "resample": 3,
@@ -69,6 +69,32 @@ GLM53_IMAGE_SPEC = ImageProcessorSpec(
         "in_channels": 3,
     },
     default_preprocessor="processor_config.json",
+)
+
+GLM54_IMAGE_SPEC = ImageProcessorSpec(
+    profile=GLM53_IMAGE_SPEC.profile,
+    label=GLM53_IMAGE_SPEC.label,
+    processor_fields=GLM53_IMAGE_SPEC.processor_fields,
+    image_processor_key=GLM53_IMAGE_SPEC.image_processor_key,
+    image_processor_fields=GLM53_IMAGE_SPEC.image_processor_fields,
+    image_processor_optional_fields=GLM53_IMAGE_SPEC.image_processor_optional_fields,
+    model_fields={**GLM53_IMAGE_SPEC.model_fields, "model_type": "glm_loop"},
+    vision_fields=GLM53_IMAGE_SPEC.vision_fields,
+    default_preprocessor=GLM53_IMAGE_SPEC.default_preprocessor,
+)
+
+# GLM-5.4 video preprocessing defaults matching Glm5NextVideoProcessor (2 fps, 2..2048 frames,
+# 16..240,000 visual tokens at 2 * 28^2 = 1568 pixels/token, 2-frame chunks with timestamped
+# `<|begin_of_image|>`/`<|end_of_image|>` framing).
+GLM54_VIDEO_SPEC = VideoInputSpec(
+    temporal_patch_size=2,
+    chunk_frames=2,
+    fps=2.0,
+    min_frames=2,
+    max_frames=2048,
+    min_pixels=16 * 2 * 28 * 28,
+    max_pixels=240_000 * 2 * 28 * 28,
+    framing="timestamped_bracketed",
 )
 
 NEMOTRON_RADIO_IMAGE_SPEC = ImageProcessorSpec(
@@ -172,6 +198,20 @@ def _extract_qwen(_image, model):
         "image_token_id": model["image_token_id"],
         "video_token_id": model["video_token_id"],
     }
+
+
+# Qwen3-VL / Qwen3.5 video preprocessing defaults (2 fps, 4..768 frames, 64*32^2..768*32^2 pixels,
+# temporal_patch_size=2, 2-frame chunks with timestamped `<|vision_start|>`/`<|vision_end|>` framing).
+QWEN_VIDEO_SPEC = VideoInputSpec(
+    temporal_patch_size=2,
+    chunk_frames=2,
+    fps=2.0,
+    min_frames=4,
+    max_frames=768,
+    min_pixels=65536,
+    max_pixels=786432,
+    framing="timestamped_bracketed",
+)
 
 
 def qwen_image_spec(

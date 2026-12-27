@@ -107,7 +107,7 @@ def _resolve_device_precision(
     *,
     vision: bool,
 ) -> tuple[bool, bool, bool, bool, str]:
-    """Resolve precision flags and gate SM120-only FP8 vision attention cleanly at admission."""
+    """Resolve precision flags and gate SM120/SM121 FP8 vision attention cleanly at admission."""
     llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = _resolve_precision(params)
     if not vision:
         fp8_vit_attn = False
@@ -115,8 +115,8 @@ def _resolve_device_precision(
         if params.online_mxfp8.scope is not None:
             cap = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
             raise ValueError(
-                f"dots_ocr --online-mxfp8-scope {params.online_mxfp8.scope!r} requires SM120 "
-                f"(compute capability 12.0) for FP8 vision attention; got SM{cap[0]}{cap[1]}. "
+                f"dots_ocr --online-mxfp8-scope {params.online_mxfp8.scope!r} requires SM120 or SM121 "
+                f"(compute capability 12.0 or 12.1) for FP8 vision attention; got SM{cap[0]}{cap[1]}. "
                 "Use --online-mxfp8-scope bf16kv or omit --online-mxfp8-scope."
             )
         fp8_vit_attn = False
@@ -145,9 +145,15 @@ class PreparationConfig(BasePreparationConfig):
     def request_capacity(self) -> int:
         return request_capacity(self.max_active)
 
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return ()
+
     def __post_init__(self):
         if not isinstance(self.parameters, DotsOCRParameters):
             raise TypeError("Dots.OCR PreparationConfig requires DotsOCRParameters")
+        if self.parameters.speculation is not None:
+            raise ValueError("Dots.OCR preparation does not support speculative decoding")
         if type(self.device) is not int or self.device < 0:
             raise ValueError("Dots.OCR preparation requires a non-negative GPU ordinal")
         request_capacity(self.max_active)

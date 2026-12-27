@@ -67,6 +67,8 @@ def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
     src = FakeTensor((4, 2304), torch.bfloat16, stride=(2304, 1))
     w = FakeTensor((128, 2304), torch.bfloat16, stride=(2304, 1))
     b = FakeTensor((128,), torch.float32, stride=(1,))
+    # Split-K router and vectorized residual mix support both SM120 and SM121; verify non-SM12x rejection.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (10, 3))
     assert not router_ops.splitk_router_eligible(src, w, b, top_k=8)
     assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 2, torch.device("cuda:0"))
 
@@ -847,6 +849,141 @@ def test_relative_decode_staging_placeholders_are_distinct_temporaries(
     assert call_sv.data_ptr() not in persistent_ptrs
 
 
+@pytest.mark.parametrize("kind", ["decode_window", "decode_paged", "prefill_window", "prefill_paged"])
+def test_relative_attention_benchmark_calls_provide_activation_producers(monkeypatch, kind):
+    """Relative decode and prefill benchmark calls supply activation producers for candidate races."""
+    import sys
+    from types import ModuleType
+
+    import b12x.attention
+
+    is_decode = kind.startswith("decode_")
+    is_window = kind.endswith("_window")
+    batch, q_heads, kv_heads, head_dim = 2, 8, 2, 128
+    tokens = batch if is_decode else 128
+    page_or_window = 128
+    rel_extent = 128
+
+    captured_requests = []
+    cached_resources = {}
+
+    class FakePlan:
+        handle = 23
+
+        def request(self, *, name, prepare_call, benchmark_call):
+            req = SimpleNamespace(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call)
+            captured_requests.append(req)
+            return req
+
+        def scratch_specs(self):
+            return ()
+
+    mod_name = "relative_decode" if is_decode else "relative_prefill"
+    ops_mod = decode_ops if is_decode else prefill_ops
+
+    fake_prep_mod = ModuleType(f"b12x.attention.{mod_name}._preparation")
+    fake_prep_mod.scratch_specs = lambda _query, _config, _device: ()
+
+    fake_rel_mod = ModuleType(f"b12x.attention.{mod_name}")
+    fake_rel_mod.Caps = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_rel_mod.plan = lambda _caps: FakePlan()
+    fake_rel_mod._preparation = fake_prep_mod
+
+    monkeypatch.setattr(b12x.attention, mod_name, fake_rel_mod, raising=False)
+    monkeypatch.setitem(sys.modules, f"b12x.attention.{mod_name}", fake_rel_mod)
+    monkeypatch.setitem(sys.modules, f"b12x.attention.{mod_name}._preparation", fake_prep_mod)
+    monkeypatch.setattr(ops_mod, "declare", lambda _session, _reqs: None)
+    monkeypatch.setattr(ops_mod, "register_finalizer", lambda _session, _fn: None)
+    monkeypatch.setattr(
+        ops_mod,
+        "benchmark_resource",
+        lambda _session, key, fn: cached_resources.setdefault(key, fn()),
+    )
+    monkeypatch.setattr(ops_mod, "prime_owners", lambda _ws, _sc, _binding: ())
+    monkeypatch.setattr(ops_mod, "resolve_scratch", lambda _specs, _ws: [])
+
+    device = torch.device("cpu")
+    query = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    key_cache = torch.zeros(
+        (batch if is_window else 4, page_or_window + (tokens if not is_decode and is_window else 0), kv_heads, head_dim),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    value_cache = torch.zeros_like(key_cache)
+    relative_logits = torch.zeros((tokens, q_heads, rel_extent), dtype=torch.bfloat16, device=device)
+    gate = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    sink = torch.zeros((q_heads,), dtype=torch.bfloat16, device=device)
+    gated = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+    if is_decode:
+        new_k = torch.zeros((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        new_v = torch.zeros_like(new_k)
+        metadata = SimpleNamespace(starts=torch.zeros((batch,), dtype=torch.int64, device=device))
+        decode_ops.PreparedRelativeDecodeAttention(
+            query=query,
+            new_key=new_k,
+            new_value=new_v,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            metadata=metadata,
+            relative_logits=relative_logits,
+            gate=gate,
+            sink=sink,
+            gated=gated,
+            is_window=is_window,
+            commit_ring=is_window,
+            window=128 if is_window else 0,
+            softmax_scale=head_dim ** -0.5,
+            max_q_per_req=1,
+            session=object(),
+            workspace=object(),
+            name=f"test_{kind}",
+        )
+    else:
+        lengths = torch.full((batch,), tokens // batch, dtype=torch.int32, device=device)
+        prefill_ops.PreparedRelativePrefillAttention(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            lengths=lengths,
+            relative_logits=relative_logits,
+            gate=gate,
+            sink=sink,
+            gated=gated,
+            window=128 if is_window else 0,
+            softmax_scale=head_dim ** -0.5,
+            session=object(),
+            workspace=object(),
+            name=f"test_{kind}",
+        )
+
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    bench_bindings = []
+    fake_state = SimpleNamespace(
+        query=None,
+        config=None,
+        bind=lambda **kwargs: bench_bindings.append(kwargs) or kwargs,
+        run=lambda _binding: None,
+    )
+    bench_call = req.benchmark_call(fake_state)
+    prep_call = req.prepare_call(fake_state)
+
+    assert callable(bench_call.produce)
+    assert callable(prep_call.produce)
+    assert prep_call.owners == ()
+
+    operands = bench_bindings[0]
+    assert bench_call.output is operands["gated"]
+    assert torch.isfinite(operands["q"]).all()
+    assert float(operands["q"].abs().max()) > 0.0
+    expected_q = operands["q"].clone()
+    operands["q"].zero_()
+    bench_call.produce()
+    assert torch.equal(operands["q"], expected_q)
+    assert any(isinstance(owner, torch.Tensor) and torch.equal(owner, expected_q) for owner in bench_call.owners)
+
+
 def test_prepared_residual_mix_skips_triton_output_declarations_for_vec_mix(monkeypatch):
     """Selecting PreparedVecResidualMix avoids declaring unused inkling.residual.output entries."""
     import hyperflare_recipes.recipes.inkling2.residual as residual_mod
@@ -1062,7 +1199,7 @@ def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, 
         session.tune()
         actual = sm120_op(inputs, addend=add)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (9, 0))
     ref_op = PreparedResidualMix(
         inputs[0], queries, norms, sources=sources, eps=eps,
         session=None, name="triton_mix", addend=addend,
@@ -1586,7 +1723,7 @@ def test_sm120_fallback_preserves_sm121_declarations_and_examples(monkeypatch, l
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("mode", ["decode", "verify", "prefill"])
 def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch, local, mode):
-    """Monkeypatched SM121 (12, 1) must bypass every SM120 path with zero extra examples or scratch."""
+    """Monkeypatched SM121 (12, 1) bypasses SM120-only relative attention while activating eligible split-K router and two-source vectorized residual mix paths."""
     _require_sm120_cuda()
     from hyperflare_recipes.components.moe import RouterScratch
     from hyperflare_recipes.components.paged_batch import Metadata
@@ -1639,15 +1776,18 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
         if "sm121_attn.cache_write" in recorded_names:
             assert gate_idx < recorded_names.index("sm121_attn.cache_write") < attn_idx
 
-        # Residual mix bypasses VecResidualMixKernel on SM121.
+        # Residual mix uses VecResidualMixKernel for eligible 2-source SM121 shapes and falls back for 3 sources.
         src = torch.zeros((min(tokens, 8), text.hidden), dtype=torch.bfloat16, device=device)
         queries = torch.zeros((1, text.hidden), dtype=torch.float32, device=device)
         norms = (torch.ones((text.hidden,), dtype=torch.bfloat16, device=device),)
         mix = PreparedResidualMix(src, queries, norms, sources=2, eps=1e-6, session=session, name="sm121_mix")
-        assert mix._vec_mix is None
-        assert mix.fused_compiled is not None
+        assert mix._vec_mix is not None
+        assert mix.fused_compiled is None
+        mix_3src = PreparedResidualMix(src, queries, norms, sources=3, eps=1e-6, session=session, name="sm121_mix_3src")
+        assert mix_3src._vec_mix is None
+        assert mix_3src.fused_compiled is not None
 
-        # PreparedLoopLayer._build_router allocates exactly one RouterScratch on SM121.
+        # PreparedLoopLayer._build_router selects split-K router on SM121 for tokens <= 8 without RouterScratch.
         alloc_calls = 0
         orig_allocate = RouterScratch.allocate
 
@@ -1672,7 +1812,118 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
             src, router_weights, router_text, meta,
             tokens=src.shape[0], session=session, name="sm121_layer", example=router_example,
         )
-        assert dummy_layer.splitk_router is None
-        assert dummy_layer.router is not None
-        assert dummy_layer.router_projection is not None
+        assert dummy_layer.splitk_router is not None
+        assert dummy_layer.router is None
+        assert dummy_layer.router_projection is None
+        assert alloc_calls == 0
+
+        # Above the 8-token split-K ceiling, PreparedLoopLayer falls back to RouterScratch.
+        wide_src = torch.zeros((16, text.hidden), dtype=torch.bfloat16, device=device)
+        wide_layer = object.__new__(PreparedLoopLayer)
+        wide_layer._build_router(
+            wide_src, router_weights, router_text, meta,
+            tokens=wide_src.shape[0], session=session, name="sm121_layer_wide", example=router_example,
+        )
+        assert wide_layer.splitk_router is None
+        assert wide_layer.router is not None
+        assert wide_layer.router_projection is not None
         assert alloc_calls == 1
+
+
+def test_relative_attention_default_autotune_races_on_sm120(tmp_path):
+    """PreparedRelativeDecodeAttention and PreparedRelativePrefillAttention complete default candidate races."""
+    _require_sm120_cuda()
+    from b12x.preparation._efficiency import autotune_effort
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    batch, q_heads, kv_heads, head_dim, page, rel_extent = 1, 8, 2, 128, 128, 128
+
+    # Decode windowed ring attention with autotune_effort="default".
+    decode_arena = ScratchArena(device)
+    with autotune_effort("default"), RecordedPreparationSession(
+        device=device,
+        checkpoint="test-relative-decode-autotune",
+        workload_schema="inkling2",
+        numerical_policy="default",
+        autotune_effort="default",
+        compile_workers=1,
+    ) as session:
+        session.cache_dir = tmp_path / "decode_tuning_cache"
+        session.register_scratch(decode_arena)
+        q = torch.zeros((batch, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        nk = torch.zeros((batch, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        nv = torch.zeros_like(nk)
+        kc = torch.zeros((4, page, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+        vc = torch.zeros_like(kc)
+        meta = SimpleNamespace(starts=torch.zeros((batch,), dtype=torch.int64, device=device))
+        bias = torch.zeros((batch, q_heads, rel_extent), dtype=torch.bfloat16, device=device)
+        gate = torch.zeros_like(q)
+        sink = torch.zeros((q_heads,), dtype=torch.bfloat16, device=device)
+        gated = torch.empty_like(q)
+        decode_ops.PreparedRelativeDecodeAttention(
+            query=q,
+            new_key=nk,
+            new_value=nv,
+            key_cache=kc,
+            value_cache=vc,
+            metadata=meta,
+            relative_logits=bias,
+            gate=gate,
+            sink=sink,
+            gated=gated,
+            is_window=True,
+            commit_ring=True,
+            window=page,
+            softmax_scale=head_dim ** -0.5,
+            max_q_per_req=1,
+            session=session,
+            workspace=decode_arena,
+            name="test.rel_decode_default_autotune",
+        )
+        decode_tuning = session.tune()
+    assert decode_tuning["selection_counts"] == {"tuned": 1}
+    assert decode_tuning["benchmarked_candidates"] > 1
+    assert decode_tuning["rejected_candidates"] == 0
+
+    # Prefill paged full attention with autotune_effort="default".
+    total_q = 128
+    prefill_arena = ScratchArena(device)
+    with autotune_effort("default"), RecordedPreparationSession(
+        device=device,
+        checkpoint="test-relative-prefill-autotune",
+        workload_schema="inkling2",
+        numerical_policy="default",
+        autotune_effort="default",
+        compile_workers=1,
+    ) as session:
+        session.cache_dir = tmp_path / "prefill_tuning_cache"
+        session.register_scratch(prefill_arena)
+        q = torch.zeros((total_q, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+        kc = torch.zeros((4, page, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+        vc = torch.zeros_like(kc)
+        lengths = torch.full((batch,), total_q, dtype=torch.int32, device=device)
+        bias = torch.zeros((total_q, q_heads, rel_extent), dtype=torch.bfloat16, device=device)
+        gate = torch.zeros_like(q)
+        sink = torch.zeros((q_heads,), dtype=torch.bfloat16, device=device)
+        gated = torch.empty_like(q)
+        prefill_ops.PreparedRelativePrefillAttention(
+            query=q,
+            key_cache=kc,
+            value_cache=vc,
+            lengths=lengths,
+            relative_logits=bias,
+            gate=gate,
+            sink=sink,
+            gated=gated,
+            window=0,
+            softmax_scale=head_dim ** -0.5,
+            session=session,
+            workspace=prefill_arena,
+            name="test.rel_prefill_default_autotune",
+        )
+        prefill_tuning = session.tune()
+    assert prefill_tuning["selection_counts"] == {"tuned": 1}
+    assert prefill_tuning["benchmarked_candidates"] > 1
+    assert prefill_tuning["rejected_candidates"] == 0

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 
@@ -204,8 +204,22 @@ def _validate_mixed_vision(vision_state, prompt_inputs, prompt_vision_indices, t
         & (prompt_vision_indices < vision_state.count[slot])
         & (prompt_vision_indices < vision_state.arena.shape[1])
     )
-    if vision_state.image_token is not None:
-        valid &= ~visual | (tokens == vision_state.image_token)
+    vision_tokens = getattr(vision_state, "vision_tokens", None)
+    if vision_tokens is None:
+        vision_tokens = tuple(
+            token
+            for token in (
+                getattr(vision_state, "image_token", None),
+                getattr(vision_state, "video_token", None),
+            )
+            if token is not None
+        )
+    # Use elementwise == / | accumulation rather than torch.isin so AOT graph capture succeeds.
+    if vision_tokens:
+        allowed = tokens == vision_tokens[0]
+        for token_id in vision_tokens[1:]:
+            allowed = allowed | (tokens == token_id)
+        valid &= ~visual | allowed
     valid &= ~visual | (vision_state.generation[slot] == prompt_inputs.row_generations[0])
     valid &= ~visual | (
         (vision_state.feature_slot >= 0) & (vision_state.feature_slot < vision_state.arena.shape[0])
@@ -228,6 +242,8 @@ def combine_mixed_metadata(
     batch = decode_meta.starts.numel()
     prefill = prompt_meta.token_ids.numel()
     decode_cap = decode_meta.token_ids.numel()
+    # A vector index keeps the prompt sample and partition gathers on device.
+    prompt_row = prompt_row.reshape(1)
     row_ids = torch.arange(batch, device=device)
     has_prompt = prompt_meta.lengths[0] > 0
     is_prompt_row = has_prompt & (row_ids == prompt_row)
@@ -303,6 +319,8 @@ def combine_mixed_metadata(
         token_page_table=page_table[request],
         live_counts=torch.cat((ends[-1:], live_rows.clamp(0, batch).reshape(1).to(torch.int32))),
         max_query_tokens=max(prefill, width),
+        mixed_prompt_row=prompt_row.reshape(()),
+        mixed_decode_width=width,
         rotary_positions=rotary,
         steering_scale=steering_scale,
     )
@@ -364,12 +382,14 @@ class PreparedMixedBatch:
         prompt_example = _role_example_inputs(inputs, prefill)
         decode_example = _role_example_inputs(inputs, batch * width)
         prompt_meta = Metadata.allocate(prefill, 1, blocks, device, samples=1, steering=steering)
+        # Decode validation selects one pending token per request. Verification
+        # packs its own candidate indices after the draft proposals are known.
         decode_meta = Metadata.allocate(
             batch * width,
             batch,
             blocks,
             device,
-            samples=batch * width,
+            samples=batch,
             max_query_tokens=width,
             steering=steering,
         )

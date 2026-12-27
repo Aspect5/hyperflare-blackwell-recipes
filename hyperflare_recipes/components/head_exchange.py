@@ -36,7 +36,7 @@ def _pack(Partial, Lse, Send, SendLse, Rank, send_stride, send_lse_stride, WORLD
     source = row * WORLD * LOCAL + target * LOCAL + head
     columns = tl.arange(0, DIM)
     tl.store(Send + row * send_stride + (block * LOCAL + head) * DIM + columns,
-             tl.load(Partial + source * DIM + columns))
+             tl.load(Partial + source * DIM + columns, eviction_policy="evict_first"))
     tl.store(SendLse + row * send_lse_stride + block * LOCAL + head, tl.load(Lse + source))
 
 
@@ -60,7 +60,11 @@ def _merge(Received, ReceivedLse, Partial, Lse, Output, Rank, received_stride, r
     base = tl.where(largest > -float("inf"), largest, 0.0)
     weight = tl.exp(own_lse - base)
     total = weight
-    combined = tl.where(weight > 0, weight * tl.load(Partial + own * DIM + columns).to(tl.float32), 0.0)
+    combined = tl.where(
+        weight > 0,
+        weight * tl.load(Partial + own * DIM + columns, eviction_policy="evict_first").to(tl.float32),
+        0.0,
+    )
     for source in tl.static_range(WORLD):
         block = rank - (rank > source).to(tl.int32)
         peer = source != rank
@@ -68,7 +72,7 @@ def _merge(Received, ReceivedLse, Partial, Lse, Output, Rank, received_stride, r
                       mask=peer, other=-float("inf"))
         weight = tl.exp(lse - base)
         values = tl.load(Received + row * received_stride + source * pack_stride + (block * LOCAL + head) * DIM
-                         + columns, mask=(columns < DIM) & peer, other=0.0)
+                         + columns, mask=(columns < DIM) & peer, other=0.0, eviction_policy="evict_first")
         total += weight
         combined += tl.where(weight > 0, weight * values.to(tl.float32), 0.0)
     result = tl.where(total > 0, combined / total, 0.0)
@@ -159,7 +163,13 @@ _HANDLES = _itertools.count(1)
 @torch.library.custom_op("flare::pcie_lse_reduce_scatter", mutates_args=("output",))
 def _lse_reduce_scatter(partial: torch.Tensor, lse: torch.Tensor, output: torch.Tensor, handle: int) -> None:
     owner = _OWNERS[handle]
-    owner.runtime.lse_reduce_scatter(partial, lse, out=output, plan=owner.plan, is_lse_base_on_e=True)
+    owner.runtime.lse_reduce_scatter(
+        partial,
+        lse,
+        out=output,
+        plan=owner.plan,
+        is_lse_base_on_e=owner.is_lse_base_on_e,
+    )
 
 
 @_lse_reduce_scatter.register_fake
@@ -179,7 +189,7 @@ class PreparedLseReduceScatter:
     """
 
     def __init__(self, partial, lse, output, *, runtime, session, coordinator, name, staging=None, rank=None,
-                 threads=None, block_limit=None):
+                 threads=None, block_limit=None, is_lse_base_on_e: bool = True):
         import torch.distributed as dist
         from b12x.comm import pcie
         from b12x.preparation import CollectiveRequirement, PreparedCall
@@ -187,8 +197,11 @@ class PreparedLseReduceScatter:
         from ignition.preparation.tuning import declare
 
         rows = partial.shape[0]
+        self.is_lse_base_on_e = bool(is_lse_base_on_e)
         self.roce = _roce(runtime)
         if self.roce:
+            if not self.is_lse_base_on_e:
+                raise ValueError("RoCE head combination requires natural-log LSE (is_lse_base_on_e=True)")
             heads, dim = partial.shape[1:]
             world = runtime.world_size
             width = pack_width(world, heads, dim)
@@ -211,16 +224,22 @@ class PreparedLseReduceScatter:
                 or output.dtype != torch.bfloat16 or not 0 < rows <= runtime.max_batch_size):
             raise ValueError("LSE reduce-scatter requires BF16 partials, FP32 LSE and a head shard of its channel")
         self.runtime, self.output = runtime, output
-        call = {"partial_output": partial, "partial_lse": lse, "out": output, "is_lse_base_on_e": True}
+        call = {
+            "partial_output": partial,
+            "partial_lse": lse,
+            "out": output,
+            "is_lse_base_on_e": self.is_lse_base_on_e,
+        }
         geometry = {key: value for key, value in (("threads", threads), ("block_limit", block_limit))
                     if value is not None}
         query = pcie.query_from_runtime(runtime, surface="DcpAllToAll.lse_reduce_scatter", call={**call, **geometry})
         self.plan = pcie.plan(query, runtime=runtime)
-        ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
-        declare(session, (self.plan.request(name=name,
-            prepare_call=lambda state: PreparedCall(run=lambda: state.run(**call), output=output,
-                                                    owners=(runtime, partial, lse, output)),
-            collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
+        if session is not None:
+            ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
+            declare(session, (self.plan.request(name=name,
+                prepare_call=lambda state: PreparedCall(run=lambda: state.run(**call), output=output,
+                                                        owners=(runtime, partial, lse, output)),
+                collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 

@@ -11,16 +11,30 @@ from functools import partial
 
 import torch
 from b12x.norm.hyperconnection import api as hc
-from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+from b12x.preparation import FrozenMapping, Plan, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
+    CombineNormBenchmarkInputs,
+    CombineNormQuery,
+    TiledCombineDownBenchmarkInputs,
+    TiledCombineDownQuery,
+    _combine_norm_default_tactic,
+    _combine_norm_scratch_bytes,
+    _device_identity_for_combine,
+    _tiled_combine_down_default_tactic,
+    _tiled_combine_down_scratch_bytes,
     launch_combine_norm,
+    launch_combine_norm_plan,
     launch_combine_only_mlp,
     launch_embed_broadcast_down_weff,
     launch_tiled_combine_down,
     launch_tiled_combine_down_no_norm,
+    launch_tiled_combine_down_plan,
+    plan_combine_norm,
+    plan_tiled_combine_down,
     supports_tiled_combine_down,
     supports_triton_combine_norm,
+    supports_tunable_combine_norm,
     warmup_combine_norm,
     warmup_combine_only_mlp,
     warmup_embed_broadcast_down_weff,
@@ -28,14 +42,19 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     warmup_tiled_combine_down_no_norm,
 )
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+    DecodeCombineMixPdlBenchmarkInputs,
     launch_decode_combine_mix_pdl,
+    launch_decode_combine_mix_pdl_plan,
+    make_decode_combine_mix_pdl_query,
+    plan_decode_combine_mix_pdl,
+    prepare_decode_combine_mix_pdl_call,
     supports_decode_combine_mix_pdl,
     warmup_decode_combine_mix_pdl,
 )
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 
@@ -278,11 +297,59 @@ class PreparedHyperconnection:
                 mxfp8_output_mode=mxfp8_output_mode,
                 emit_mxfp8_scale_rows=emit_mxfp8_scale_rows)
 
+    @staticmethod
+    def _session_autotune_effort(session) -> str:
+        if session is None:
+            return "off"
+        effort = getattr(session, "autotune_effort", None)
+        if effort is not None:
+            return str(getattr(effort, "value", effort))
+        return "default" if getattr(session, "autotune", False) else "off"
+
+    @staticmethod
+    def _declare_combine_contract(
+        session: PreparationSession,
+        plan,
+        *,
+        name: str,
+        entry: dict,
+        default_tactic: tuple,
+        prepare_run_factory,
+        benchmark_call,
+        on_finalize=None,
+    ) -> None:
+        """Register a hyperconnection combine TuningContract with owner-free priming."""
+        # Priming drains before publication; never retain private benchmark fixtures as plan owners.
+        declare(
+            session,
+            (
+                plan.request(
+                    name=name,
+                    prepare_call=lambda state: PreparedCall(run=prepare_run_factory(state), owners=()),
+                    benchmark_call=benchmark_call,
+                ),
+            ),
+        )
+
+        def finalize() -> None:
+            prepared = getattr(plan, "prepared", None)
+            tactic = default_tactic if prepared is None else prepared.selection.config.tactic
+            entry["tactic"] = tactic
+            entry["scratch_layout"] = tuple(
+                (tuple(spec.shape), spec.dtype) for spec in plan.scratch_specs()
+            )
+            if on_finalize is not None:
+                on_finalize(tactic)
+
+        register_finalizer(session, finalize)
+
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
-                             priming_state: torch.Tensor, session: PreparationSession,
+                             priming_state: torch.Tensor, session: PreparationSession | None,
                              name: str, fuse_mlp: bool = False,
                              allow_triton_combine_norm: bool = False,
-                             allow_combine_mix: bool = False) -> None:
+                             allow_combine_mix: bool = False,
+                             steer_rank: int = 0,
+                             steer_oblique: bool = False) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -290,12 +357,17 @@ class PreparedHyperconnection:
         device = self.scratch.normalized.device
         self._triton_combine_norm = None
         self._triton_combine_norm_mlp = None
+        self._combine_norm_tuned = None
+        self._combine_norm_mlp_tuned = None
         self._triton_tiled_combine_down = None
         self._triton_tiled_combine_down_mlp = None
         self._triton_tiled_combine_down_no_norm = None
         self._triton_tiled_combine_down_no_norm_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
+        self._fused_steering_rank = 0
+        eff_steer_rank = steer_rank if (not fuse_mlp and type(steer_rank) is int and steer_rank in (1, 2, 3)) else 0
+        eff_steer_oblique = bool(steer_oblique) if eff_steer_rank > 0 else False
         if (
             allow_combine_mix
             and isinstance(following.gate, PreparedHyperconnectionGate)
@@ -310,20 +382,62 @@ class PreparedHyperconnection:
                 has_next_injection=following.injection is not None,
             )
         ):
-            spec = warmup_decode_combine_mix_pdl(
-                tokens=combine_tokens,
-                hidden_size=self.hidden_size,
-                lowrank=following.lowrank,
-                has_next_injection=following.injection is not None,
-                fuse_mlp=fuse_mlp,
-                eps=following.eps,
-                device=device,
-            )
-            if fuse_mlp:
-                self._pdl_decode_combine_mix_mlp = spec
+            pdl_args = {
+                "tokens": combine_tokens,
+                "hidden_size": self.hidden_size,
+                "lowrank": following.lowrank,
+                "has_next_injection": following.injection is not None,
+                "fuse_mlp": fuse_mlp,
+                "device": device,
+                "steer_rank": eff_steer_rank,
+                "steer_oblique": eff_steer_oblique,
+            }
+            if session is None:
+                target = warmup_decode_combine_mix_pdl(**pdl_args, eps=following.eps)
             else:
-                self._pdl_decode_combine_mix = spec
+                query = make_decode_combine_mix_pdl_query(
+                    **pdl_args, autotune_effort=self._session_autotune_effort(session),
+                )
+                target = plan_decode_combine_mix_pdl(query, device=device, eps=following.eps)
+                weights = {
+                    "norm_gain": following.norm_gain,
+                    "w_down": following.down.weight,
+                    "w_up": following.gate.weight,
+                }
+
+                def benchmark_pdl(state):
+                    inputs = benchmark_resource(
+                        session, ("hc_decode_combine_mix_pdl", str(device), query),
+                        lambda: DecodeCombineMixPdlBenchmarkInputs(query, device, **weights),
+                    )
+                    # Layers share the fixture's activations, not its projection weights.
+                    return inputs.call(state, **weights)
+
+                declare(session, (target.request(
+                    name=name,
+                    prepare_call=partial(
+                        prepare_decode_combine_mix_pdl_call,
+                        residual=priming_state[:combine_tokens],
+                        block_out=self.scratch.block_input[:combine_tokens],
+                        injection=self.scratch.injection_logits[:combine_tokens],
+                        **weights,
+                    ),
+                    benchmark_call=benchmark_pdl,
+                ),))
+            if fuse_mlp:
+                self._pdl_decode_combine_mix_mlp = target
+            else:
+                self._pdl_decode_combine_mix = target
+                self._fused_steering_rank = eff_steer_rank
             return
+        autotune_active = self._session_autotune_effort(session) != "off"
+        state_arg = priming_state[:combine_tokens]
+        block_arg = self.scratch.block_input[:combine_tokens]
+        inj_arg = self.scratch.injection_logits[:combine_tokens]
+        combined_arg = self.scratch.gate_workspace[:combine_tokens]
+        normalized_arg = following.scratch.normalized[:combine_tokens]
+        norm_gain = following.norm_gain
+
         if (
             allow_combine_mix
             and supports_tiled_combine_down(
@@ -338,64 +452,252 @@ class PreparedHyperconnection:
         ):
             from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
-            if (
+            no_norm = (
                 _is_sm121(device)
                 and isinstance(following.gate, PreparedHyperconnectionGate)
                 and following.gate.supports_from_combined
-            ):
-                spec = warmup_tiled_combine_down_no_norm(
-                    priming_state[:combine_tokens],
-                    self.scratch.block_input[:combine_tokens],
-                    self.scratch.injection_logits[:combine_tokens],
-                    following.norm_gain,
+            )
+            if session is None:
+                if no_norm:
+                    spec = warmup_tiled_combine_down_no_norm(
+                        state_arg,
+                        block_arg,
+                        inj_arg,
+                        norm_gain,
+                        following.down.weight,
+                        combined_arg,
+                        following.scratch.bottleneck[:combine_tokens],
+                        eps=following.eps,
+                        has_next_injection=following.injection is not None,
+                        fuse_mlp=fuse_mlp,
+                    )
+                    if fuse_mlp:
+                        self._triton_tiled_combine_down_no_norm_mlp = spec
+                    else:
+                        self._triton_tiled_combine_down_no_norm = spec
+                    return
+                spec = warmup_tiled_combine_down(
+                    state_arg,
+                    block_arg,
+                    inj_arg,
+                    norm_gain,
                     following.down.weight,
-                    self.scratch.gate_workspace[:combine_tokens],
+                    combined_arg,
+                    normalized_arg,
                     following.scratch.bottleneck[:combine_tokens],
                     eps=following.eps,
                     has_next_injection=following.injection is not None,
                     fuse_mlp=fuse_mlp,
                 )
                 if fuse_mlp:
-                    self._triton_tiled_combine_down_no_norm_mlp = spec
+                    self._triton_tiled_combine_down_mlp = spec
                 else:
-                    self._triton_tiled_combine_down_no_norm = spec
+                    self._triton_tiled_combine_down = spec
                 return
-            spec = warmup_tiled_combine_down(
-                priming_state[:combine_tokens],
-                self.scratch.block_input[:combine_tokens],
-                self.scratch.injection_logits[:combine_tokens],
-                following.norm_gain,
-                following.down.weight,
-                self.scratch.gate_workspace[:combine_tokens],
-                following.scratch.normalized[:combine_tokens],
-                following.scratch.bottleneck[:combine_tokens],
-                eps=following.eps,
+
+            query = TiledCombineDownQuery(
+                tokens=combine_tokens,
+                hidden=self.hidden_size,
+                lowrank=following.lowrank,
+                down_rows=int(following.down.weight.shape[0]),
+                streams=4,
                 has_next_injection=following.injection is not None,
-                fuse_mlp=fuse_mlp,
+                fuse_mlp=bool(fuse_mlp),
+                write_normalized=not no_norm,
+                eps=float(following.eps),
             )
-            if fuse_mlp:
-                self._triton_tiled_combine_down_mlp = spec
+            plan = plan_tiled_combine_down(query, device=device)
+            default_tactic = _tiled_combine_down_default_tactic(query, _device_identity_for_combine(device))
+            entry = {
+                "plan": plan,
+                "query": query,
+                "tactic": default_tactic,
+                "scratch_layout": (),
+                "write_normalized": not no_norm,
+            }
+            if no_norm:
+                if fuse_mlp:
+                    self._triton_tiled_combine_down_no_norm_mlp = entry
+                else:
+                    self._triton_tiled_combine_down_no_norm = entry
             else:
-                self._triton_tiled_combine_down = spec
+                if fuse_mlp:
+                    self._triton_tiled_combine_down_mlp = entry
+                else:
+                    self._triton_tiled_combine_down = entry
+
+            down_weight = following.down.weight
+            bottleneck_arg = following.scratch.bottleneck[:combine_tokens]
+
+            def benchmark_tiled(state):
+                inputs = benchmark_resource(
+                    session,
+                    (
+                        "hc_tiled_combine_down",
+                        str(device),
+                        combine_tokens,
+                        self.hidden_size,
+                        following.lowrank,
+                        query.down_rows,
+                        query.has_next_injection,
+                        query.fuse_mlp,
+                        query.write_normalized,
+                    ),
+                    lambda: TiledCombineDownBenchmarkInputs(query, device),
+                )
+                return inputs.call(state, norm_gain, down_weight)
+
+            def prepare_tiled_run(state):
+                def run() -> None:
+                    is_pc = state.tactic[0] == "pc"
+                    scratch_bytes = max(1, _tiled_combine_down_scratch_bytes(query, state.tactic))
+                    scratch_buf = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+                    aux_arg = (
+                        normalized_arg
+                        if query.write_normalized
+                        else torch.zeros((combine_tokens, query.streams), dtype=torch.float32, device=device)
+                    )
+                    next_inj_arg = (
+                        torch.empty((combine_tokens, query.streams), dtype=torch.bfloat16, device=device)
+                        if query.has_next_injection
+                        else torch.empty((1,), dtype=torch.bfloat16, device=device)
+                    )
+                    flags_buf = torch.zeros(
+                        (int(state.tactic[4]) if is_pc else 1,),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    shared_gate_arg = inj_arg[:, :1] if fuse_mlp else inj_arg
+                    state.run(
+                        state_arg,
+                        block_arg,
+                        block_arg,
+                        shared_gate_arg,
+                        inj_arg,
+                        norm_gain,
+                        down_weight,
+                        combined_arg,
+                        aux_arg,
+                        bottleneck_arg,
+                        next_inj_arg,
+                        scratch_buf,
+                        flags_buf,
+                    )
+
+                return run
+
+            self._declare_combine_contract(
+                session,
+                plan,
+                name=name,
+                entry=entry,
+                default_tactic=default_tactic,
+                prepare_run_factory=prepare_tiled_run,
+                benchmark_call=benchmark_tiled,
+            )
             return
-        if allow_triton_combine_norm and supports_triton_combine_norm(
-            combine_tokens, device, hidden=self.hidden_size, fuse_mlp=fuse_mlp
+
+        if session is None:
+            if allow_triton_combine_norm and supports_triton_combine_norm(
+                combine_tokens, device, hidden=self.hidden_size, fuse_mlp=fuse_mlp
+            ):
+                spec = warmup_combine_norm(
+                    state_arg,
+                    block_arg,
+                    inj_arg,
+                    norm_gain,
+                    combined_arg,
+                    normalized_arg,
+                    eps=following.eps,
+                    fuse_mlp=fuse_mlp,
+                )
+                if fuse_mlp:
+                    self._triton_combine_norm_mlp = spec
+                else:
+                    self._triton_combine_norm = spec
+                return
+        elif allow_triton_combine_norm and supports_tunable_combine_norm(
+            combine_tokens, device, hidden=self.hidden_size
         ):
-            spec = warmup_combine_norm(
-                priming_state[:combine_tokens],
-                self.scratch.block_input[:combine_tokens],
-                self.scratch.injection_logits[:combine_tokens],
-                following.norm_gain,
-                self.scratch.gate_workspace[:combine_tokens],
-                following.scratch.normalized[:combine_tokens],
-                eps=following.eps,
-                fuse_mlp=fuse_mlp,
+            query = CombineNormQuery(
+                tokens=combine_tokens,
+                hidden=self.hidden_size,
+                streams=4,
+                fuse_mlp=bool(fuse_mlp),
+                eps=float(following.eps),
             )
-            if fuse_mlp:
-                self._triton_combine_norm_mlp = spec
-            else:
-                self._triton_combine_norm = spec
-            return
+            default_tactic = _combine_norm_default_tactic(query, _device_identity_for_combine(device))
+            if autotune_active or default_tactic[0] == "triton":
+                plan = plan_combine_norm(query, device=device)
+                entry = {
+                    "plan": plan,
+                    "query": query,
+                    "tactic": default_tactic,
+                    "scratch_layout": (),
+                }
+                if fuse_mlp:
+                    self._combine_norm_mlp_tuned = entry
+                else:
+                    self._combine_norm_tuned = entry
+                if default_tactic[0] == "triton":
+                    if fuse_mlp:
+                        self._triton_combine_norm_mlp = entry
+                    else:
+                        self._triton_combine_norm = entry
+
+                def benchmark_cn(state):
+                    inputs = benchmark_resource(
+                        session,
+                        (
+                            "hc_combine_norm",
+                            str(device),
+                            combine_tokens,
+                            self.hidden_size,
+                            query.fuse_mlp,
+                        ),
+                        lambda: CombineNormBenchmarkInputs(query, device),
+                    )
+                    return inputs.call(state, norm_gain)
+
+                def prepare_cn_run(state):
+                    def run() -> None:
+                        scratch_bytes = max(1, _combine_norm_scratch_bytes(query, state.tactic))
+                        scratch_buf = torch.empty((scratch_bytes,), dtype=torch.uint8, device=device)
+                        shared_gate_arg = inj_arg[:, :1] if fuse_mlp else inj_arg
+                        state.run(
+                            state_arg,
+                            block_arg,
+                            block_arg,
+                            shared_gate_arg,
+                            inj_arg,
+                            norm_gain,
+                            combined_arg,
+                            normalized_arg,
+                            scratch_buf,
+                            query.fuse_mlp,
+                        )
+
+                    return run
+
+                def on_finalize_cn(tactic: tuple) -> None:
+                    triton_entry = entry if tactic[0] == "triton" else None
+                    if fuse_mlp:
+                        self._triton_combine_norm_mlp = triton_entry
+                    else:
+                        self._triton_combine_norm = triton_entry
+
+                self._declare_combine_contract(
+                    session,
+                    plan,
+                    name=name,
+                    entry=entry,
+                    default_tactic=default_tactic,
+                    prepare_run_factory=prepare_cn_run,
+                    benchmark_call=benchmark_cn,
+                    on_finalize=on_finalize_cn,
+                )
+                return
+
         caps = hc.Caps(device=device, max_tokens=combine_tokens,
                        hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         plan = hc.plan(caps, invocation=FrozenMapping({"operation": "combine_norm",
@@ -526,6 +828,19 @@ class PreparedHyperconnection:
 
     def combine_norm_runtime(self, residual, block_output, injection, *,
                              out_combined=None, out_normalized=None):
+        tuned_cn = getattr(self, "_combine_norm_tuned", None) or getattr(self, "_combine_norm_mlp_tuned", None)
+        if tuned_cn is not None:
+            return launch_combine_norm_plan(
+                residual,
+                block_output,
+                injection,
+                self.following.norm_gain,
+                plan=tuned_cn["plan"],
+                query=tuned_cn["query"],
+                scratch_layout=tuned_cn["scratch_layout"],
+                out_combined=out_combined,
+                out_normalized=out_normalized,
+            )
         triton_cn = getattr(self, "_triton_combine_norm", None)
         if triton_cn is not None:
             grid, options = triton_cn
@@ -542,6 +857,21 @@ class PreparedHyperconnection:
 
     def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection, *,
                                  out_combined=None, out_normalized=None):
+        tuned_cn = getattr(self, "_combine_norm_mlp_tuned", None)
+        if tuned_cn is not None:
+            return launch_combine_norm_plan(
+                residual,
+                routed,
+                injection,
+                self.following.norm_gain,
+                plan=tuned_cn["plan"],
+                query=tuned_cn["query"],
+                scratch_layout=tuned_cn["scratch_layout"],
+                shared_projected=shared_projected,
+                shared_gate=shared_gate,
+                out_combined=out_combined,
+                out_normalized=out_normalized,
+            )
         grid, options = self._triton_combine_norm_mlp
         return launch_combine_norm(
             residual, routed, injection, self.following.norm_gain,
@@ -584,6 +914,43 @@ class PreparedHyperconnection:
             and getattr(following.gate, "outputs_mxfp8", False)
         )
 
+    def _launch_tiled_spec(
+        self,
+        residual,
+        block_output,
+        injection,
+        *,
+        spec,
+        no_norm: bool,
+        shared_projected=None,
+        shared_gate=None,
+    ):
+        if isinstance(spec, dict):
+            return launch_tiled_combine_down_plan(
+                residual,
+                block_output,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                plan=spec["plan"],
+                query=spec["query"],
+                scratch_layout=spec["scratch_layout"],
+                tactic=spec["tactic"],
+                shared_projected=shared_projected,
+                shared_gate=shared_gate,
+            )
+        launcher = launch_tiled_combine_down_no_norm if no_norm else launch_tiled_combine_down
+        return launcher(
+            residual,
+            block_output,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=spec,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+
     def _launch_no_norm_combine_mix(
         self,
         residual,
@@ -595,13 +962,12 @@ class PreparedHyperconnection:
         shared_gate=None,
         mxfp8: bool = False,
     ):
-        combined, inv_rms, bottleneck, next_injection = launch_tiled_combine_down_no_norm(
+        combined, inv_rms, bottleneck, next_injection = self._launch_tiled_spec(
             residual,
             block_output,
             injection,
-            self.following.norm_gain,
-            self.following.down.weight,
             spec=spec,
+            no_norm=True,
             shared_projected=shared_projected,
             shared_gate=shared_gate,
         )
@@ -615,28 +981,41 @@ class PreparedHyperconnection:
         )
         return combined, mixed, next_injection
 
-    def combine_mix_runtime(self, residual, block_output, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                block_output,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+    @property
+    def has_fused_steering(self) -> bool:
+        return bool(getattr(self, "_fused_steering_rank", 0))
+
+    def _launch_pdl_combine_mix(self, target, residual, block_output, injection, **kwargs):
+        args = (residual, block_output, injection, self.following.norm_gain,
+                self.following.down.weight, self.following.gate.weight)
+        if isinstance(target, Plan):
+            return launch_decode_combine_mix_pdl_plan(*args, plan=target, **kwargs)
+        return launch_decode_combine_mix_pdl(*args, spec=target, **kwargs)
+
+    def combine_mix_runtime(self, residual, block_output, injection, *, steering_tensors=None):
+        pdl_target = getattr(self, "_pdl_decode_combine_mix", None)
+        if pdl_target is not None:
+            sb, srb, svec, ts = (
+                steering_tensors if steering_tensors is not None else (None, None, None, None)
             )
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, block_output, injection,
+                steer_basis=sb,
+                steer_read_basis=srb,
+                steer_strength=svec,
+                steer_token_scale=ts,
+            )
+        if steering_tensors is not None:
+            raise ValueError("inline steering requires prepared PDL decode combine_mix")
         nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
         if nn_spec is not None:
             return self._launch_no_norm_combine_mix(residual, block_output, injection, spec=nn_spec)
-        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+        combined, normalized, bottleneck, next_injection = self._launch_tiled_spec(
             residual,
             block_output,
             injection,
-            self.following.norm_gain,
-            self.following.down.weight,
             spec=self._triton_tiled_combine_down,
+            no_norm=False,
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
@@ -653,16 +1032,10 @@ class PreparedHyperconnection:
         )
 
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                routed,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+        pdl_target = getattr(self, "_pdl_decode_combine_mix_mlp", None)
+        if pdl_target is not None:
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, routed, injection,
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )
@@ -676,13 +1049,12 @@ class PreparedHyperconnection:
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )
-        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+        combined, normalized, bottleneck, next_injection = self._launch_tiled_spec(
             residual,
             routed,
             injection,
-            self.following.norm_gain,
-            self.following.down.weight,
             spec=self._triton_tiled_combine_down_mlp,
+            no_norm=False,
             shared_projected=shared_projected,
             shared_gate=shared_gate,
         )

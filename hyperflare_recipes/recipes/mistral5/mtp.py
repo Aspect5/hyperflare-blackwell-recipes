@@ -61,6 +61,7 @@ from hyperflare_recipes.components.weights import prepare_experts_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+from .attention import launch_layer_norm_mxfp8, prepare_layer_norm_mxfp8
 from .config import DSAConfig, Mistral5Config, MTPConfig
 from .dcp import (
     SLICE_ROWS,
@@ -81,9 +82,10 @@ from .localspark import (
     _pack_absorb_local_batch_kernel,
     _write_local_ring_kv_kernel,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .pool import SparseMQACacheView
 from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
+from .wide_residual import MXFP8Activation, allocate_mxfp8_activation, weight_supports_fused_mxfp8
 
 if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
@@ -636,6 +638,76 @@ def _pack_absorb_batch_kernel(
         other=0.0,
     )
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
+
+
+@triton.jit
+def _pack_absorb_packed_kernel(
+    src_tokens_ptr,
+    src_hidden_ptr,
+    prev_hidden_ptr,
+    row_ids_ptr,
+    row_starts_ptr,
+    start_positions_ptr,
+    active_ptr,
+    page_tables_ptr,
+    dst_tokens_ptr,
+    dst_hidden_ptr,
+    dst_slots_ptr,
+    rank_ptr,
+    src_hid_row_stride,
+    prev_hid_row_stride,
+    pt_row_stride,
+    BATCH: tl.constexpr,
+    PACKED_TOKENS: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+    DIM: tl.constexpr,
+    MAX_PAGES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Pack ragged multi-request lag-1 ``(token[t], hidden[t-1])`` pairs for MTP cache absorption."""
+    t = tl.program_id(0).to(tl.int64)
+    if t >= MAX_TOKENS:
+        return
+    in_packed = t < PACKED_TOKENS
+    b = tl.load(row_ids_ptr + t, mask=in_packed, other=-1).to(tl.int64)
+    valid_b = in_packed & (b >= 0) & (b < BATCH)
+    safe_b = tl.where(valid_b, b, 0)
+    lane_active = tl.load(active_ptr + safe_b, mask=valid_b, other=0) != 0
+    row_start = tl.load(row_starts_ptr + safe_b, mask=valid_b, other=0).to(tl.int64)
+    start_pos = tl.load(start_positions_ptr + safe_b, mask=valid_b, other=-1).to(tl.int64)
+    local = t - row_start
+    # Fresh prompts (start_pos == 0) have no predecessor at local == 0; continuing prompts pair with previous_hidden[b].
+    emit = valid_b & lane_active & (start_pos >= 0) & (local >= 0) & ((local > 0) | (start_pos > 0))
+    draft_pos = start_pos + local - 1
+
+    tok = tl.load(src_tokens_ptr + t, mask=emit, other=0).to(tl.int64)
+    tl.store(dst_tokens_ptr + t, tl.where(emit, tok, 0))
+
+    if WORLD > 1:
+        rank = tl.load(rank_ptr).to(tl.int64)
+        owned = emit & ((draft_pos % WORLD) == rank)
+        local_pos = draft_pos // WORLD
+    else:
+        owned = emit
+        local_pos = draft_pos
+    page_col = local_pos // PAGE_SIZE
+    valid_col = owned & (page_col >= 0) & (page_col < MAX_PAGES)
+    safe_col = tl.where(valid_col, page_col, 0)
+    phys_page = tl.load(page_tables_ptr + safe_b * pt_row_stride + safe_col, mask=valid_col, other=-1).to(tl.int64)
+    slot = tl.where(valid_col & (phys_page >= 0), phys_page * PAGE_SIZE + (local_pos % PAGE_SIZE), -1)
+    tl.store(dst_slots_ptr + t, slot)
+
+    cols = tl.arange(0, BLOCK_D)
+    d_mask = cols < DIM
+    use_prev = emit & (local == 0)
+    use_curr = emit & (local > 0)
+    prev_h = tl.load(prev_hidden_ptr + safe_b * prev_hid_row_stride + cols, mask=use_prev & d_mask, other=0.0)
+    curr_row = tl.where(use_curr, t - 1, 0)
+    curr_h = tl.load(src_hidden_ptr + curr_row * src_hid_row_stride + cols, mask=use_curr & d_mask, other=0.0)
+    h = tl.where(use_prev, prev_h, curr_h)
+    tl.store(dst_hidden_ptr + t * DIM + cols, tl.where(emit, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -1434,6 +1506,9 @@ def _lm_head_device(lm_head: object) -> torch.device:
     """Return device for a BF16 tensor or packed b12x vocabulary head."""
     if isinstance(lm_head, torch.Tensor):
         return lm_head.device
+    packed_dense = getattr(lm_head, "packed_dense", None)
+    if isinstance(packed_dense, torch.Tensor):
+        return packed_dense.device
     values = getattr(lm_head, "values", None)
     if isinstance(values, torch.Tensor):
         return values.device
@@ -1551,8 +1626,10 @@ class _MTPLane(_MTPCacheWriteLane):
             self.global_kv_tap = None
 
         if self.is_local:
+            self._fuse_idx_wq_b_mxfp8 = False
             self.q_contig: torch.Tensor | None = None
             self.q_idx_in: torch.Tensor | None = None
+            self.q_idx_mx: MXFP8Activation | None = None
             self.q_idx: torch.Tensor | None = None
             self.q_idx_fp8: torch.Tensor | None = None
             self.query_weights: torch.Tensor | None = None
@@ -1580,8 +1657,24 @@ class _MTPLane(_MTPCacheWriteLane):
             self.local_decode_committed_lens: torch.Tensor | None = torch.zeros((rows,), dtype=torch.int32, device=device)
             self.local_decode_positions: torch.Tensor | None = torch.full((rows,), -1, dtype=torch.int64, device=device)
         else:
+            assert weights.attention.indexer is not None
+            self._fuse_idx_wq_b_mxfp8 = (
+                workspace is not None
+                and weight_supports_fused_mxfp8(weights.attention.indexer.wq_b, device, dim)
+                and uses_quantized_dense_activation(
+                    rows,
+                    activation_mode=activation_mode,
+                    session=session,
+                    device=device,
+                )
+            )
             self.q_contig = torch.zeros((rows, local_q_heads, head_dim), dtype=torch.bfloat16, device=device)
-            self.q_idx_in = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+            self.q_idx_in = (
+                None if self._fuse_idx_wq_b_mxfp8 else torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+            )
+            self.q_idx_mx = (
+                allocate_mxfp8_activation(rows, dim, device) if self._fuse_idx_wq_b_mxfp8 else None
+            )
             self.q_idx = torch.zeros((rows, idx_heads * idx_dim), dtype=torch.bfloat16, device=device)
             self.q_idx_fp8 = torch.zeros((rows, idx_heads, idx_dim), dtype=torch.float8_e4m3fn, device=device)
             self.query_weights = torch.zeros((rows, idx_heads), dtype=torch.float32, device=device)
@@ -1674,7 +1767,7 @@ class _MTPLane(_MTPCacheWriteLane):
             device,
             allocate_w2_mx=(
                 workspace is not None
-                and w2_weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+                and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
                 and uses_quantized_dense_activation(
                     rows,
                     activation_mode=activation_mode,
@@ -1700,16 +1793,30 @@ class _MTPLane(_MTPCacheWriteLane):
             activation_mode=activation_mode,
         )
         if not self.is_local:
-            assert weights.attention.indexer is not None and self.q_idx_in is not None and self.q_idx is not None
-            self.idx_wq_b: QuantizedProjection | UnquantizedProjection | None = prepare_projection(
-                self.q_idx_in,
-                weights.attention.indexer.wq_b,
-                self.q_idx,
-                session=session,
-                name=f"{name}.idx_wq_b",
-                workspace=workspace,
-                activation_mode=activation_mode,
-            )
+            assert weights.attention.indexer is not None and self.q_idx is not None
+            if self._fuse_idx_wq_b_mxfp8:
+                assert self.q_idx_mx is not None
+                self.idx_wq_b: QuantizedProjection | UnquantizedProjection | None = QuantizedProjection(
+                    self.normed,
+                    weights.attention.indexer.wq_b,
+                    self.q_idx,
+                    session=session,
+                    name=f"{name}.idx_wq_b",
+                    workspace=workspace,
+                    activation_mode="quantized",
+                    encoded=self.q_idx_mx.as_mxfp8_rows(),
+                )
+            else:
+                assert self.q_idx_in is not None
+                self.idx_wq_b = prepare_projection(
+                    self.q_idx_in,
+                    weights.attention.indexer.wq_b,
+                    self.q_idx,
+                    session=session,
+                    name=f"{name}.idx_wq_b",
+                    workspace=workspace,
+                    activation_mode=activation_mode,
+                )
         else:
             self.idx_wq_b = None
         self.router_proj = UnquantizedProjection(
@@ -1719,12 +1826,14 @@ class _MTPLane(_MTPCacheWriteLane):
             session=session,
             name=f"{name}.router_gate",
         )
-        self.down_proj = UnquantizedProjection(
+        self.down_proj = prepare_projection(
             self.shortcut_in,
             weights.ffn.routed_expert_down_proj,
             self.latent_in,
             session=session,
             name=f"{name}.routed_down",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         is_offloaded_experts = bool(getattr(prepared_experts, "_is_offloaded_layer_scales", False))
         self.tiered_local_ids = (
@@ -1759,12 +1868,14 @@ class _MTPLane(_MTPCacheWriteLane):
             if self._is_tiered_experts and getattr(self.routed_experts, "is_tiled_prefill", False)
             else None
         )
-        self.up_proj = UnquantizedProjection(
+        self.up_proj = prepare_projection(
             self.routed_normed,
             weights.ffn.routed_expert_up_proj,
             self.routed_out,
             session=session,
             name=f"{name}.routed_up",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         self.shared_mlp = PreparedUngatedMLP(
             self.normed,
@@ -1787,15 +1898,32 @@ class _MTPLane(_MTPCacheWriteLane):
             local_vocab = _lm_head_out_features(lm_head)
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             self.logits = torch.zeros((rows, local_vocab), dtype=logits_dtype, device=device)
+            from hyperflare_recipes.components.bf12_csr import (
+                BF12CSRProjection,
+                is_bf12_csr_weight,
+            )
+
             if isinstance(lm_head, torch.Tensor):
-                self.lm_head_proj: UnquantizedProjection | QuantizedProjection | WidenedQuantizedProjection | None = (
-                    UnquantizedProjection(
-                        self.output_hidden,
-                        lm_head,
-                        self.logits,
-                        session=session,
-                        name=f"{name}.lm_head",
-                    )
+                self.lm_head_proj: (
+                    UnquantizedProjection
+                    | BF12CSRProjection
+                    | QuantizedProjection
+                    | WidenedQuantizedProjection
+                    | None
+                ) = UnquantizedProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
+                )
+            elif is_bf12_csr_weight(lm_head):
+                self.lm_head_proj = BF12CSRProjection(
+                    self.output_hidden,
+                    lm_head,
+                    self.logits,
+                    session=session,
+                    name=f"{name}.lm_head",
                 )
             elif logits_dtype == torch.float32:
                 self.logits_rounded = torch.zeros((rows, local_vocab), dtype=torch.bfloat16, device=device)
@@ -2062,23 +2190,37 @@ class _MTPLane(_MTPCacheWriteLane):
 
         if not self.is_local:
             assert weights.attention.indexer is not None
-            assert self.q_idx_in is not None and self.q_contig is not None
+            assert self.q_contig is not None
             assert self.q_idx is not None and self.kw_idx is not None
             assert self.q_idx_fp8 is not None and self.query_weights is not None
-            self._ln_q_opts = dict(DIM=dim, EPS=dsa_cfg.norm_eps, BLOCK=dim_block, num_warps=8)
-            self._ln_q_prog = prepare_triton(
-                _layer_norm_kernel,
-                (
+            if self._fuse_idx_wq_b_mxfp8:
+                assert self.q_idx_mx is not None
+                self._ln_q_prog, self._ln_q_grid, self._ln_q_opts = prepare_layer_norm_mxfp8(
                     self.normed,
                     weights.attention.indexer.q_input_norm_weight,
                     weights.attention.indexer.q_input_norm_bias,
-                    self.q_idx_in,
-                    self.normed.stride(0),
-                    self.q_idx_in.stride(0),
-                ),
-                (rows, 1, 1),
-                **self._ln_q_opts,
-            ).compiled
+                    self.q_idx_mx,
+                    rows,
+                    eps=dsa_cfg.norm_eps,
+                    dim_block=dim_block,
+                )
+            else:
+                assert self.q_idx_in is not None
+                self._ln_q_grid = (rows, 1, 1)
+                self._ln_q_opts = dict(DIM=dim, EPS=dsa_cfg.norm_eps, BLOCK=dim_block, num_warps=8)
+                self._ln_q_prog = prepare_triton(
+                    _layer_norm_kernel,
+                    (
+                        self.normed,
+                        weights.attention.indexer.q_input_norm_weight,
+                        weights.attention.indexer.q_input_norm_bias,
+                        self.q_idx_in,
+                        self.normed.stride(0),
+                        self.q_idx_in.stride(0),
+                    ),
+                    self._ln_q_grid,
+                    **self._ln_q_opts,
+                ).compiled
 
             q_copy_block = 256
             self._extract_q_grid = (rows, triton.cdiv(q_size, q_copy_block), 1)
@@ -2183,7 +2325,12 @@ class _MTPLane(_MTPCacheWriteLane):
             self.attn_heads_out,
             self.local_attn_out,
             self.attn_out,
-            self.q_idx_in,
+            *((self.q_idx_in,) if self.q_idx_in is not None else ()),
+            *(
+                (self.q_idx_mx.values, self.q_idx_mx.scale_rows, self.q_idx_mx.scale_mma)
+                if self.q_idx_mx is not None
+                else ()
+            ),
             self.q_idx,
             self.q_idx_fp8,
             self.query_weights,
@@ -2416,24 +2563,39 @@ class _MTPLane(_MTPCacheWriteLane):
             assert self.metadata is not None
             assert self.weights.attention.indexer is not None
             assert self.kw_idx is not None
-            assert self.q_idx_in is not None and self.q_idx is not None and self.idx_wq_b is not None
+            assert self.q_idx is not None and self.idx_wq_b is not None
             assert self.q_idx_fp8 is not None and self.query_weights is not None and self.selected_positions is not None
             assert self.q_contig is not None and self.dsa is not None
-            launch_triton(
-                _layer_norm_kernel,
-                self._ln_q_prog,
-                (
+            if self._fuse_idx_wq_b_mxfp8:
+                assert self.q_idx_mx is not None
+                launch_layer_norm_mxfp8(
+                    self._ln_q_prog,
                     self.normed,
                     self.weights.attention.indexer.q_input_norm_weight,
                     self.weights.attention.indexer.q_input_norm_bias,
-                    self.q_idx_in,
-                    self.normed.stride(0),
-                    self.q_idx_in.stride(0),
-                ),
-                (self.rows, 1, 1),
-                **self._ln_q_opts,
-            )
-            self.idx_wq_b(self.q_idx_in)
+                    self.q_idx_mx,
+                    self.rows,
+                    self._ln_q_grid,
+                    self._ln_q_opts,
+                )
+                self.idx_wq_b(self.normed, encoded_bases=self.q_idx_mx.bases, prequantized=True)
+            else:
+                assert self.q_idx_in is not None
+                launch_triton(
+                    _layer_norm_kernel,
+                    self._ln_q_prog,
+                    (
+                        self.normed,
+                        self.weights.attention.indexer.q_input_norm_weight,
+                        self.weights.attention.indexer.q_input_norm_bias,
+                        self.q_idx_in,
+                        self.normed.stride(0),
+                        self.q_idx_in.stride(0),
+                    ),
+                    self._ln_q_grid,
+                    **self._ln_q_opts,
+                )
+                self.idx_wq_b(self.q_idx_in)
             launch_triton(
                 _dsa_q_quant_scale_kernel,
                 self._dsa_q_prog,
@@ -2910,6 +3072,22 @@ class PreparedMistral5MTP:
         self._init_rollout_cache: dict[tuple[int, int, int], object] = {}
         self._advance_rollout_cache: dict[tuple[int, int, bool], object] = {}
         self._pack_absorb_cache: dict[tuple[int, int, int, int], object] = {}
+        self._pack_absorb_packed_cache: dict[
+            tuple[
+                int,
+                int,
+                int,
+                int,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+            ],
+            object,
+        ] = {}
         # Pre-warm canonical rollout kernels immediately so CUDA graph capture never compiles.
         if not self.is_local:
             for cap, lane in self._decode_lanes.items():
@@ -3436,6 +3614,149 @@ class PreparedMistral5MTP:
                 token_ids.stride(1),
                 hidden_states.stride(0),
                 hidden_states.stride(1),
+                page_tables.stride(0),
+            ),
+            (lane_rows, 1, 1),
+            **opts,
+        )
+        lane.run_cache_write()
+
+    @torch.no_grad()
+    def absorb_packed(
+        self,
+        token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        previous_hidden: torch.Tensor,
+        *,
+        row_ids: torch.Tensor,
+        row_starts: torch.Tensor,
+        start_positions: torch.Tensor,
+        active: torch.Tensor,
+        page_tables: torch.Tensor,
+    ) -> None:
+        """Absorb ragged packed multi-request prefill ``(token[t], hidden[t-1])`` pairs into MTP caches.
+
+        Operates directly on ``P`` packed rows (avoiding rectangular ``[B, W_req]`` expansion when
+        ``B * W_req > P``) with zero host syncs. Fresh prompts (``start_positions[b] == 0``) skip
+        their leading token ``local == 0``; continuing prompts (``start_positions[b] > 0``) pair
+        ``local == 0`` with ``previous_hidden[b]``. Padded tail positions (``row_ids[t] < 0``) and
+        inactive lanes emit ``slot = -1`` without mutating MTP caches.
+        """
+        if self.is_local:
+            raise RuntimeError(
+                "PreparedMistral5MTP.absorb_packed requires a paged MTPPool "
+                "and is not supported with --mtp-local-window"
+            )
+        if token_ids.ndim != 1 or hidden_states.ndim != 2 or previous_hidden.ndim != 2:
+            raise ValueError(
+                "absorb_packed expects token_ids [P], hidden_states [P, dim], and previous_hidden [B, dim]"
+            )
+        packed_tokens = int(token_ids.shape[0])
+        batch = int(previous_hidden.shape[0])
+        if packed_tokens <= 0 or batch <= 0:
+            raise ValueError("absorb_packed requires positive packed_tokens and batch")
+        if packed_tokens > self.max_prefill_tokens:
+            raise ValueError(
+                f"absorb_packed tokens {packed_tokens} exceed max_prefill_tokens {self.max_prefill_tokens}"
+            )
+        if tuple(hidden_states.shape) != (packed_tokens, self.config.dim):
+            raise ValueError("absorb_packed hidden_states shape mismatch")
+        if int(previous_hidden.shape[1]) != self.config.dim:
+            raise ValueError("absorb_packed previous_hidden dim mismatch")
+        if tuple(row_ids.shape) != (packed_tokens,):
+            raise ValueError("absorb_packed row_ids shape mismatch")
+        if tuple(row_starts.shape) != (batch,) or tuple(start_positions.shape) != (batch,) or tuple(active.shape) != (batch,):
+            raise ValueError("absorb_packed per-row metadata shape mismatch")
+        src_pages = int(page_tables.shape[1])
+        if int(page_tables.shape[0]) != batch or src_pages > self.max_pages_per_seq:
+            raise ValueError("absorb_packed page_tables shape mismatch")
+        if (
+            not token_ids.is_contiguous()
+            or not row_ids.is_contiguous()
+            or not row_starts.is_contiguous()
+            or not start_positions.is_contiguous()
+            or not active.is_contiguous()
+            or hidden_states.stride(1) != 1
+            or previous_hidden.stride(1) != 1
+            or page_tables.stride(1) != 1
+        ):
+            raise ValueError(
+                "absorb_packed requires contiguous 1D metadata/tokens and unit inner stride on 2D inputs"
+            )
+
+        lane = self.absorb_lane(packed_tokens)
+        assert lane.slot_mapping is not None
+        lane_rows = lane.rows
+        active_i32 = active if active.dtype == torch.int32 else active.to(torch.int32)
+        key = (
+            lane_rows,
+            batch,
+            packed_tokens,
+            src_pages,
+            token_ids.dtype,
+            hidden_states.dtype,
+            previous_hidden.dtype,
+            row_ids.dtype,
+            row_starts.dtype,
+            start_positions.dtype,
+            page_tables.dtype,
+        )
+        entry = self._pack_absorb_packed_cache.get(key)
+        if entry is None:
+            opts = dict(
+                BATCH=batch,
+                PACKED_TOKENS=packed_tokens,
+                MAX_TOKENS=lane_rows,
+                DIM=self.config.dim,
+                MAX_PAGES=src_pages,
+                PAGE_SIZE=MTP_PAGE_SIZE,
+                WORLD=self._dcp_world,
+                BLOCK_D=triton.next_power_of_2(self.config.dim),
+                num_warps=4,
+            )
+            prog = prepare_triton(
+                _pack_absorb_packed_kernel,
+                (
+                    token_ids,
+                    hidden_states,
+                    previous_hidden,
+                    row_ids,
+                    row_starts,
+                    start_positions,
+                    active_i32,
+                    page_tables,
+                    lane.token_ids,
+                    lane.input_hidden,
+                    lane.slot_mapping,
+                    self._dcp_rank_index,
+                    hidden_states.stride(0),
+                    previous_hidden.stride(0),
+                    page_tables.stride(0),
+                ),
+                (lane_rows, 1, 1),
+                **opts,
+            ).compiled
+            entry = (prog, opts)
+            self._pack_absorb_packed_cache[key] = entry
+        prog, opts = entry
+        launch_triton(
+            _pack_absorb_packed_kernel,
+            prog,
+            (
+                token_ids,
+                hidden_states,
+                previous_hidden,
+                row_ids,
+                row_starts,
+                start_positions,
+                active_i32,
+                page_tables,
+                lane.token_ids,
+                lane.input_hidden,
+                lane.slot_mapping,
+                self._dcp_rank_index,
+                hidden_states.stride(0),
+                previous_hidden.stride(0),
                 page_tables.stride(0),
             ),
             (lane_rows, 1, 1),

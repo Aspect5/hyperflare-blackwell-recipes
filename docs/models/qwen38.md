@@ -90,8 +90,18 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     `--steering-sidecar`).
   - `--steering-sidecar PATH`: loads a safetensors file for attention-output
     steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
-    Zero leaves the output unchanged. GPU export and native serving with
-    schema v2 remain unqualified (see [docs/TODO.txt](../TODO.txt)).
+    Zero leaves the output unchanged. On standalone decode and speculative
+    verification PDL hyperconnection paths, `CombineNormMlpPdl` (when prepared
+    with `steer_rank in (1, 2, 3)`) fuses rank-1..3 orthogonal or oblique
+    steering into the residual-combine and grouped-RMSNorm kernel without an
+    extra steering kernel launch.
+    Isolated `qwen4-35b-a3b` `--language-model-only` SM120 TP1 export and live
+    `flare run` serving with a 15-layer rank-2 oblique schema-v2 sidecar are
+    verified across `steering_scale` `0.0`, `0.5`, `1.0`, mixed concurrent
+    batches, and `0.0 -> 1.0 -> 0.0` prefix-cache isolation; full multimodal
+    export, `qwen3.8-flash`, TP2/TP4, SM121/SM103, rank-3 vector-strength, and
+    `--reuse-weights` sidecar-replacement checks remain open in
+    [docs/TODO.txt](../TODO.txt).
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -217,8 +227,9 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
   `--mixed-prefill` (text or vision; requires `--no-mtp` because DFlash2 needs
   separate prefill and verification graphs).
 - **Vision & 32 GiB GPU budgeting:** Captures 256/1,024/4,096/16,384-patch
-  graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`;
-  3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in continuation rows).
+  graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`, video
+  token `248057`; 3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in
+  continuation rows).
   The default 4-slot DFlash2 image plan exceeds 31 GiB free on a 32 GiB RTX 5090;
   use `--image-concurrency 1 --max-concurrency 4 --prefill-chunk-size 2048` on
   32 GiB GPUs, or `--language-model-only` for text-only cores (no image

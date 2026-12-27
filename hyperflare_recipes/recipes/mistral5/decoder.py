@@ -25,17 +25,22 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
+from .attention import (
+    PreparedSparseMQA,
+    SparseMQAMetadata,
+    SparseMQAScratch,
+)
 from .config import FusedBlockSpec, Mistral5Config
 from .dcp import ContextParallel, ContextShards
 from .gdp import (
     GDPMetadata,
     GDPMultiLayerRecords,
     GDPScratch,
+    MixedGDPPartitions,
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights
 from .moe import LatentMoEScratch, PreparedLatentMoE
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
@@ -46,6 +51,7 @@ from .wide_residual import (
     _num_warps_for_block,
     allocate_mxfp8_activation,
     should_emit_fused_mxfp8 as _should_emit_fused_mxfp8,
+    weight_supports_fused_mxfp8,
 )
 
 
@@ -133,6 +139,7 @@ class Mistral5Metadata:
         device: torch.device | str,
         *,
         shared_page_table: bool = False,
+        token_page_table: torch.Tensor | None = None,
         checkpoint_export: bool = False,
         use_active_width: bool = False,
         use_local_positions: bool = False,
@@ -152,6 +159,7 @@ class Mistral5Metadata:
                 max_pages_per_seq,
                 device,
                 shared_page_table=shared_page_table,
+                token_page_table=token_page_table,
                 use_active_width=use_active_width,
                 use_local_positions=use_local_positions,
             ),
@@ -300,6 +308,7 @@ class DecoderScratch:
         *,
         world_size: int = 1,
         logit_rows: int | None = None,
+        full_logit_rows: int | None = None,
         compute_logits: bool = True,
         context_parallel: bool = False,
         remote: bool = False,
@@ -308,6 +317,8 @@ class DecoderScratch:
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
         allocate_mxfp8: bool = True,
         allocate_tiered_scratch: bool = False,
         allocate_tiered_prefill_acc: bool = False,
@@ -331,10 +342,11 @@ class DecoderScratch:
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             local_vocab = config.vocab_size // world_size
             local_logits = torch.zeros((eff_logit_rows, local_vocab), dtype=logits_dtype, device=device)
+            eff_full_logit_rows = eff_logit_rows if full_logit_rows is None else int(full_logit_rows)
             logits = (
                 local_logits
                 if world_size == 1 or not gather_logits
-                else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
+                else torch.zeros((eff_full_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
         class _OverlayPool:
@@ -377,6 +389,9 @@ class DecoderScratch:
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=probe,
             dedicated_selected_positions=dedicated_selected_positions,
+            include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+            include_bf16_indexer_q=include_bf16_indexer_q,
+            indexer_q_mx=ffn_mx if include_mxfp8_indexer_q else None,
         )
         probe.reset(0)
         UngatedMLPScratch.allocate(
@@ -390,10 +405,15 @@ class DecoderScratch:
             include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
         )
         pool.reset(0)
+        # Sparse MQA executes strictly before mixer_write_ffn_read populates ffn_mx,
+        # and neither the routed MoE nor KV-write side stream touches ffn_mx.
         sparse_mqa = SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=pool,
             dedicated_selected_positions=dedicated_selected_positions,
+            include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+            include_bf16_indexer_q=include_bf16_indexer_q,
+            indexer_q_mx=ffn_mx if include_mxfp8_indexer_q else None,
         )
         pool.reset(0)
         dense_ffn = UngatedMLPScratch.allocate(
@@ -435,7 +455,7 @@ class DecoderScratch:
             overlay_slab=slab,
         )
 
-    def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
+    def rows(self, tokens: int, *, logit_rows: int | None = None, gather_logits: bool = True) -> DecoderScratch:
         """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
         if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
             raise ValueError("DecoderScratch rows exceed allocated capacity")
@@ -456,14 +476,16 @@ class DecoderScratch:
 
         if eff_logit_rows is None:
             local_logits = self.local_logits
-            logits = self.logits
+            logits = local_logits if not gather_logits else self.logits
         else:
             local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]
             if self.logits is None:
                 logits = None
-            elif self.logits is self.local_logits:
+            elif not gather_logits or self.logits is self.local_logits:
                 logits = local_logits
             else:
+                if eff_logit_rows > self.logits.shape[0]:
+                    raise ValueError("DecoderScratch gathered logit_rows exceed allocated full logit capacity")
                 logits = self.logits[:eff_logit_rows]
 
         return DecoderScratch(
@@ -500,10 +522,10 @@ def decoder_weights_support_fused_w2_mxfp8(
     for block in weights.blocks:
         ffn = block.ffn
         if isinstance(ffn, UngatedMLPWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
+            if not weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
                 return False
         elif isinstance(ffn, LatentMoEWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
+            if not weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
                 return False
     return True
 
@@ -538,6 +560,40 @@ def decoder_gdp_gated_scratch_flags(
     return include_mxfp8, not all_fused
 
 
+def decoder_indexer_q_scratch_flags(
+    weights: Mistral5Weights,
+    min_tokens: int,
+    max_tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Return ``(include_mxfp8_indexer_q, include_bf16_indexer_q)`` for a shared decoder scratch."""
+    mqa_blocks = [
+        b for b in weights.blocks
+        if not b.spec.is_gdp and getattr(b.mixer, "indexer", None) is not None
+    ]
+    if not mqa_blocks or device is None:
+        return False, True
+    hidden = int(weights.config.dim)
+    any_mxfp8 = any(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    all_mxfp8 = all(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    include_mxfp8 = any_mxfp8 and _should_emit_fused_mxfp8(
+        max_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
+        min_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    return include_mxfp8, not all_fused
+
+
 def _decoder_moe_reserve_sms(
     *,
     stream_overlap: bool,
@@ -546,7 +602,7 @@ def _decoder_moe_reserve_sms(
     collective_sms: int,
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
-    if stream_overlap and mode != "prefill" and device.type == "cuda":
+    if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":
         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
@@ -683,6 +739,7 @@ class PreparedMistral5Decoder:
         max_width: int = 1,
         checkpoint_export: bool = False,
         gdp_records: GDPMultiLayerRecords | None = None,
+        mixed_gdp_partitions: MixedGDPPartitions | None = None,
         compute_logits: bool = True,
         gather_logits: bool = True,
         activation_mode: str = "auto",
@@ -692,8 +749,12 @@ class PreparedMistral5Decoder:
         coordinator=None,
         context: ContextParallel | None = None,
     ) -> None:
-        if mode not in ("prefill", "decode", "verify"):
-            raise ValueError(f"PreparedMistral5Decoder mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
+        if mode not in ("prefill", "decode", "verify", "mixed"):
+            raise ValueError(
+                f"PreparedMistral5Decoder mode must be 'prefill', 'decode', 'verify', or 'mixed', got {mode!r}"
+            )
+        if (mode == "mixed") != (mixed_gdp_partitions is not None):
+            raise ValueError("PreparedMistral5Decoder mode='mixed' requires mixed_gdp_partitions and vice versa")
         if not isinstance(workspace, ScratchArena):
             raise TypeError("PreparedMistral5Decoder requires workspace to be a ScratchArena")
         if stream_overlap:
@@ -787,6 +848,17 @@ class PreparedMistral5Decoder:
             and bool(gdp_blocks)
             and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
         )
+        if scratch is None and workspace is not None:
+            use_mxfp8_idx_q, use_bf16_idx_q = decoder_indexer_q_scratch_flags(
+                weights,
+                self.tokens,
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
+        else:
+            use_mxfp8_idx_q, use_bf16_idx_q = False, True
         self.scratch = (
             DecoderScratch.allocate(
                 self.tokens,
@@ -801,6 +873,8 @@ class PreparedMistral5Decoder:
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
+                include_mxfp8_indexer_q=use_mxfp8_idx_q,
+                include_bf16_indexer_q=use_bf16_idx_q,
                 allocate_mxfp8=any_mxfp8,
                 allocate_tiered_scratch=has_tiered_moe,
                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
@@ -924,7 +998,7 @@ class PreparedMistral5Decoder:
             emit_mxfp8_2=False,
         )
 
-        mqa_mode = "prefill" if mode == "prefill" else "decode"
+        mqa_mode = "prefill" if mode in ("prefill", "mixed") else "decode"
         mixer_mx_rows = (
             None
             if (not use_fused_mxfp8 or self.scratch.mixer_mx is None)
@@ -965,13 +1039,20 @@ class PreparedMistral5Decoder:
                     max_width=max_width,
                     checkpoint_export=checkpoint_export,
                     records=layer_rec,
+                    mixed_partitions=mixed_gdp_partitions,
                     workspace=workspace,
                     encoded=mixer_mx_rows if mixer_emit_mxfp8 else None,
                     activation_mode=activation_mode,
                     runtime=runtime,
                     coordinator=coordinator,
                 )
-                if mode == "verify" and gdp_verify_plan is None:
+                if (
+                    (
+                        mode == "verify"
+                        or (mode == "mixed" and mixed_gdp_partitions is not None and mixed_gdp_partitions.decode_mode == "verify")
+                    )
+                    and gdp_verify_plan is None
+                ):
                     gdp_verify_plan = mixer.recurrent_plan
             else:
                 gdp_layer_idx = None
@@ -1222,8 +1303,8 @@ class PreparedMistral5Decoder:
         boundary_lens: torch.Tensor | None = None,
     ) -> None:
         """Commit accepted speculative verification steps across all GDP layers in one launch."""
-        if self.mode != "verify" or self.gdp_verify_plan is None:
-            raise RuntimeError("commit_gdp_speculation requires a decoder prepared in mode='verify'")
+        if self.gdp_verify_plan is None:
+            raise RuntimeError("commit_gdp_speculation requires a decoder prepared for speculative verification")
         rec = self.gdp_records if records is None else records
         if rec is None:
             raise ValueError("commit_gdp_speculation requires GDPMultiLayerRecords")
@@ -1248,8 +1329,15 @@ class PreparedMistral5Decoder:
         *,
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
+        compute_logits: bool | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
+        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings.
+
+        When ``metadata.logit_row_indices`` is present, last-token hidden rows are always
+        gathered into ``scratch.selected_hidden`` before ``compute_logits`` decides whether
+        to run ``lm_head``, preserving continuation ``last_hidden`` state on non-terminal
+        prefill chunks.
+        """
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata
@@ -1380,8 +1468,6 @@ class PreparedMistral5Decoder:
             shortcut_in = None if next_second is None else next_second[0]
 
         final_hidden = mixer_in
-        if self.lm_head is None:
-            return None, final_hidden
         if meta.logit_row_indices is not None:
             assert self._gather_compiled is not None
             launch_triton(
@@ -1391,6 +1477,12 @@ class PreparedMistral5Decoder:
                 self._gather_grid,
                 **self._gather_options,
             )
+        emit_logits = (self.lm_head is not None) if compute_logits is None else bool(compute_logits)
+        if not emit_logits:
+            return None, final_hidden
+        if self.lm_head is None:
+            raise ValueError("PreparedMistral5Decoder cannot compute logits without an lm_head projection")
+        if meta.logit_row_indices is not None:
             logits = self.lm_head(scratch.selected_hidden)
         else:
             logits = self.lm_head(final_hidden)
@@ -1410,6 +1502,7 @@ class PreparedMistral5Decoder:
         *,
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
+        compute_logits: bool | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run embedding lookup followed by the decoder backbone and optional FP32 ``lm_head``."""
         if metadata is not None and metadata is not self.metadata:
@@ -1418,7 +1511,12 @@ class PreparedMistral5Decoder:
         if token_ids is not None and token_ids is not meta.token_ids:
             meta.token_ids.copy_(token_ids)
         embed_out = self.embedding()
-        return self.forward_embeddings(embed_out, metadata=meta, gdp_records=gdp_records)
+        return self.forward_embeddings(
+            embed_out,
+            metadata=meta,
+            gdp_records=gdp_records,
+            compute_logits=compute_logits,
+        )
 
 
 __all__ = [

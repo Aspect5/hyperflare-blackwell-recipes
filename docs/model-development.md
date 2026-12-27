@@ -91,12 +91,16 @@ independently without a shared model framework:
   - `expert_overlap.py` (`ConcurrentSharedExpert`) and `projection_overlap.py`
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
-    defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 completes the
-    router projection on the main stream before forking the shared expert,
-    recording routed kernels ahead of shared kernels at 1–4 and 65–128 rows and
-    shared kernels ahead of routed kernels at 5–64 rows; crossovers are
-    geometry-dependent).
+    defer_launch=True)` records routed kernels before shared kernels;
+    `select_shared_expert_schedule` and `tune_shared_expert_schedules` race
+    `serial`, `overlap_immediate`, and `overlap_deferred` (plus
+    `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
+    via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
+    routed_signature, rows, active_sms)` and materialized child-plan cohort
+    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
+    `session.tune()`, while `--autotune-effort off` keeps conservative defaults
+    with zero extra compilation; DeepSeek V4.1 retains its static split-down
+    and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.
@@ -137,14 +141,16 @@ independently without a shared model framework:
   `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
   `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
   `max_packed_rows` across recipe speculative shape catalogs and attaches
-  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
-  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
-  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
-  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
-  so multi-rank exports (`shard.world_size > 1`) omit
-  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
-  synchronous grammar delivery, matching Helios's single-rank
-  `grammar_delivery` topology contract.
+  asynchronous in-graph grammar delivery onto `DeviceRequestState` across
+  single-rank, single-host multi-rank TP (up to 16 local ranks), and multi-host
+  TP topologies; recipes that already allocate a `ReadinessTimings` table (such
+  as `qwen38` PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint
+  `readiness_interval` for grammar readiness on every rank. Pass `shard=shard`
+  uniformly across recipe bootstraps so every tensor-parallel rank emits an
+  identical `Execution.grammar_delivery` descriptor and matching per-graph
+  flags for Helios's cross-rank topology validation (multi-rank cores
+  require Helios at or after `NVIDIA/hyperflare-inference#1364`, commit
+  `e3fd1a29`).
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed

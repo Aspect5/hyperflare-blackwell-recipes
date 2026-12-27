@@ -17,7 +17,7 @@
 - **Precision scopes (`--online-mxfp8`, `--online-mxfp8-scope`):**
   - Default preparation runs BF16 weights and BF16 KV cache.
   - `--online-mxfp8` converts projections to MXFP8 at load time. Supported
-    scopes: `bf16kv-fp8vit` (default on SM120), `all-head-bf16kv-fp8vit`,
+    scopes: `bf16kv-fp8vit` (default on SM120/SM121), `all-head-bf16kv-fp8vit`,
     `bf16kv`, `all-head-bf16kv`, `all`, `all-head`, and `llm-only`.
   - FP8-KV scopes (`all`, `all-head`, `llm-only`) store unit-scale FP8 E4M3 KV
     cache, halving page and continuation partial-page bytes from 3,670,016 to
@@ -28,7 +28,7 @@
     split + 2D RoPE (BF16 and FP8), post-trunk RMSNorm + LayerNorm, LLM QKV
     bias + 1D RoPE + paged KV write, SM120/SM121 fused residual + RMSNorm +
     MXFP8 activation quantization (for prefill `M >= 128` and ViT blocks), and
-    SM120 FP8 ragged vision attention via FlashInfer
+    SM120/SM121 FP8 ragged vision attention via FlashInfer
     `compile_sm120_fmha_fp8_ragged_kernel`.
   - For `B=1` decode under `--online-mxfp8` on SM120/SM121,
     `cute_decode_megakernel.py` runs all 28 dense MXFP8 decoder layers in one
@@ -45,10 +45,10 @@
   - On SM103, fused pre-encoded MXFP8 projections and the SM120/SM121 decode
     megakernel are disabled so `--online-mxfp8` falls back to `PreparedRMSNorm`
     + `QuantizedProjection` and layer-by-layer decoding.
-  - SM120 FP8 ragged vision attention requires compute capability `12.0`:
-    default `--online-mxfp8` falls back to BF16 `PreparedVarlenAttention` on
-    SM103/SM121, while explicit `*-fp8vit` scopes are rejected at admission on
-    non-SM120 GPUs.
+  - FP8 ragged vision attention requires compute capability `12.0` or `12.1`
+    (SM120/SM121): default `--online-mxfp8` falls back to BF16
+    `PreparedVarlenAttention` on SM103 and other non-SM120/SM121 GPUs, while
+    explicit `*-fp8vit` scopes are rejected at admission on unsupported GPUs.
   - SM121 MXFP8 serving, SM103, CUDA Green Context partitions and
     `--reuse-weights` remain open in [docs/TODO.txt](../TODO.txt).
 - **Frontend and template:** `frontend.py` validates checkpoint tokenizer IDs
@@ -69,8 +69,7 @@ temperature to use that value.
 BF16 exports contain no stacked MXFP8 weights, so decoding runs layer by
 layer even at batch size one. With `--online-mxfp8`, SM121 can use the
 decode megakernel at batch size one when the cooperative launch requirements
-are met. MXFP8 serving remains unqualified on GB10. FP8 vision attention
-requires SM120.
+are met. MXFP8 serving remains unqualified on GB10.
 
 On one GB10 GPU with `NVIDIA/hyperflare-inference@21b6e4b6` and
 `local-inference-lab/flashinfer@84fa0d61`, all 34 graphs in the BF16

@@ -92,9 +92,30 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
-    and `--row-shard-attention` while resident entries retain them. Qualified for
-    text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
-    RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
+    and `--row-shard-attention` while resident entries retain them. On non-EXL3
+    TP2 and TP4 exports when `zero_rep_attention=False`, decode `wq_b` and
+    `wo_a` alias slices of the replicated encoder attention tensors directly
+    with zero gather latency and intact fused `q_b` dense RoPE, reducing
+    standalone fixed device weights by 742.50 MiB/GPU at TP2 and 371.25 MiB/GPU
+    at TP4 (the conservative `33/32` allocation without retained `scale_rows`,
+    matching measured `CoreStorage` to 0 B; `34/32` = 765.00 / 382.50 MiB/GPU
+    when `scale_rows` is retained). Direct-view aliasing automatically defers
+    when `zero_rep_attention=True` (such as TP3 all-resident or opt-in tight-VRAM
+    on-demand PCIe gather modes, which trade ~58–75 ms of 20-layer gather
+    latency and unfused `q_b` rotary for ~2.13–2.14 GiB/GPU of additional VRAM
+    savings), so both paths coexist without conflict. Cached TP2/TP4
+    `--row-shard-attention` cores storing separate decode and replicated
+    `wq_b`/`wo_a` copies require a one-time fresh export without
+    `--reuse-weights` (see [docs/model-preparation.md](../model-preparation.md)).
+    In unified multi-TP LCM
+    exports (`lcm_shards > 1`) with `--row-shard-attention`, marking shared
+    replicated `wq_b`/`wo_a` parents `Opaque` increases PayloadId-deduplicated
+    on-disk core size relative to single-copy `Replicated` storage by +1.45 GiB
+    (`--tp 2,3`), +2.18 GiB (`--tp 2,4`), or +4.35 GiB (`--tp 3,4`) without
+    retained `scale_rows` while keeping per-rank runtime VRAM reduced. Qualified
+    for text serving at TP4 on single-host SM120 PCIe (including direct-view
+    aliasing); SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored prefill
+    remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
@@ -109,6 +130,21 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--dcp` / `--dcp-degree N`: opt-in grouped-superpage decode context
+    parallelism (`D in {2, 3, 4}`, `1` to disable; `page_tokens = 128 * D` with
+    `GROUP_TOKENS = 16` chunk interleaving and `tokens_per_record = ratio * D`).
+    Uses opt-in `--dcp` / `--dcp-degree` (default off) rather than shared
+    default-on `--no-context-parallel` / `--dcp-size` to leave non-DCP
+    DeepSeek V4.1 preparation unchanged. Under DCP (`D > 1`), paged latent and
+    index `HistoryRegion` planes are marked `replicated=False` (per-rank
+    sharded), while non-DCP (`D = 1`) preserves `replicated=True`. Admits
+    single-host PCIe SM120 TP2/TP3/TP4 Target + DSpark only (`--dcp-degree` must
+    divide TP world size, e.g. `2` or `4` on TP4; rejects DFly2, SM103, SM121,
+    and cross-host RoCE). Context must be aligned to `128 * D` (e.g. `1,048,320` for
+    `D=3`), and `staged_row_shard_max_tokens` is set to `0` under DCP.
+    Exported-core qualification across supported single-host PCIe SM120
+    topologies (TP2/TP3/TP4 DCP2/3/4, EXL3/TrellisMX DCP) is tracked in
+    [docs/TODO.txt](../TODO.txt).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit
@@ -118,16 +154,41 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     embeddings (`HostRowGather`), host-staged vision/Markov/Engram staging, and
     per-layer staged compilation so all 384 routed experts fit resident without
     offload.
-  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
-    supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency, compact oneshot collective sizing, and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
+    supports up to C=64 with packed prefill and vocabulary-parallel sampling,
+    uses compact SM oneshot `AllReduce` peer buffers (`compact_oneshot=True`
+    while keeping `rs_only_dma=False` for 4-rank ring reduce-scatter safety),
+    per-half resident Engram projection (`engram.projection_half`), and
+    in-place prefill Engram residual mixing.
+  - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
+    fuses WO projection, lagged mHC residual updates, router, shared expert,
+    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, or 3-stage
+    PDL TrellisMX P8), PCIe Lamport tile AllReduce, and next-layer pre-attention
+    normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
+    `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
+    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
+    and disabled on SM103, SM121, RoCE, and tiered offload profiles.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
     placement (`embed_host`, `vision_host`, `vision_arena_host`,
     `markov_embed_host`, `engram_staging_host`, `admission_histogram_host`)
     across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
-    terminal-prefill graph capacities, and omit unused `wo_a.values_tiled`
-    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers.
+    terminal-prefill graph capacities, omit unused `wo_a.values_tiled`
+    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers, use compact
+    SM oneshot peer buffers (`compact_oneshot=True`) with reduce-scatter-only
+    DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
+    and TP3 resident profiles, and apply per-half resident Engram projection
+    (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **Integrated GPU preparation memory (`SM121` / unified memory):** On
+  integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
+  (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2
+  checkpoint shards after weight loading and for each layer's TrellisMX
+  sidecar file(s) after reading them so cached shard pages do not count against
+  unified free memory during tuning, compilation, and capture. Tight integrated
+  preparation budgets (`0` bytes tuning-growth reserve and `256 MiB`
+  compile-worker device budget) apply on integrated GPUs for EXL3 checkpoints,
+  TP3 exports, and TP2 resident TrellisMX exports (non-offload).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

@@ -20,7 +20,16 @@
   verified from their model cards. Default preparation targets concurrency 8
   (max 16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
   (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
-  `--mtp-draft-tokens`).
+  `--mtp-draft-tokens`). Prefill chunk capacities above 256 split into
+  non-terminal `prefill` graphs (which preserve last-token hidden states and
+  MTP cache absorption while eliding `lm_head` and sampling) and
+  `terminal_prefill` graphs, keeping `prefill256` as a single always-sampling
+  bucket. Passing `--packed-prefill` adds multi-request text-only
+  `terminal_prefill` graphs (`B >= 2`, `W_req` up to 512, packed capacity up to
+  4,096 bounded by concurrency and chunk size) sharing `shared_prefill_scratch`
+  and one per-token page-table buffer across serialized replays, with compact
+  ragged `P`-row paged MTP absorption (`--packed-prefill` is compatible with
+  `--mtp-overlay` / `GlobalKVTap` and rejected with `--mtp-local-window`).
 - **Backbone architecture and precision:**
   - **Nano:** 72 sublayers (`n_layers=72`, `dim=3072`) fused into 40 blocks
     combining 32 Gated DeltaProduct (GDP, 24 heads, `qk_head_dim=128`,
@@ -45,22 +54,31 @@
     MTP, and vision-adapter linears are BF16 (no `quantization` section).
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
-  Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). In default
-  `auto` activation mode on SM120, dense MXFP8 projections across the backbone
-  and MTP drafter use A16 kernels below 29 tokens and quantized MXFP8
-  activations at or above 29 tokens (or for all batch sizes when
-  `--native-dense-activations` is passed); wide-residual FFN transitions omit
-  redundant BF16 normalized writes whenever fused MXFP8 activations are emitted,
-  while Sparse MQA transitions retain BF16 inputs for the DSA indexer. Passing
-  `--gdp-quantization mxfp8` dynamically quantizes the GDP `wqkv_gate` and `wo`
-  projections to packed MXFP8 at load time on topologies with 128-aligned
-  per-rank GDP dimensions (TP1/TP2/TP4 on Nano and TP1/TP2/TP4 on Flash;
-  rejected at TP8 where per-rank `wo` columns are not 128-aligned), keeping
-  `w_decay_beta`,
-  `conv1d`, `A_log`, `dt_bias`, and `o_norm` in native BF16/FP32, using the same
-  29-token `auto` A16/quantized cutoff and fusing `PreparedGatedRMSNorm` into
-  MXFP8 `wo` without storing BF16 gated intermediates when fused MXFP8
-  activations are active.
+  Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
+  `--lm-head-quantization bf12` (SM120/SM121 only; qualified on single-host
+  SM120 `nemochonk-nano` at TP1 and TP2; `nemochonk-flash` and SM121 remain
+  unqualified) losslessly packs the BF16
+  `lm_head` into b12x BF12 + CSR storage at load time (preserving exact BF16
+  weight values while reducing resident `lm_head` storage by ~380 MiB /
+  `world_size` on Nano). In default `auto` activation mode on SM120, dense MXFP8
+  projections across the backbone and MTP drafter use A16 kernels below 29
+  tokens and quantized MXFP8 activations at or above 29 tokens (or for all batch
+  sizes when `--native-dense-activations` is passed); wide-residual FFN
+  transitions omit redundant BF16 normalized writes whenever fused MXFP8
+  activations are emitted, while Sparse MQA transitions retain BF16 inputs for
+  the DSA indexer. On
+  quantized rows, the DSA indexer fuses `q_input_norm` into MXFP8 `wq_b` without
+  storing BF16 `q_normed`, eliding the BF16 `q_normed` scratch buffer when every
+  capacity in a shared scratch uses quantized activations and aliasing `q_mx`
+  onto `DecoderScratch.ffn_mx`; `_MTPLane` applies the same LayerNorm+MXFP8
+  fusion to `idx_wq_b` on quantized rows, eliding BF16 `q_idx_in`. Passing `--gdp-quantization mxfp8` dynamically quantizes the
+  GDP `wqkv_gate` and `wo` projections to packed MXFP8 at load time on
+  topologies with 128-aligned per-rank GDP dimensions (TP1/TP2/TP4 on Nano and
+  TP1/TP2/TP4 on Flash; rejected at TP8 where per-rank `wo` columns are not
+  128-aligned), keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and
+  `o_norm` in native BF16/FP32, using the same 29-token `auto` A16/quantized
+  cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
+  gated intermediates when fused MXFP8 activations are active.
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
@@ -112,9 +130,30 @@
   A16 vocabulary projection for MTP draft proposals while keeping exact
   BF16-to-FP32 target verification logits. Continuation rows persist GDP
   recurrent and convolution state, target partial KV pages, and two trailing
-  shifted MTP KV and index pages for prefix snapshot and restore. See
+  shifted MTP KV and index pages for prefix snapshot and restore. Across
+  serialized speculative and mixed rounds, `GDPMultiLayerRecords` and
+  `ConvSpeculativeState` share one contiguous backing allocation each rather
+  than duplicating buffers per `(batch, width)` bucket. See
   [LocalSpark MTP](#localspark-mtp) for opt-in `--mtp-overlay` (`GlobalKVTap`)
   and `--mtp-local-window` ring-buffer preparation.
+- **Mixed prefill and decode (`--mixed-prefill`):** Combines one text prompt
+  lane (bounded prompt capacities up to `1024` tokens, preserving the `1024`
+  anchor at `chunk=4096` and `512` at `chunk=2048`) with concurrent decode or
+  speculative-verify lanes in one packed `PreparedMistral5Decoder` pass of
+  `T = prefill + (batch - 1) * width` tokens. Embedding, 3-stream wide
+  residual, dense FFNs, Shortcut Latent MoE, Sparse MQA + DSA indexer, and GDP
+  dense projections run packed across all `T` tokens while only GDP short
+  convolution and recurrence partition into `gdp_prefill` (prompt) and
+  `gdp_decode` (decode or speculative verify). Mixed graphs omit vision
+  bindings (vision prompts remain on solo prefill), opt out of async grammar
+  delivery, share the offset-zero prefill `DecoderScratch` and one packed
+  `token_page_table`, and isolate prompt state from speculative verification,
+  `ConvSpeculativeState` rollback, and MTP draft rollout. `--mixed-prefill` is
+  incompatible with `--enable-offload`, `--mtp-local-window`, and `GlobalKVTap`
+  `--mtp-overlay`. `--mixed-prefill` is
+  live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
+  Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
+  and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.
 - **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
@@ -152,8 +191,11 @@
   peer DMA prefill all-reduce is disabled whenever `AsyncTransfer` is active,
   routing prefill reductions through the SM `AllReduce` channel.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, `--no-context-parallel`,
+  `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
+  `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
+  `--lm-head-quantization {bf12}`,
+  `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,
@@ -173,7 +215,11 @@
   tiered MoE offload (`--enable-offload --offload-only --gdp-quantization mxfp8`)
   is qualified on single-host SM120 at TP1 and TP2 (1x and 2x RTX PRO 5000
   72GB Blackwell with Pixtral vision, resident MTP, and 1,052,672-token KV
-  cache). Nano TP4, Nano TP2 offload, Flash TP8, cross-node RoCE TP, and
+  cache). `--mixed-prefill` is live-verified on single-GPU SM120 TP1
+  (`nemochonk-nano`) and verified at Layer-2 SM120 CUDA on TP1 and TP2
+  (`vocabulary_parallel`, DCP `world=2`, and `stream_overlap`); TP > 1 live
+  `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
+  cross-node RoCE TP, and
   SM103/SM121 resident and offload execution are declared but unqualified
   (tracked in [`docs/TODO.txt`](../TODO.txt)).
 
@@ -217,7 +263,9 @@ default checkpoint preparation.
   Checkpoint MTP weights were trained with full sparse context, so long-context
   acceptance with `--mtp-local-window` benefits from an adapted
   `--mtp-overlay`. Non-`GlobalKVTap` overlays and `--mtp-local-window` alone do
-  not require `--no-context-parallel`.
+  not require `--no-context-parallel`. `--mtp-local-window` is not supported
+  with `--packed-prefill` (use `--mtp-overlay` without `--mtp-local-window` for
+  packed prefill with `GlobalKVTap`).
 - **Qualification and reproduction:** CPU planning, validation, manifest,
   contract, and snapshot checks plus SM120 Layer-2 CUDA kernel, rollback, and
   `CUDAGraph` scratch-poisoning parity tests live in

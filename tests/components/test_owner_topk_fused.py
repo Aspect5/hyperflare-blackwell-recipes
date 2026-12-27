@@ -526,8 +526,8 @@ def test_owner_topk_fused_meta_fake_tracing():
         assert tuple(f_out.shape) == (12, 512) and f_out.dtype == torch.int32
 
 
-def test_prepared_owner_topk_registers_warmup_and_prepare_kernel_finalizers(monkeypatch):
-    """CUDA PreparedOwnerTopK registers warmup_triton + _init_handles() and PreparedOwnedRowAllGather registers prepare_kernel."""
+def test_prepared_owner_topk_registers_warmup_without_prepare_kernel_finalizer(monkeypatch):
+    """CUDA PreparedOwnerTopK registers warmup_triton + _init_handles() and never registers legacy prepare_kernel finalizers."""
     from hyperflare_recipes.components import row_ownership as ro_mod
     from ignition.preparation import triton as triton_prep
 
@@ -650,12 +650,13 @@ def test_prepared_owner_topk_registers_warmup_and_prepare_kernel_finalizers(monk
     assert tuple(op.allgather._gather_staging.shape) == (3, 22, 512)
     assert op.plans() == (("transport", op.transport.plan), ("replication", op.allgather.plan))
     assert op.converts_l2g is True
-    # Both prepare_kernel (for SmP2PAllGather) and _warmup_fused_triton (for _fused_owner_topk_kernel) registered!
-    assert len(finalizers) == 2
+    # Only _warmup_fused_triton (for _fused_owner_topk_kernel) is registered; PreparedOwnedRowAllGather
+    # relies on b12x.comm.pcie owner preparation instead of a legacy prepare_kernel() finalizer.
+    assert len(finalizers) == 1
     assert all(s is fake_session for s, _ in finalizers)
     for _, cb in finalizers:
         cb()
-    assert prepare_kernel_calls == [True]
+    assert prepare_kernel_calls == []
     assert len(warmup_calls) == 1
     kernel, grid, opts = warmup_calls[0]
     assert kernel is owner_topk._fused_owner_topk_kernel
@@ -717,7 +718,7 @@ def test_owner_topk_fused_and_allgather_input_validation(monkeypatch):
     declared: list[tuple[tuple, object]] = []
     fake_session = SimpleNamespace(prepare=lambda reqs, **kw: declared.append((tuple(reqs), kw.get("coordinator"))))
 
-    # PreparedOwnedRowAllGather rejects DmaAllReduce, runtimes requiring plan=, runtimes lacking prepare_kernel,
+    # PreparedOwnedRowAllGather rejects DmaAllReduce, runtimes requiring plan=,
     # and runtimes lacking positive shard_capacity (no self-satisfying default=shard_bytes fallback).
     ag_src = torch.zeros((owner_rows, topk), dtype=torch.int32)
     ag_dst = torch.zeros((rows, topk), dtype=torch.int32)
@@ -907,92 +908,26 @@ def test_owner_topk_fused_and_allgather_input_validation(monkeypatch):
     prep_call_post.run()
     monkeypatch.undo()
 
-    # Verify pcie.SmP2PAllGather export recognition (still requiring callable prepare_kernel + all_gather_to_dst),
-    # CUDA CompileJob (gated on threads > 0), and public b12x.preparation.load_programs materialization.
-    from b12x.preparation import CompileJob
-
-    sentinel_launcher = SimpleNamespace(tag="sm_p2p_launcher", __b12x_programs__=())
-
-    class _FakeSmP2P:
-        def __init__(self, *, rank=0, world_size=2, threads=256, shard_capacity=4096):
-            self.rank = rank
-            self.world_size = world_size
-            self.threads = threads
-            self.shard_capacity = shard_capacity
-            self.slab_bytes = 8192
-            self._prepared_launcher = None
-            self.prepare_calls = 0
-
-        def prepare_kernel(self):
-            self.prepare_calls += 1
-            self._prepared_launcher = sentinel_launcher
+    # Verify _is_sm_p2p_allgather_runtime accepts plan-optional all_gather_to_dst without requiring prepare_kernel.
+    class _PlanOptionalNoPrepare:
+        rank = 1
+        world_size = 3
+        threads = 128
+        shard_capacity = 4096
+        slab_bytes = 8192
 
         def all_gather_to_dst(self, src, *, plan=None, out=None):
+            del src, plan
             return out
 
-    class _BrokenSmP2P(_FakeSmP2P):
-        prepare_kernel = None  # Even an SmP2PAllGather subclass without callable prepare_kernel must be rejected!
-
-    with monkeypatch.context() as mp:
-        mp.setattr(pcie, "SmP2PAllGather", _FakeSmP2P, raising=False)
-        mp.setattr(pcie, "PCIeSmP2PAllGather", None, raising=False)
-        assert ro_mod._is_sm_p2p_allgather_runtime(_BrokenSmP2P()) is False
-        sm_rt = _FakeSmP2P(rank=1, world_size=3, threads=128)
-        assert ro_mod._is_sm_p2p_allgather_runtime(sm_rt) is True
-
-        # Non-CUDA SmP2PAllGather plan declares compile_jobs=().
-        cpu_plan = ro_mod._owned_row_allgather_plan(
-            sm_rt, rows=5, owner_rows=2, cols=16, dtype=torch.int32, shard_capacity=4096, device=torch.device("cpu")
-        )
-        assert cpu_plan._compile_jobs(None, SimpleNamespace(ordinal=0)) == ()
-
-        # CUDA SmP2PAllGather plan declares exact _get_compiled_sm_p2p_all_gather CompileJob and calls
-        # runtime.prepare_kernel() + public b12x.preparation.load_programs(launcher).
-        real_dev = torch.device
-        mp.setattr(
-            torch,
-            "device",
-            lambda d: SimpleNamespace(type="cuda") if getattr(d, "type", None) == "cuda" else real_dev(d),
-        )
-        # threads=0 on CUDA SmP2PAllGather must fail closed instead of silently skipping CompileJob.
-        zero_thread_rt = _FakeSmP2P(rank=1, world_size=3, threads=0)
-        with pytest.raises(RuntimeError, match="invalid threads=0"):
-            ro_mod._owned_row_allgather_plan(
-                zero_thread_rt,
-                rows=5,
-                owner_rows=2,
-                cols=16,
-                dtype=torch.int32,
-                shard_capacity=4096,
-                device=SimpleNamespace(type="cuda"),
-            )
-
-        cuda_plan = ro_mod._owned_row_allgather_plan(
-            sm_rt,
-            rows=5,
-            owner_rows=2,
-            cols=16,
-            dtype=torch.int32,
-            shard_capacity=4096,
-            device=SimpleNamespace(type="cuda"),
-        )
-        jobs = cuda_plan._compile_jobs(None, SimpleNamespace(ordinal=2))
-        assert len(jobs) == 1
-        assert jobs[0] == CompileJob.create(
-            "b12x.comm.pcie._sm_allgather_cute:_get_compiled_sm_p2p_all_gather",
-            world_size=3,
-            rank=1,
-            threads=128,
-            device_index=CompileJob.DEVICE_ORDINAL,
-        )
-        loaded: list[object] = []
-        mp.setattr(ro_mod, "load_programs", lambda prog: loaded.append(prog) or prog)
-        mat_state = cuda_plan._materialize(None, SimpleNamespace(ordinal=2))
-        assert sm_rt.prepare_calls == 1
-        assert loaded == [sentinel_launcher]
-        assert sm_rt._prepared_launcher is sentinel_launcher
-        assert mat_state.runtime is sm_rt
-        assert mat_state.__b12x_dependencies__ == (sentinel_launcher,)
+    sm_rt = _PlanOptionalNoPrepare()
+    assert ro_mod._is_sm_p2p_allgather_runtime(sm_rt) is True
+    stub_plan = ro_mod._owned_row_allgather_plan(
+        sm_rt, rows=5, owner_rows=2, cols=16, dtype=torch.int32, shard_capacity=4096, device=torch.device("cpu")
+    )
+    assert stub_plan._compile_jobs(None, SimpleNamespace(ordinal=0)) == ()
+    mat_state = stub_plan._materialize(None, SimpleNamespace(ordinal=0))
+    assert mat_state.runtime is sm_rt
 
     ag_odd_small.functional(session=None)
     assert ag_odd_small._gather_staging is None
@@ -1504,6 +1439,7 @@ def test_owner_topk_fused_cuda_parity_and_graph_capture(monkeypatch, world: int,
     warm_op._device = device
     warm_op._has_counts = True
     warm_op._encode_bf16 = True
+    warm_op._cutoff_last = False
     warm_op._compiled_fused = None
     owning_session = PreparationSession(device=device, autotune=False)
     register_finalizer(owning_session, warm_op._warmup_fused_triton)
@@ -2106,16 +2042,21 @@ class _UnpicklableSentinel:
 
 
 def test_prepared_owner_topk_getstate_and_row_allgather_fail_closed_guards(monkeypatch):
-    """Verify PreparedOwnerTopK.__getstate__ strips _compiled_fused and PreparedOwnedRowAllGather
-    fails closed on missing SmP2PAllGather attributes, deduplicates finalizers, and uses attach_programs."""
+    """Verify PreparedOwnerTopK.__getstate__ strips _compiled_fused, legacy _PrepareKernelGate
+    helpers are retired, and PreparedOwnedRowAllGather fails closed on missing _capture_context_depth
+    or missing process groups on SmP2PAllGather."""
     import pickle
 
     from hyperflare_recipes.components import row_ownership as ro_mod
     from hyperflare_recipes.components.row_ownership import (
         PreparedOwnedRowAllGather,
-        _owned_row_allgather_plan,
         _runtime_in_capture_context,
     )
+
+    assert not hasattr(ro_mod, "_PrepareKernelGate")
+    assert not hasattr(ro_mod, "_get_prepare_kernel_gate")
+    assert not hasattr(ro_mod, "_register_prepare_kernel_once")
+    assert not hasattr(ro_mod, "_SESSION_PREPARED_RUNTIMES")
 
     # 1. PreparedOwnerTopK.__getstate__ strips _compiled_fused (supports CompilePool pickling).
     op = PreparedOwnerTopK.__new__(PreparedOwnerTopK)
@@ -2127,76 +2068,26 @@ def test_prepared_owner_topk_getstate_and_row_allgather_fail_closed_guards(monke
     assert restored.rows == 8
     assert restored._compiled_fused is None
 
-    # 2. Fake SmP2PAllGather class for fail-closed attribute & attach_programs checks.
+    # 2. Fake SmP2PAllGather class for fail-closed capture-depth and group checks.
     class _FakeSmP2P:
-        def __init__(self, *, threads=128, populate_launcher=True, with_capture_depth=True):
+        def __init__(self, *, with_capture_depth=True, with_group=True):
             self.rank = 0
             self.world_size = 2
             self.shard_capacity = 4096 * 4
-            self.threads = threads
-            self.group = object()
-            self._populate_launcher = populate_launcher
-            self._prepared_launcher = None
-            self.prepare_calls = 0
+            if with_group:
+                self.group = object()
             if with_capture_depth:
                 self._capture_context_depth = 0
 
         def all_gather_to_dst(self, source, *, out=None):
+            del source
             return out
 
-        def prepare_kernel(self):
-            self.prepare_calls += 1
-            if self._populate_launcher:
-                self._prepared_launcher = SimpleNamespace(name="fake_launcher", __b12x_programs__=())
-
     monkeypatch.setattr(ro_mod, "_sm_p2p_allgather_cls", lambda: _FakeSmP2P)
-    loaded: list[object] = []
-    monkeypatch.setattr(ro_mod, "load_programs", lambda obj: loaded.append(obj))
+    monkeypatch.setattr(ro_mod, "_sm_p2p_all_gather", lambda rt: isinstance(rt, _FakeSmP2P))
 
-    # 2a. threads <= 0 fails closed on CUDA SmP2PAllGather.
-    bad_threads = _FakeSmP2P(threads=0)
-    with pytest.raises(RuntimeError, match="invalid threads=0"):
-        _owned_row_allgather_plan(
-            bad_threads,
-            rows=8,
-            owner_rows=4,
-            cols=512,
-            dtype=torch.int32,
-            shard_capacity=4096 * 4,
-            device="cuda",
-        )
-
-    # 2b. materialize() fails closed when prepare_kernel() leaves _prepared_launcher=None.
-    missing_launcher = _FakeSmP2P(threads=128, populate_launcher=False)
-    plan_missing = _owned_row_allgather_plan(
-        missing_launcher,
-        rows=8,
-        owner_rows=4,
-        cols=512,
-        dtype=torch.int32,
-        shard_capacity=4096 * 4,
-        device="cuda",
-    )
-    with pytest.raises(RuntimeError, match="did not populate a prepared launcher"):
-        plan_missing._materialize(None, None)
-
-    # 2c. materialize() loads launcher and attaches via public b12x.preparation.attach_programs.
-    good_rt = _FakeSmP2P(threads=128, populate_launcher=True)
-    plan_good = _owned_row_allgather_plan(
-        good_rt,
-        rows=8,
-        owner_rows=4,
-        cols=512,
-        dtype=torch.int32,
-        shard_capacity=4096 * 4,
-        device="cuda",
-    )
-    state = plan_good._materialize(None, None)
-    assert loaded == [good_rt._prepared_launcher]
-    assert state.__b12x_dependencies__ == (good_rt._prepared_launcher,)
-    assert hasattr(state, "__b12x_programs__")
-
-    # 2d. Missing _capture_context_depth fails closed on SmP2PAllGather.
+    # 2a. Missing _capture_context_depth fails closed on SmP2PAllGather.
+    good_rt = _FakeSmP2P(with_capture_depth=True)
     missing_cap = _FakeSmP2P(with_capture_depth=False)
     with pytest.raises(RuntimeError, match="_capture_context_depth"):
         _runtime_in_capture_context(missing_cap)
@@ -2204,65 +2095,18 @@ def test_prepared_owner_topk_getstate_and_row_allgather_fail_closed_guards(monke
     good_rt._capture_context_depth = 1
     assert _runtime_in_capture_context(good_rt) is True
 
-    # 3. _register_prepare_kernel_once deduplicates per (session, runtime).
-    registered: list[tuple[object, object]] = []
-    monkeypatch.setattr(ro_mod, "register_finalizer", lambda sess, cb, **_kw: registered.append((sess, cb)))
-    monkeypatch.setattr(ro_mod, "declare", lambda *a, **kw: None)
-    monkeypatch.setattr(ro_mod.dist, "get_process_group_ranks", lambda _g: [0, 1])
-    class _FakeSession:
-        pass
-
-    fake_session = _FakeSession()
-    fake_buffers = SimpleNamespace(zeros=lambda shape, dtype: _FakeCudaTensor(shape))
-
-    class _FakeCudaTensor:
-        def __init__(self, shape):
-            self.shape = shape
-            self.ndim = len(shape)
-            self.dtype = torch.int32
-            self.device = SimpleNamespace(type="cuda")
-
-        def is_contiguous(self):
-            return True
-
-        def numel(self):
-            n = 1
-            for s in self.shape:
-                n *= s
-            return n
-
-        def element_size(self):
-            return 4
-
-        def data_ptr(self):
-            return 4096
-
-    real_torch_device = torch.device
-    monkeypatch.setattr(
-        torch,
-        "device",
-        lambda arg: SimpleNamespace(type="cuda") if getattr(arg, "type", None) == "cuda" else real_torch_device(arg),
-    )
-    PreparedOwnedRowAllGather(
-        _FakeCudaTensor((4, 512)),
-        output=_FakeCudaTensor((8, 512)),
-        runtime=good_rt,
-        session=fake_session,
-        coordinator=None,
-        name="ag_dup_0",
-        buffers=fake_buffers,
-    )
-    PreparedOwnedRowAllGather(
-        _FakeCudaTensor((4, 512)),
-        output=_FakeCudaTensor((8, 512)),
-        runtime=good_rt,
-        session=fake_session,
-        coordinator=None,
-        name="ag_dup_1",
-        buffers=fake_buffers,
-    )
-    assert len(registered) == 1
-    assert registered[0][0] is fake_session
+    # 2b. Real SmP2PAllGather without a process group fails closed instead of falling back.
+    ungrouped = _FakeSmP2P(with_capture_depth=True, with_group=False)
+    with pytest.raises(ValueError, match="established process group"):
+        PreparedOwnedRowAllGather(
+            torch.zeros((4, 64), dtype=torch.int32),
+            torch.zeros((8, 64), dtype=torch.int32),
+            runtime=ungrouped,
+            session=None,
+            coordinator=None,
+            name="ag_missing_group",
+            buffers=SharedBuffers({}, "cpu"),
+        )
 
 
 class _AotLoopbackStage:
@@ -2419,3 +2263,123 @@ def test_prepared_owner_topk_fused_pickles_and_aot_forward_guards_cuda(tmp_path)
 
 
 
+
+
+def test_owner_topk_fused_cutoff_last_semantics():
+    """Verify cutoff_last=True across underfull, exact, overfull, cutoff ties, and non-finite scores."""
+    rows, owner_rows, world, local_topk, topk = 4, 1, 4, 8, 8
+    width = world * local_topk
+
+    # 1. Overfull with ties at the cutoff threshold (3 keys tied at score 5.0; 2 needed -> cols 6..7)
+    ids = torch.arange(width, dtype=torch.int32).reshape(1, width)
+    scores_list = [1.0] * width
+    # 6 strictly greater keys (scores 10..15)
+    for k_i, col in enumerate((2, 9, 14, 19, 25, 30)):
+        scores_list[col] = 10.0 + float(k_i)
+    # 3 keys tied at cutoff = 5.0 (first 2 by input order: 4, 17; third 28 dropped)
+    for col in (4, 17, 28):
+        scores_list[col] = 5.0
+    scores = torch.tensor([scores_list], dtype=torch.float32)
+    active = torch.tensor([True, False, False, False], dtype=torch.bool)
+    rank = torch.tensor([0], dtype=torch.int64)
+
+    out_def = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    out_cut = torch.full((owner_rows, topk), -1, dtype=torch.int32)
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        ids, scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(out_def[0].tolist()) == {2, 9, 14, 19, 25, 30, 4, 17}
+    assert out_cut[0, :6].tolist() == [2, 9, 14, 19, 25, 30]
+    assert out_cut[0, 6:].tolist() == [4, 17]
+
+    # 2. Underfull (5 valid entries < topk=8): compacted with -1 tail, identical to default
+    u_ids = torch.full((1, width), -1, dtype=torch.int32)
+    u_scores = torch.full((1, width), float("-inf"), dtype=torch.float32)
+    for col, val in ((1, 100), (8, 101), (16, 102), (24, 103), (25, 104)):
+        u_ids[0, col] = val
+        u_scores[0, col] = float(val)
+    owner_topk_fused(
+        u_ids, u_scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        u_ids, u_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert torch.equal(out_cut, out_def)
+    assert out_cut[0].tolist() == [100, 101, 102, 103, 104, -1, -1, -1]
+
+    # 3. Exact (8 valid entries == topk=8) with finite scores
+    e_ids = torch.full((1, width), -1, dtype=torch.int32)
+    e_scores = torch.full((1, width), float("-inf"), dtype=torch.float32)
+    for i, col in enumerate((0, 3, 8, 11, 16, 19, 24, 27)):
+        e_ids[0, col] = 200 + i
+        e_scores[0, col] = 50.0 - float(i)
+    owner_topk_fused(
+        e_ids, e_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(range(200, 208))
+
+    # 4. Non-finite scores (+inf, -inf, NaN): enters radix path and keeps exact same set as default
+    nf_ids = torch.arange(width, dtype=torch.int32).reshape(1, width)
+    nf_scores = torch.linspace(-2.0, 2.0, width, dtype=torch.float32).reshape(1, width)
+    nf_scores[0, 3] = float("inf")
+    nf_scores[0, 7] = float("-inf")
+    nf_scores[0, 12] = float("nan")
+    owner_topk_fused(
+        nf_ids, nf_scores, None, active, rank, out_def,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=False,
+    )
+    owner_topk_fused(
+        nf_ids, nf_scores, None, active, rank, out_cut,
+        rows=rows, owner_rows=owner_rows, world=world, local_topk=local_topk, topk=topk,
+        encode_bf16=False, cutoff_last=True,
+    )
+    assert set(out_cut[0].tolist()) == set(out_def[0].tolist())
+
+
+def test_prepared_owner_topk_cutoff_last_requires_fused():
+    """PreparedOwnerTopK(cutoff_last=True, fused=False) must fail closed with ValueError."""
+    from types import SimpleNamespace
+
+    local_ids = torch.zeros((4, 8), dtype=torch.int32)
+    local_scores = torch.zeros((4, 8), dtype=torch.float32)
+    active = torch.ones((4,), dtype=torch.bool)
+    rank = torch.zeros((1,), dtype=torch.int64)
+    out = torch.zeros((4, 8), dtype=torch.int32)
+    owner_rt = SimpleNamespace(world_size=4, rank=0)
+    red_rt = SimpleNamespace(world_size=4, rank=0)
+    with pytest.raises(ValueError, match="cutoff_last=True requires fused=True"):
+        PreparedOwnerTopK(
+            local_ids,
+            local_scores,
+            active,
+            rank,
+            out,
+            owner_runtime=owner_rt,
+            reduction_runtime=red_rt,
+            session=None,
+            coordinator=None,
+            name="test.cutoff_last_nonfused",
+            buffers=SharedBuffers({}, torch.device("cpu")),
+            fused=False,
+            cutoff_last=True,
+        )
+
+
+def test_prepared_owner_topk_uninitialized_cutoff_last_default():
+    """PreparedOwnerTopK instances allocated via object.__new__ default _cutoff_last to False."""
+    op = object.__new__(PreparedOwnerTopK)
+    assert op._cutoff_last is False
