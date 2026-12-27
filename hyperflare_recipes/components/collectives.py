@@ -3436,7 +3436,6 @@ class PreparedDynamicDcpReconstruct:
             return
         from b12x.comm import pcie
         from ignition.preparation.examples import declaration_tensor
-        from ignition.preparation.tuning import declare
 
         if self.dst_shape is None:
             world_size = int(getattr(self.runtime, "world_size", 1))
