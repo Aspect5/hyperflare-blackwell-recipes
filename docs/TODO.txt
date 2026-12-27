@@ -106,19 +106,20 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Complete TP4 and SM120/SM103 exported-core latency qualification (and
-    resolve the SM121 `M=8192` prefill regression) for combined MXFP8 GDN
-    QKV/Z/B/A projections in Qwen3.8 Flash Next (`in_proj_qkvzba` in
-    `hyperflare_recipes/components/gated_delta.py`). On 2x GB10 (SM121) TP2
-    RoCE exported cores (with #336 `PreparedFusedSwiGLUDown.benchmark_call`),
-    32-row-padded `in_proj_qkvzba` (`N=8256`) matches or slightly beats
-    separate `in_proj_qkvz` (`N=8192`) + `in_proj_ba` (`N=48`) across decode
-    (`M=8..64`, -36 launches/step), but regresses by +40.47 ms (+48.2%, 124.40
-    vs 83.93 ms across 36 GDN layers; +39.0 ms end-to-end 8.6k prefill wall
-    time) at `M=8192` prefill (non-128-column `N=8256` dense GEMM alignment is
-    an unverified hypothesis pending a matched `N=8320` control). Close once
-    TP4/SM120/SM103 are measured and the prefill regression is resolved or
-    explicitly bounded.
+[ ] Complete SM121, SM103, and multi-GPU TP2/TP4 exported-core latency
+    qualification for combined MXFP8 GDN QKV/Z/B/A projections in Qwen3.8 Flash
+    Next (`in_proj_qkvzba` in `hyperflare_recipes/components/gated_delta.py`).
+    `PreparedGDN` keeps the single fused `in_proj_qkvzba` projection for decode
+    and small prefill chunks while splitting packed MXFP8 `in_proj_qkvzba` into
+    zero-copy 128-row-aligned `in_proj_qkvz` + `in_proj_ba` views over the same
+    weights and repartitioned contiguous scratch for `mode="prefill"` at
+    `tokens >= 4096` on non-SM103 targets. On single-GPU SM120 cold-L2
+    CUDA-graph benchmarks, 128-row padding (`N=8320`) fails to clear the
+    `M=8192` prefill regression over separate `N=8192 + 48`, whereas the
+    zero-copy prefill split matches separate weights bit-for-bit and matches
+    separate `M=8192` projection latency across Qwen3.8 TP1/TP2/TP4 while
+    retaining fused decode latency wins (`M=16..64`). Close once SM121/SM103
+    and exported-core TP2/TP4 prefill and decode qualification pass.
 
 [ ] Complete remaining SM120 multi-GPU TP/RoCE, SM103, and TP4 exported-core
     replay and graph-latency qualification for Qwen3.8 Flash Next QSA fused
