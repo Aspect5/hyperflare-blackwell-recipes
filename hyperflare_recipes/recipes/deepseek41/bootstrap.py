@@ -2594,6 +2594,9 @@ def _tuning_growth_scope(
     return contextlib.nullcontext()
 
 
+_TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
+
+
 def _compile_worker_scope(
     device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
 ):
@@ -2602,6 +2605,34 @@ def _compile_worker_scope(
     ):
         return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
     return contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _tuning_headroom_scope(
+    device, *, world_size: int, is_trellismx: bool = False
+):
+    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    props = torch.cuda.get_device_properties(device)
+    if not (
+        props.is_integrated
+        and getattr(props, "total_memory", 0) > (64 << 30)
+        and is_trellismx
+        and world_size == 2
+    ):
+        yield
+        return
+    from ignition.preparation import host_memory as _host_memory
+
+    prev_headroom = _host_memory._HEADROOM_BYTES
+    release_unused()
+    torch.cuda.empty_cache()
+    _host_memory._HEADROOM_BYTES = min(
+        prev_headroom, _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
+    )
+    try:
+        yield
+    finally:
+        _host_memory._HEADROOM_BYTES = prev_headroom
 
 
 def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
@@ -3768,8 +3799,15 @@ def _prepare_rank_impl(
                 device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
                 is_trellismx=is_trellismx,
             )
+        headroom_scope = partial(
+            _tuning_headroom_scope,
+            device,
+            world_size=shard.world_size,
+            is_trellismx=is_trellismx,
+        )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
             with (
+                headroom_scope(),
                 growth_scope,
                 phase(progress, "Prepare and tune kernels") as stage,
                 core_storage.transient(),
@@ -3841,7 +3879,7 @@ def _prepare_rank_impl(
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-        with compile_scope:
+        with headroom_scope(), compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
