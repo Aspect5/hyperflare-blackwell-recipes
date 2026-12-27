@@ -1338,3 +1338,70 @@ def test_ovis_ocr3_prepared_decoder_prefill_and_decode_parity():
         assert cos_h >= 0.999, f"B=1 megakernel vs B=2 decode hidden cosine too low: {cos_h:.6f}"
         assert cos_l >= 0.999, f"B=1 megakernel vs B=2 decode logits cosine too low: {cos_l:.6f}"
         assert int(logits_d1[0].argmax().item()) == int(logits_d2[0].argmax().item())
+
+
+def test_ovis_ocr3_vision_sm120_fp8_attn_cuda_graph_replay():
+    """Verify multi-sequence OvisOCR3 FP8 ViT attention CUDA Graph replay on SM120/SM121."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121 FP8 ragged FMHA requires compute capability 12.0 or 12.1")
+
+    ovis_ck.precompile_all(device, include_vision=True, include_mxfp8=True, include_fp8_vit=True)
+    seq_lens = (128, 192, 192)
+    cap = sum(seq_lens)
+    cu = torch.tensor([0, 128, 320, 512], dtype=torch.int32, device=device)
+
+    def make_inputs(seed: int):
+        gen = torch.Generator(device=device).manual_seed(seed)
+        qkv = (torch.randn((cap, 3 * 768), generator=gen, device=device, dtype=torch.float32) * 0.8).to(torch.bfloat16)
+        angles = torch.randn((cap, 32), generator=gen, device=device, dtype=torch.float32)
+        return qkv, torch.cos(angles).contiguous(), torch.sin(angles).contiguous()
+
+    qkv, cos, sin = make_inputs(2201)
+    q_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    k_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    v_fp8 = torch.empty((cap, 12, 64), dtype=torch.float8_e4m3fn, device=device)
+    out = torch.full((cap, 12, 64), float("nan"), dtype=torch.bfloat16, device=device)
+
+    def run():
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
+        ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, max(seq_lens))
+
+    run()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+
+    out.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    torch.cuda.synchronize(device)
+
+    qkv2, cos2, sin2 = make_inputs(2202)
+    qkv.copy_(qkv2)
+    cos.copy_(cos2)
+    sin.copy_(sin2)
+    out.fill_(float("nan"))
+    torch.cuda.synchronize(device)
+
+    alloc_before = torch.cuda.memory_stats(device).get("allocation.all.allocated", 0)
+    mem_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.cuda.memory_stats(device).get("allocation.all.allocated", 0) == alloc_before
+    assert torch.cuda.memory_allocated(device) == mem_before
+    assert torch.isfinite(out).all()
+
+    offset = 0
+    for seq_len in seq_lens:
+        end = offset + seq_len
+        q_ref = (q_fp8[offset:end].float() / ovis_ck.VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        k_ref = (k_fp8[offset:end].float() / ovis_ck.VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        v_ref = (v_fp8[offset:end].float() / ovis_ck.VISION_FP8_V_SCALE).transpose(0, 1).unsqueeze(0)
+        ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=False)[0].transpose(0, 1)
+        cos_sim = F.cosine_similarity(out[offset:end].float().flatten(), ref.flatten(), dim=0).item()
+        max_diff = (out[offset:end].float() - ref).abs().max().item()
+        assert cos_sim > 0.999, f"slice [{offset}:{end}]: cosine={cos_sim}, max_diff={max_diff}"
+        assert max_diff < 0.12, f"slice [{offset}:{end}]: max_diff={max_diff}"
+        offset = end
