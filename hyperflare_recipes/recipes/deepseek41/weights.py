@@ -807,7 +807,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     manifest_sha256=self.trellismx_source.manifest_sha256,
                     options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
                 )
-                # Unmap any safe_open mmap VMAs retained by consumed payload tensors before POSIX_FADV_DONTNEED.
+                # Reclaim cyclic references to anonymous CPU buffers and drop pages cached by buffered fallback or manifest hashing.
                 release_trellismx_layer_page_cache(
                     self.trellismx_source,
                     layer=layer,

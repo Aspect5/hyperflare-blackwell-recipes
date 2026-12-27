@@ -657,6 +657,7 @@ def _load_safetensors_direct_cpu(
                 except OSError as exc:
                     if used_direct and exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
                         os.close(fd)
+                        fd = -1
                         fd = os.open(str(path), os.O_RDONLY | o_cloexec)
                         used_direct = False
                         _pread_all(fd, mv_hdr, 0, min(st_size, align))
@@ -754,7 +755,6 @@ def _load_safetensors_direct_cpu(
             expected_read = min(st_size - a_start, a_len) if used_direct else raw_len
             mm = mmap.mmap(-1, max(align, a_len), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
             mm_kept = False
-            span_keys: list[str] = []
             try:
                 with memoryview(mm) as mv:
                     if expected_read <= _DIRECT_CHUNK_BYTES:
@@ -791,13 +791,12 @@ def _load_safetensors_direct_cpu(
                             # so long-lived consumers never pin a multi-GiB anonymous stream buffer.
                             tensors[name] = raw_slice.clone().view(dt).reshape(shape)
                         raw_slice = None
-                        span_keys.append(name)
                 finally:
                     raw_slice = None
                     del base_u8
             except BaseException:
-                for key in span_keys:
-                    tensors.pop(key, None)
+                for name, *_ in items:
+                    tensors.pop(name, None)
                 mm_kept = False
                 raise
             finally:
@@ -806,7 +805,8 @@ def _load_safetensors_direct_cpu(
 
         return tensors, metadata
     finally:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
 
 
 def _tensor_sha256_zero_copy(tensor: torch.Tensor) -> str:
@@ -899,11 +899,11 @@ def release_trellismx_layer_page_cache(
     device: torch.device | int | None = None,
     collect_gc: bool = False,
 ) -> None:
-    """Drop clean sidecar pages after a consumer frees all mmap-backed payload tensors."""
+    """Drop clean sidecar pages cached by buffered fallback reads or manifest hashing after payload ingestion."""
     if not _should_release_page_cache(device):
         return
     if collect_gc:
-        # safe_open returns zero-copy mmap-backed CPU tensors; unmap before POSIX_FADV_DONTNEED.
+        # Reclaim cyclic references holding anonymous CPU buffers or fallback reads before POSIX_FADV_DONTNEED.
         gc.collect()
     from ignition.preparation.host_memory import release_page_cache
 

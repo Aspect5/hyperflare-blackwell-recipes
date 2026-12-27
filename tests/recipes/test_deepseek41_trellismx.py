@@ -1538,7 +1538,7 @@ def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path
 
 
 def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_path, monkeypatch):
-    """Both direct and reshard payloads defer release until consumers free mmap-backed tensors on integrated CUDA."""
+    """Both direct and reshard payloads defer page-cache release to the consumer helper on integrated CUDA."""
     import contextlib
     import sys
     import types
@@ -1558,8 +1558,9 @@ def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_
     events: list[tuple[str, object]] = []
     monkeypatch.setattr(host_memory, "release_page_cache", lambda paths: events.append(("release", tuple(paths))))
 
-    # 1. Explicit integrated CUDA device: neither direct nor reshard load releases while returned tensors
-    #    (including replicated mmap aliases) remain live; consumer helper releases (p0,) and (p0, p1) after free.
+    # 1. Explicit integrated CUDA device: neither direct nor reshard load calls release_page_cache while
+    #    returned anonymous CPU payload buffers remain live; consumer helper drops pages cached by buffered
+    #    fallback reads or manifest hashing for (p0,) and (p0, p1) after free.
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
     direct_tensors, _ = load_trellismx_layer_payload(src_tp2, layer=0, rank=0)
@@ -1784,9 +1785,15 @@ def test_direct_safetensors_loader_bit_exact_fallbacks_alignment_and_stream_skip
             assert torch.equal(got_tmpfs[k], expected)
         monkeypatch.setattr(os, "open", real_open)
 
-        # 3. Simulated overlayfs/FUSE O_DIRECT read EINVAL fallback retries buffered cleanly.
+        # 3. Simulated overlayfs/FUSE O_DIRECT read EINVAL fallback reopens buffered cleanly
+        #    (strips O_DIRECT in the mocked initial open so used_direct=True holds even on tmpfs).
         real_preadv = os.preadv
         pread_attempts = [0]
+        fuse_open_flags: list[int] = []
+
+        def _open_allow_direct(p, flags, *args, **kwargs):
+            fuse_open_flags.append(flags)
+            return real_open(p, flags & ~o_direct, *args, **kwargs)
 
         def _einval_first_preadv(fd, bufs, offset):
             pread_attempts[0] += 1
@@ -1794,12 +1801,16 @@ def test_direct_safetensors_loader_bit_exact_fallbacks_alignment_and_stream_skip
                 raise OSError(errno.EINVAL, "Invalid argument")
             return real_preadv(fd, bufs, offset)
 
-        monkeypatch.setattr(os, "preadv", _einval_first_preadv)
-        got_fuse, _ = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _open_allow_direct)
+            mp.setattr(os, "preadv", _einval_first_preadv)
+            got_fuse, _ = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+        assert len(fuse_open_flags) == 2
+        assert bool(fuse_open_flags[0] & o_direct)
+        assert not (fuse_open_flags[1] & o_direct)
         assert pread_attempts[0] >= 2
         for k, expected in ref.items():
             assert torch.equal(got_fuse[k], expected)
-        monkeypatch.setattr(os, "preadv", real_preadv)
 
     # 4. Non-POSIX safe_open anonymous fallback returns independent cloned tensors.
     got_fallback, got_fb_meta = tmx_mod._load_safetensors_via_safe_open_anon(st_path, load_streams=True)
@@ -1853,6 +1864,110 @@ def test_direct_safetensors_loader_bit_exact_fallbacks_alignment_and_stream_skip
     with pytest.raises(OSError, match="simulated I/O error"):
         tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
     assert set(opened_fds).issubset(set(closed_fds))
+
+
+def test_direct_safetensors_loader_no_double_close_on_buffered_reopen_failure(tmp_path, monkeypatch):
+    """Failed buffered reopen after O_DIRECT preadv EINVAL propagates the open error and closes the fd once."""
+    import errno
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if os.name != "posix" or not hasattr(os, "preadv") or not o_direct:
+        pytest.skip("requires POSIX os.preadv and os.O_DIRECT")
+
+    st_path = tmp_path / "layer-000-rank-0.safetensors"
+    save_file({"gate_up_suh_fp16": torch.zeros((16,), dtype=torch.float16)}, str(st_path))
+
+    real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    open_flags: list[int] = []
+
+    def _open_then_enoent(p, flags, *args, **kwargs):
+        open_flags.append(flags)
+        if flags & o_direct:
+            fd = real_open(p, flags & ~o_direct, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+        raise OSError(errno.ENOENT, "No such file")
+
+    def _einval_preadv(_fd, _bufs, _offset):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", _open_then_enoent)
+    monkeypatch.setattr(os, "preadv", _einval_preadv)
+    monkeypatch.setattr(os, "close", _track_close)
+
+    with pytest.raises(OSError) as exc_info:
+        tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+
+    assert exc_info.value.errno == errno.ENOENT
+    assert len(open_flags) == 2
+    assert bool(open_flags[0] & o_direct) and not (open_flags[1] & o_direct)
+    assert len(opened_fds) == 1
+    assert closed_fds == opened_fds
+
+
+def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_path, monkeypatch):
+    """A weight-bank tensor at an odd byte offset executes the misaligned clone path without pinning its span mmap."""
+    import json
+    import mmap
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    if os.name != "posix" or not hasattr(os, "preadv") or not hasattr(mmap, "MAP_ANONYMOUS"):
+        pytest.skip("requires POSIX os.preadv and MAP_ANONYMOUS")
+
+    gen = torch.Generator().manual_seed(456)
+    expected_prefix = torch.randint(0, 256, (137,), generator=gen, dtype=torch.uint8)
+    expected_k2 = torch.randint(-32768, 32768, (32,), generator=gen, dtype=torch.int16)
+    prefix_bytes = expected_prefix.numpy().tobytes()
+    k2_bytes = expected_k2.numpy().tobytes()
+    assert len(prefix_bytes) == 137 and len(k2_bytes) == 64
+
+    header_obj = {
+        "__metadata__": {"schema": "misaligned-test"},
+        "prefix_u8": {"dtype": "U8", "shape": [137], "data_offsets": [0, 137]},
+        "w13_trellis_k2": {"dtype": "I16", "shape": [32], "data_offsets": [137, 137 + 64]},
+    }
+    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    header_bytes += b" " * pad
+    assert (8 + len(header_bytes)) % 8 == 0
+
+    st_path = tmp_path / "misaligned-layer-000-rank-0.safetensors"
+    st_path.write_bytes(len(header_bytes).to_bytes(8, "little") + header_bytes + prefix_bytes + k2_bytes)
+
+    real_mmap = mmap.mmap
+    created_mmaps: list[mmap.mmap] = []
+
+    def _tracking_mmap(*args, **kwargs):
+        mm = real_mmap(*args, **kwargs)
+        created_mmaps.append(mm)
+        return mm
+
+    monkeypatch.setattr(tmx_mod.mmap, "mmap", _tracking_mmap)
+
+    got, meta = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+
+    assert meta == {"schema": "misaligned-test"}
+    assert torch.equal(got["prefix_u8"], expected_prefix)
+    assert got["w13_trellis_k2"].dtype == torch.int16
+    assert got["w13_trellis_k2"].shape == (32,)
+    assert torch.equal(got["w13_trellis_k2"], expected_k2)
+    assert got["w13_trellis_k2"].untyped_storage().data_ptr() % 2 == 0
+    assert got["w13_trellis_k2"].untyped_storage().data_ptr() != got["prefix_u8"].untyped_storage().data_ptr()
+    # Every anonymous mmap (header and span) must be closed because the misaligned weight bank was cloned.
+    assert len(created_mmaps) >= 2
+    assert all(mm.closed for mm in created_mmaps)
 
 
 def test_load_ds41_trellis_experts_cuda_parity_and_tamper_detection(tmp_path):
