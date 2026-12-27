@@ -38,5 +38,6 @@ class SpeculativePreparation(DFlash2Preparation):
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
             head_activation_mode=projection_activation_mode(weights.head),
+            convolution_runtime=embedding_runtime,
             **kwargs,
         )
