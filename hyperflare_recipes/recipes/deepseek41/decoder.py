@@ -1147,6 +1147,51 @@ def _is_dma_runtime(runtime) -> bool:
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
+def _bf16_twoshot_max_bytes() -> int:
+    """Return the BF16 PCIe two-shot payload ceiling in bytes."""
+    from b12x.comm.pcie.pcie_allreduce import BF16_TWOSHOT_TP3_MAX_BYTES
+
+    return int(BF16_TWOSHOT_TP3_MAX_BYTES)
+
+
+def _should_use_dynamic_live_rows(
+    *,
+    mode: str,
+    tokens: int,
+    hidden_size: int,
+    element_size: int,
+    runtime,
+    prefill_pol,
+    use_plain_reduce: bool,
+    use_padded_dma: bool,
+    use_ffn_fused_mhc: bool,
+    has_live_counts: bool,
+) -> bool:
+    """Return whether plain prefill reductions enable live-row trimming.
+
+    Small prefill graphs (``tokens <= 128``) always trim live rows. Larger
+    non-DMA plain reductions trim live rows only when the activation payload
+    exceeds the BF16 PCIe two-shot ceiling so capacities at or below the
+    ceiling (such as 256 tokens at 2.50 MiB) preserve ``PCIeTwoShotBF16``.
+    """
+    if not (
+        mode == "prefill"
+        and use_plain_reduce
+        and not use_padded_dma
+        and not use_ffn_fused_mhc
+        and has_live_counts
+    ):
+        return False
+    if tokens <= 128:
+        return True
+    row_nbytes = int(tokens) * int(hidden_size) * int(element_size)
+    return (
+        bool(prefill_pol.chunked_live_rows_ar)
+        and not _is_dma_runtime(runtime)
+        and row_nbytes > _bf16_twoshot_max_bytes()
+    )
+
+
 def _is_roce_overlap_runtime(runtime) -> bool:
     return runtime is not None and collectives._roce(runtime) and row_shard_surfaces(runtime)
 
@@ -5390,13 +5435,17 @@ class PreparedLayer:
                     runtime, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype, device=source.device
                 )
             )
-            use_dynamic_live_rows = (
-                mode == "prefill"
-                and tokens <= 128
-                and use_plain_reduce
-                and not use_padded_dma
-                and not use_ffn_fused_mhc
-                and getattr(metadata, "live_counts", None) is not None
+            use_dynamic_live_rows = _should_use_dynamic_live_rows(
+                mode=mode,
+                tokens=tokens,
+                hidden_size=source.shape[-1],
+                element_size=source.element_size(),
+                runtime=runtime,
+                prefill_pol=prefill_pol,
+                use_plain_reduce=use_plain_reduce,
+                use_padded_dma=use_padded_dma,
+                use_ffn_fused_mhc=use_ffn_fused_mhc,
+                has_live_counts=getattr(metadata, "live_counts", None) is not None,
             )
             use_chunked_live_rows = (
                 mode == "prefill"
@@ -5406,7 +5455,7 @@ class PreparedLayer:
                 and getattr(metadata, "live_counts", None) is not None
                 and bool(prefill_pol.chunked_live_rows_ar)
             )
-            self.dynamic_live_rows = use_dynamic_live_rows
+            self.dynamic_live_rows = False
             self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
             if use_ffn_fused_mhc:
                 self.attention_reduce = None
@@ -5438,8 +5487,8 @@ class PreparedLayer:
                     name=name + ".attention_reduce",
                     has_live_rows=use_chunked_live_rows,
                 )
-                if getattr(self.attention_reduce, "dynamic_live_rows", False):
-                    self.dynamic_live_rows = True
+            if getattr(self.attention_reduce, "dynamic_live_rows", False):
+                self.dynamic_live_rows = True
             self.router_projection = UnquantizedProjection(
                 s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
             )
@@ -5643,8 +5692,8 @@ class PreparedLayer:
                     name=name + ".mlp_reduce",
                     has_live_rows=use_chunked_live_rows,
                 )
-                if getattr(self.mlp_reduce, "dynamic_live_rows", False):
-                    self.dynamic_live_rows = True
+            if getattr(self.mlp_reduce, "dynamic_live_rows", False):
+                self.dynamic_live_rows = True
             self.post = (
                 None
                 if defer_post

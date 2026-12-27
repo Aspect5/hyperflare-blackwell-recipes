@@ -1277,6 +1277,40 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             collective_tokens = config.pcie_all_reduce_tokens
         if policy is not None and policy.memory.engram_single_chunk_decode:
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
+        if (
+            policy is not None
+            and policy.decode.persistent_decode
+            and policy.decode.persistent_decode_max_tokens > 0
+            and world > 1
+        ):
+            # Persistent post-attention decode compiles to bucket-aligned token capacities
+            # and requires 3 disjoint Lamport banks inside the single-channel PCIe oneshot
+            # buffer (2 regions per bank for two-shot RS+AG at world >= 3; 1 region per
+            # bank for one-shot at world == 2). Applying this floor unconditionally when
+            # persistent_decode is enabled covers both compact_oneshot buffers and
+            # non-compact_oneshot exports whose pcie_all_reduce_tokens is below the 3-bank
+            # threshold (for example TP=4 resident at 640 < 768 tokens).
+            from hyperflare_recipes.components.persistent_decode import (
+                compile_max_tokens_bucket,
+            )
+
+            pd_max_graph_tokens = min(
+                int(policy.decode.persistent_decode_max_tokens),
+                max(
+                    int(config.decode_tokens),
+                    int(config.request_capacity * config.draft_block_size),
+                ),
+            )
+            if pd_max_graph_tokens > 0:
+                pd_regions_per_bank = 2 if world >= 3 else 1
+                pd_compile_bucket = compile_max_tokens_bucket(
+                    pd_max_graph_tokens,
+                    world,
+                )
+                collective_tokens = max(
+                    collective_tokens,
+                    3 * pd_regions_per_bank * pd_compile_bucket,
+                )
         if getattr(config, "dcp", False):
             collective_tokens = max(collective_tokens, 128)
         collective = create_all_reduce_runtime(group, device, max_tokens=collective_tokens, hidden_size=5120, ipc=ipc)
