@@ -63,6 +63,8 @@ from .wide_residual import (
 DCP_COMM_STREAM_PURPOSE = "mistral5-dcp-comm"
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
+_MIN_GROUPED_DECODE_REQUESTS = 16
+_MIN_GROUPED_DECODE_CONTEXT = 32768
 
 
 @dataclass(frozen=True)
@@ -832,18 +834,23 @@ class PreparedDSAIndexer:
         ):
             raise ValueError(f"{name}: DCP indexer requires DSAIndexerScratch allocated with context_world > 1")
 
-        # Use request-indexed page tables with request_ids on multi-query decode
-        # plans (mode == "decode" and tokens > max_seqs, such as speculative
-        # verification) so b12x selects the grouped planar-FP8 decode route
-        # under route="auto". Single-query decode plans (tokens <= max_seqs)
-        # keep token_page_table so paged_fused avoids extra grouping and merge
-        # launches without shared K; non-shared prefill plans (--packed-prefill
-        # and --mixed-prefill) pass mode="prefill" and also stay on
-        # token_page_table.
+        # Use request-indexed page tables with request_ids on large-batch,
+        # long-context multi-query decode plans (mode == "decode",
+        # max_seqs >= _MIN_GROUPED_DECODE_REQUESTS, tokens > max_seqs, and
+        # max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT) so b12x selects the
+        # grouped planar-FP8 decode route under route="auto". Because b12x pins
+        # paged_grouped whenever request_ids is supplied rather than racing it
+        # against paged_tiled or paged_fused, smaller batches (B <= 8),
+        # single-query decode (tokens <= max_seqs), short-context plans
+        # (max_kv_tokens < 32768), and non-shared prefill plans
+        # (--packed-prefill and --mixed-prefill) stay on token_page_table.
+        request_slots = int(metadata.page_table.shape[0])
         self._use_grouped_request_ids = (
             mode == "decode"
             and not metadata.shared_page_table
-            and int(metadata.page_table.shape[0]) < self.tokens
+            and request_slots >= _MIN_GROUPED_DECODE_REQUESTS
+            and request_slots < self.tokens
+            and max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT
             and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])
             and supports_fp8_request_ids(
                 caps,

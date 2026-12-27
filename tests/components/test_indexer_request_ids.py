@@ -138,6 +138,19 @@ def test_supports_fp8_request_ids_eligibility_matrix(monkeypatch) -> None:
     odd_k = torch.empty((8, 64 * 128 + 64 * 4 + 4), dtype=torch.uint8)
     assert supports_fp8_request_ids(valid_caps, query=q, cache=odd_k) is False
 
+    # Caps stubs omitting optional attributes (route, output_index_space, score_mode,
+    # cache_format, mode) must resolve defensive defaults cleanly.
+    minimal_caps = SimpleNamespace(num_q_heads=4, page_size=64, topk=2048)
+    assert supports_fp8_request_ids(minimal_caps, query=q, cache=k_cache) is True
+    bad_space_caps = SimpleNamespace(
+        num_q_heads=4, page_size=64, topk=2048, output_index_space="physical"
+    )
+    assert supports_fp8_request_ids(bad_space_caps, query=q, cache=k_cache) is False
+    bad_score_caps = SimpleNamespace(
+        num_q_heads=4, page_size=64, topk=2048, score_mode="unsupported"
+    )
+    assert supports_fp8_request_ids(bad_score_caps, query=q, cache=k_cache) is False
+
 
 def test_prepared_sparse_indexer_fails_fast_when_b12x_lacks_fp8_request_ids(monkeypatch) -> None:
     monkeypatch.setattr(indexer_mod, "_b12x_fp8_grouped_decode_predicate", lambda: None)
@@ -166,6 +179,81 @@ def test_prepared_sparse_indexer_fails_fast_when_b12x_lacks_fp8_request_ids(monk
             workspace=None,
             request_ids=torch.zeros((8,), dtype=torch.int32),
         )
+
+
+def test_prepared_sparse_indexer_validates_request_ids_and_caps_before_planning(monkeypatch) -> None:
+    monkeypatch.setattr(indexer_mod, "_b12x_fp8_grouped_decode_predicate", lambda: _reference_grouped_predicate)
+    plan_called = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal plan_called
+        plan_called = True
+        raise AssertionError("dsa_indexer.plan should not be called on invalid request_ids inputs")
+
+    monkeypatch.setattr(indexer_mod.dsa_indexer, "plan", _fail_if_called)
+    monkeypatch.setattr(indexer_mod.dsa_indexer, "invocation_from_tensors", _fail_if_called)
+
+    valid_caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=4,
+        max_q_rows=8,
+        max_page_table_width=16,
+        topk=512,
+        mode="decode",
+        page_size=64,
+        cache_format="fp8",
+    )
+    query = torch.empty((8, 4, 128), dtype=torch.float8_e4m3fn)
+    weights = torch.empty((8, 4), dtype=torch.float32)
+    cache = torch.empty((4, 64 * 128 + 64 * 4), dtype=torch.uint8)
+    page_table = torch.zeros((2, 16), dtype=torch.int32)
+    lengths = torch.zeros((8,), dtype=torch.int32)
+    output = torch.empty((8, 512), dtype=torch.int32)
+    valid_req_ids = torch.zeros((8,), dtype=torch.int32)
+
+    # Non-2D page_table rejected.
+    with pytest.raises(ValueError, match="non-empty 2D page_table"):
+        PreparedSparseIndexer(
+            query, weights, cache, torch.zeros((16,), dtype=torch.int32), lengths, None, output,
+            caps=valid_caps, session=SimpleNamespace(), name="bad_pt", workspace=None, request_ids=valid_req_ids,
+        )
+
+    # Non-1D, wrong-length, wrong-dtype, and non-contiguous request_ids rejected.
+    bad_req_ids_cases = (
+        torch.zeros((2, 4), dtype=torch.int32),
+        torch.zeros((4,), dtype=torch.int32),
+        torch.zeros((8,), dtype=torch.int64),
+        torch.zeros((16,), dtype=torch.int32)[::2],
+    )
+    for bad_req_ids in bad_req_ids_cases:
+        with pytest.raises(ValueError, match="contiguous int32"):
+            PreparedSparseIndexer(
+                query, weights, cache, page_table, lengths, None, output,
+                caps=valid_caps, session=SimpleNamespace(), name="bad_rid", workspace=None, request_ids=bad_req_ids,
+            )
+
+    # Broadcast shared page_table (stride(0) == 0) rejected on FP8 request_ids.
+    shared_pt = torch.zeros((1, 16), dtype=torch.int32).expand(8, 16)
+    with pytest.raises(ValueError, match="eligible FP8 grouped decode plan"):
+        PreparedSparseIndexer(
+            query, weights, cache, shared_pt, lengths, None, output,
+            caps=valid_caps, session=SimpleNamespace(), name="shared_pt", workspace=None, request_ids=valid_req_ids,
+        )
+
+    # Ineligible FP8 caps (prefill, >14 heads, physical index space, pinned route) rejected.
+    for bad_caps in (
+        dsa_indexer.Caps(device="cpu", num_q_heads=4, max_q_rows=8, max_page_table_width=16, topk=512, mode="prefill", page_size=64, cache_format="fp8"),
+        dsa_indexer.Caps(device="cpu", num_q_heads=32, max_q_rows=8, max_page_table_width=16, topk=512, mode="decode", page_size=64, cache_format="fp8"),
+        dsa_indexer.Caps(device="cpu", num_q_heads=4, max_q_rows=8, max_page_table_width=16, topk=512, mode="decode", page_size=64, output_index_space="physical", cache_format="fp8"),
+        dsa_indexer.Caps(device="cpu", num_q_heads=4, max_q_rows=8, max_page_table_width=16, topk=512, mode="decode", page_size=64, route="paged_fused", cache_format="fp8"),
+    ):
+        with pytest.raises(ValueError, match="eligible FP8 grouped decode plan"):
+            PreparedSparseIndexer(
+                query, weights, cache, page_table, lengths, None, output,
+                caps=bad_caps, session=SimpleNamespace(), name="bad_caps", workspace=None, request_ids=valid_req_ids,
+            )
+
+    assert plan_called is False
 
 
 def test_prepared_sparse_indexer_request_ids_forwarding_and_functional_contract(monkeypatch) -> None:
@@ -442,64 +530,104 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     index_k_cache = torch.empty((4, 64 * 128 + 64 * 4), dtype=torch.uint8)
     session = SimpleNamespace()
 
-    def _build(tokens: int, max_seqs: int, *, mode: str, shared: bool, supported: bool, name: str):
+    def _build(
+        tokens: int,
+        max_seqs: int,
+        *,
+        mode: str,
+        shared: bool,
+        supported: bool,
+        name: str,
+        max_pages: int = 512,
+    ):
         monkeypatch.setattr(mistral5_attn, "supports_fp8_request_ids", lambda *a, **kw: supported)
         source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
         scratch = DSAIndexerScratch.allocate(tokens, hidden, dsa_cfg, "cpu")
-        meta = SparseMQAMetadata.allocate(tokens, max_seqs, 16, "cpu", shared_page_table=shared)
+        meta = SparseMQAMetadata.allocate(tokens, max_seqs, max_pages, "cpu", shared_page_table=shared)
         op = PreparedDSAIndexer(
             weights, dsa_cfg, source, scratch, index_k_cache, meta,
             mode=mode, session=session, name=name, workspace=None,
         )
         return op, meta, source
 
-    # 1. Multi-query speculative verify (tokens=8 > max_seqs=2): activates grouped request_ids.
-    op_verify, meta_verify, src_verify = _build(8, 2, mode="decode", shared=False, supported=True, name="verify")
+    # 1. Small/mid-batch multi-query verify (B < 16): stays on token_page_table with request_ids=None.
+    for small_b, small_tokens in ((1, 8), (2, 8), (4, 16), (6, 24), (8, 32)):
+        op_small, meta_small, src_small = _build(
+            small_tokens, small_b, mode="decode", shared=False, supported=True, name=f"verify_b{small_b}"
+        )
+        assert op_small._use_grouped_request_ids is False
+        assert calls[-1]["page_table"] is meta_small.token_page_table
+        assert calls[-1]["request_ids"] is None
+        op_small.functional(session=session)
+        op_small(src_small)
+        assert functional_calls[-1]["page_table"] is meta_small.token_page_table
+        assert functional_calls[-1]["request_ids"] is None
+
+    # 1b. Short-context B=16 plan (max_pages=256 -> 16384 < 32768): stays on token_page_table.
+    op_short_ctx, meta_short_ctx, _ = _build(
+        32, 16, mode="decode", shared=False, supported=True, name="verify_b16_short_ctx", max_pages=256
+    )
+    assert op_short_ctx._use_grouped_request_ids is False
+    assert calls[-1]["page_table"] is meta_short_ctx.token_page_table
+    assert calls[-1]["request_ids"] is None
+
+    # 1c. Large-batch long-context multi-query verify (B >= 16, tokens > B, max_kv_tokens >= 32768):
+    # activates grouped request_ids.
+    op_verify, meta_verify, src_verify = _build(
+        32, 16, mode="decode", shared=False, supported=True, name="verify_b16", max_pages=512
+    )
     assert op_verify._use_grouped_request_ids is True
     assert calls[-1]["page_table"] is meta_verify.page_table
     assert calls[-1]["request_ids"] is meta_verify.request_ids
 
+    op_verify_b32, meta_verify_b32, _ = _build(
+        64, 32, mode="decode", shared=False, supported=True, name="verify_b32", max_pages=512
+    )
+    assert op_verify_b32._use_grouped_request_ids is True
+    assert calls[-1]["page_table"] is meta_verify_b32.page_table
+    assert calls[-1]["request_ids"] is meta_verify_b32.request_ids
+
     # Functional override metadata must also forward meta2.page_table and meta2.request_ids.
     op_verify.functional(session=session)
-    meta_verify_2 = SparseMQAMetadata.allocate(8, 2, 16, "cpu", shared_page_table=False)
+    meta_verify_2 = SparseMQAMetadata.allocate(32, 16, 512, "cpu", shared_page_table=False)
     op_verify(src_verify, metadata=meta_verify_2)
     assert functional_calls[-1]["page_table"] is meta_verify_2.page_table
     assert functional_calls[-1]["request_ids"] is meta_verify_2.request_ids
 
     # Incompatible metadata overrides on a grouped PreparedDSAIndexer must raise before dispatching.
     calls_before_reject = len(functional_calls)
-    meta_shared_bad = SparseMQAMetadata.allocate(8, 1, 16, "cpu", shared_page_table=True)
+    meta_shared_bad = SparseMQAMetadata.allocate(32, 1, 512, "cpu", shared_page_table=True)
     with pytest.raises(ValueError, match="unshared page_table"):
         op_verify(src_verify, metadata=meta_shared_bad)
-    meta_width_bad = SparseMQAMetadata.allocate(8, 2, 32, "cpu", shared_page_table=False)
-    with pytest.raises(ValueError, match=r"shape \(2, 16\)"):
+    meta_width_bad = SparseMQAMetadata.allocate(32, 16, 1024, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match=r"shape \(16, 512\)"):
         op_verify(src_verify, metadata=meta_width_bad)
-    meta_rows_bad = SparseMQAMetadata.allocate(8, 8, 16, "cpu", shared_page_table=False)
-    with pytest.raises(ValueError, match=r"page_table=\(8, 16\)"):
+    meta_rows_bad = SparseMQAMetadata.allocate(32, 8, 512, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match=r"page_table=\(8, 512\)"):
         op_verify(src_verify, metadata=meta_rows_bad)
-    meta_req_ids_bad = SparseMQAMetadata.allocate(8, 2, 16, "cpu", shared_page_table=False)
+    meta_req_ids_bad = SparseMQAMetadata.allocate(32, 16, 512, "cpu", shared_page_table=False)
     meta_req_ids_bad = SimpleNamespace(
         shared_page_table=False,
         page_table=meta_req_ids_bad.page_table,
         token_page_table=meta_req_ids_bad.token_page_table,
-        request_ids=torch.zeros((4,), dtype=torch.int32),
+        request_ids=torch.zeros((16,), dtype=torch.int32),
         positions=meta_req_ids_bad.positions,
         slots=meta_req_ids_bad.slots,
         cache_lengths=meta_req_ids_bad.cache_lengths,
         active_width=meta_req_ids_bad.active_width,
     )
-    with pytest.raises(ValueError, match=r"request_ids=\(4,\)"):
+    with pytest.raises(ValueError, match=r"request_ids=\(16,\)"):
         op_verify(src_verify, metadata=meta_req_ids_bad)
     assert len(functional_calls) == calls_before_reject
 
-    # 2. Single-query decode (tokens=4 == max_seqs=4): stays on token_page_table (no W=1 regression).
-    op_dec, meta_dec, _ = _build(4, 4, mode="decode", shared=False, supported=True, name="decode")
+    # 2. Single-query decode (tokens=16 == max_seqs=16): stays on token_page_table (no W=1 regression).
+    op_dec, meta_dec, _ = _build(16, 16, mode="decode", shared=False, supported=True, name="decode")
     assert op_dec._use_grouped_request_ids is False
     assert calls[-1]["page_table"] is meta_dec.token_page_table
     assert calls[-1]["request_ids"] is None
 
     # 3. Prefill (shared_page_table=True): stays on token_page_table without request_ids.
-    op_pre, meta_pre, _ = _build(8, 1, mode="prefill", shared=True, supported=True, name="prefill")
+    op_pre, meta_pre, _ = _build(32, 1, mode="prefill", shared=True, supported=True, name="prefill")
     assert op_pre._use_grouped_request_ids is False
     assert calls[-1]["page_table"] is meta_pre.token_page_table
     assert calls[-1]["request_ids"] is None
@@ -507,7 +635,7 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     # 3b. Non-shared prefill (packed/mixed prefill: mode="prefill", shared=False, tokens > max_seqs):
     # stays on token_page_table without request_ids in both bound and functional modes.
     op_packed, meta_packed, src_packed = _build(
-        16, 4, mode="prefill", shared=False, supported=True, name="packed_prefill"
+        64, 16, mode="prefill", shared=False, supported=True, name="packed_prefill"
     )
     assert op_packed._use_grouped_request_ids is False
     assert calls[-1]["page_table"] is meta_packed.token_page_table
@@ -517,8 +645,8 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     assert functional_calls[-1]["page_table"] is meta_packed.token_page_table
     assert functional_calls[-1]["request_ids"] is None
 
-    # 4. Multi-query verify when b12x lacks grouped support (pre-#610 or ineligible caps): clean fallback.
-    op_fallback, meta_fallback, src_fb = _build(8, 2, mode="decode", shared=False, supported=False, name="fallback")
+    # 4. Large-batch multi-query verify when b12x lacks grouped support: clean fallback.
+    op_fallback, meta_fallback, src_fb = _build(32, 16, mode="decode", shared=False, supported=False, name="fallback")
     assert op_fallback._use_grouped_request_ids is False
     assert calls[-1]["page_table"] is meta_fallback.token_page_table
     assert calls[-1]["request_ids"] is None
@@ -646,8 +774,9 @@ def test_mistral5_prepared_dsa_indexer_grouped_dcp_contract(monkeypatch) -> None
     monkeypatch.setattr(mistral5_attn, "supports_fp8_request_ids", lambda *a, **kw: True)
 
     hidden = 128
-    tokens = 8
-    max_seqs = 2
+    tokens = 32
+    max_seqs = 16
+    max_pages = 512
     world = 2
     dsa_cfg = DSAConfig(
         topk=512,
@@ -680,7 +809,7 @@ def test_mistral5_prepared_dsa_indexer_grouped_dcp_contract(monkeypatch) -> None
     )
     session = SimpleNamespace()
     source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
-    meta = SparseMQAMetadata.allocate(tokens, max_seqs, 16, "cpu", shared_page_table=False)
+    meta = SparseMQAMetadata.allocate(tokens, max_seqs, max_pages, "cpu", shared_page_table=False)
 
     # Missing DCP scratch buffers must fail closed.
     scratch_no_dcp = DSAIndexerScratch.allocate(tokens, hidden, dsa_cfg, "cpu", context_world=1)
@@ -712,7 +841,7 @@ def test_mistral5_prepared_dsa_indexer_grouped_dcp_contract(monkeypatch) -> None
 
     # Functional DCP grouped decode forwards override page_table + request_ids and unpacks (local_selected, local_scores).
     op.functional(session=session)
-    meta2 = SparseMQAMetadata.allocate(tokens, max_seqs, 16, "cpu", shared_page_table=False)
+    meta2 = SparseMQAMetadata.allocate(tokens, max_seqs, max_pages, "cpu", shared_page_table=False)
     func_out = op(source, metadata=meta2)
     assert functional_runs[-1]["page_table"] is meta2.page_table
     assert functional_runs[-1]["request_ids"] is meta2.request_ids
@@ -726,8 +855,8 @@ def test_mistral5_prepared_dsa_indexer_grouped_dcp_contract(monkeypatch) -> None
     # Mismatched row-count override on functional DCP grouped indexer fails before selection or gather.
     runs_before = len(functional_runs)
     gathers_before = len(gather_calls)
-    meta_bad = SparseMQAMetadata.allocate(tokens, max_seqs + 1, 16, "cpu", shared_page_table=False)
-    with pytest.raises(ValueError, match=r"page_table=\(3, 16\)"):
+    meta_bad = SparseMQAMetadata.allocate(tokens, max_seqs + 1, max_pages, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match=r"page_table=\(17, 512\)"):
         op(source, metadata=meta_bad)
     assert len(functional_runs) == runs_before
     assert len(gather_calls) == gathers_before

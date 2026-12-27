@@ -464,9 +464,10 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
     device = torch.device("cuda:0")
     torch.manual_seed(610557)
     dim, heads, head_dim, topk = 512, 4, 128, 2048
-    requests, width, max_pages = 2, 4, 40
+    requests, width, max_pages = 16, 2, 512
+    active_pages = 48
     tokens = requests * width
-    pool_pages = requests * max_pages
+    pool_pages = requests * active_pages
 
     probe_caps = dsa_indexer.Caps(
         device=device,
@@ -511,16 +512,19 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
     cache_ref = base_cache.clone()
 
     source = (torch.randn((tokens, dim), dtype=torch.bfloat16, device=device) * 0.3).contiguous()
-    source_dec = source[:4].contiguous()
+    source_dec = source[:16].contiguous()
+    source_small = source[:16].contiguous()
 
     meta_grp = SparseMQAMetadata.allocate(tokens, requests, max_pages, device, shared_page_table=False)
     meta_ref = SparseMQAMetadata.allocate(tokens, requests, max_pages, device, shared_page_table=False)
-    meta_dec = SparseMQAMetadata.allocate(4, 4, max_pages, device, shared_page_table=False)
+    meta_dec = SparseMQAMetadata.allocate(16, 16, max_pages, device, shared_page_table=False)
+    meta_small = SparseMQAMetadata.allocate(16, 4, max_pages, device, shared_page_table=False)
     meta_pre = SparseMQAMetadata.allocate(tokens, 1, max_pages, device, shared_page_table=True)
 
     scratch_grp = DSAIndexerScratch.allocate(tokens, dim, dsa_cfg, device)
     scratch_ref = DSAIndexerScratch.allocate(tokens, dim, dsa_cfg, device)
-    scratch_dec = DSAIndexerScratch.allocate(4, dim, dsa_cfg, device)
+    scratch_dec = DSAIndexerScratch.allocate(16, dim, dsa_cfg, device)
+    scratch_small = DSAIndexerScratch.allocate(16, dim, dsa_cfg, device)
     scratch_pre = DSAIndexerScratch.allocate(tokens, dim, dsa_cfg, device)
 
     obs_grp = torch.empty((tokens, topk), dtype=torch.int32, device=device)
@@ -545,6 +549,10 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
                 weights, dsa_cfg, source_dec, scratch_dec, cache_grp, meta_dec,
                 mode="decode", session=session, name="decode_w1", workspace=arena,
             )
+            idx_small = PreparedDSAIndexer(
+                weights, dsa_cfg, source_small, scratch_small, cache_grp, meta_small,
+                mode="decode", session=session, name="verify_small_b4", workspace=arena,
+            )
             idx_pre = PreparedDSAIndexer(
                 weights, dsa_cfg, source, scratch_pre, cache_grp, meta_pre,
                 mode="prefill", session=session, name="prefill", workspace=arena,
@@ -559,6 +567,7 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
 
             assert idx_grp._use_grouped_request_ids is True
             assert idx_dec._use_grouped_request_ids is False
+            assert idx_small._use_grouped_request_ids is False
             assert idx_pre._use_grouped_request_ids is False
             assert idx_ref._use_grouped_request_ids is False
 
@@ -571,15 +580,31 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
             if not functional:
                 assert idx_grp.selection.binding.runtime.route == "paged_grouped"
                 assert idx_dec.selection.binding.runtime.route != "paged_grouped"
+                assert idx_small.selection.binding.runtime.route != "paged_grouped"
                 assert idx_ref.selection.binding.runtime.route != "paged_grouped"
 
-            # Populate distinct shuffled page tables for 2 requests:
-            # Request 0: 4 verify tokens at positions 2300..2303 (> topk=2048).
-            # Request 1: 3 verify tokens at positions 124..126 (< topk) + 1 inactive row (slot=-1, len=0).
-            perm = torch.randperm(pool_pages, dtype=torch.int32, device=device).view(requests, max_pages)
-            rids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device)
-            positions = torch.tensor([2300, 2301, 2302, 2303, 124, 125, 126, -1], dtype=torch.int64, device=device)
-            lens = torch.tensor([2301, 2302, 2303, 2304, 125, 126, 127, 0], dtype=torch.int32, device=device)
+            # Populate distinct shuffled active page tables for 16 requests (width=2):
+            # Requests 0..7 (rows 0..15): 2 verify tokens at positions 2998..2999 (> topk=2048).
+            # Requests 8..14 (rows 16..29): 2 verify tokens at positions 124..125 (< topk).
+            # Request 15 (rows 30..31): 1 verify token at position 124 + 1 inactive row (slot=-1, len=0).
+            active_perm = torch.randperm(pool_pages, dtype=torch.int32, device=device).view(requests, active_pages)
+            perm = torch.zeros((requests, max_pages), dtype=torch.int32, device=device)
+            perm[:, :active_pages].copy_(active_perm)
+            rids = torch.arange(requests, dtype=torch.int32, device=device).repeat_interleave(width)
+            pos_list = []
+            len_list = []
+            for req in range(requests):
+                if req < 8:
+                    pos_list.extend([2998, 2999])
+                    len_list.extend([2999, 3000])
+                elif req < 15:
+                    pos_list.extend([124, 125])
+                    len_list.extend([125, 126])
+                else:
+                    pos_list.extend([124, -1])
+                    len_list.extend([125, 0])
+            positions = torch.tensor(pos_list, dtype=torch.int64, device=device)
+            lens = torch.tensor(len_list, dtype=torch.int32, device=device)
             page_cols = (positions.clamp_min(0) // 64).long()
             phys_pages = perm[rids.long(), page_cols].to(torch.int64)
             slots = torch.where(positions >= 0, phys_pages * 64 + (positions % 64), torch.full_like(positions, -1))
@@ -630,22 +655,48 @@ def test_mistral5_prepared_dsa_indexer_grouped_verify_cuda_graph_parity(function
 
             # Written index-K cache pages must be identical.
             assert torch.equal(cache_grp, cache_ref)
-            # Inactive row 7 must be all -1.
-            assert (obs_grp[7] == -1).all()
-            assert (obs_ref[7] == -1).all()
-            # Short request 1 rows (4..6) must contain the exact prefix [0..len-1].
-            for r in (4, 5, 6):
+            # Inactive row 31 must be all -1.
+            assert (obs_grp[31] == -1).all()
+            assert (obs_ref[31] == -1).all()
+            # Short request rows (16..30) must contain the exact prefix [0..len-1].
+            for r in range(16, 31):
                 valid_g = obs_grp[r][obs_grp[r] >= 0].sort().values
                 valid_r = obs_ref[r][obs_ref[r] >= 0].sort().values
                 assert torch.equal(valid_g, valid_r)
                 assert int(valid_g.numel()) == int(lens[r].item())
-            # Long request 0 rows (0..3, >topk=2048): exact top-2048 index set parity (recall >= 0.999).
-            for r in (0, 1, 2, 3):
+            # Long request rows (0..15, >topk=2048): verify exact top-2048 index set parity against
+            # independent FP32 reference scores so any mismatch is strictly a cutoff tie (within 1e-4).
+            q_normed = torch.nn.functional.layer_norm(
+                source.float(), (dim,), weights.q_input_norm_weight.float(), weights.q_input_norm_bias.float(), dsa_cfg.norm_eps
+            ).to(torch.bfloat16)
+            q_raw = (q_normed @ weights.wq_b.t()).view(tokens, heads, head_dim).float()
+            kw_raw = (source @ weights.wk_weights_proj.t()).float()
+            raw_w = kw_raw[:, head_dim:]
+            amax = q_raw.abs().amax(dim=-1).clamp_min(1e-10)
+            scale_u32 = (amax / 448.0).view(torch.int32)
+            scale = ((scale_u32 + 0x7FFFFF) & 0x7F800000).view(torch.float32)
+            q_fp8_ref = (q_raw / scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+            w_ref = raw_w * scale * ((heads ** -0.5) * (head_dim ** -0.5))
+            for r in range(16):
                 set_g = set(obs_grp[r].cpu().tolist())
                 set_r = set(obs_ref[r].cpu().tolist())
                 assert -1 not in set_g and len(set_g) == topk
-                recall = len(set_g & set_r) / topk
-                assert recall >= 0.999, f"row {r} grouped vs ungrouped top-{topk} recall={recall:.4f}"
+                assert -1 not in set_r and len(set_r) == topk
+                diff = set_g ^ set_r
+                if diff:
+                    length = int(lens[r].item())
+                    pages = meta_grp.token_page_table[r, : (length + 63) // 64].long()
+                    k_raw = cache_grp[pages]
+                    k_fp8 = k_raw[:, : 64 * 128].view(torch.float8_e4m3fn).reshape(-1, 128).float()[:length]
+                    k_sc = k_raw[:, 64 * 128 :].view(torch.float32).reshape(-1)[:length]
+                    scores_r = (w_ref[r, :, None] * torch.relu(q_fp8_ref[r] @ (k_fp8 * k_sc[:, None]).t())).sum(dim=0)
+                    cutoff = float(scores_r.sort(descending=True).values[topk - 1].item())
+                    tol = 1e-4 + 1e-4 * abs(cutoff)
+                    for idx in diff:
+                        val = float(scores_r[idx].item())
+                        assert abs(val - cutoff) <= tol, (
+                            f"row {r} non-tie top-{topk} mismatch at idx={idx}: score={val:.6g}, cutoff={cutoff:.6g}"
+                        )
     finally:
         g_grp.reset()
         g_ref.reset()

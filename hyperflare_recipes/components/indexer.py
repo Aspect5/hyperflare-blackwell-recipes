@@ -83,12 +83,15 @@ def supports_fp8_request_ids(
     predicate = _b12x_fp8_grouped_decode_predicate()
     if predicate is None:
         return False
+    route = getattr(caps, "route", "auto")
+    output_index_space = getattr(caps, "output_index_space", "logical")
+    score_mode = getattr(caps, "score_mode", "dsa")
     if (
         getattr(caps, "cache_format", "fp8") != "fp8"
-        or caps.mode != "decode"
+        or getattr(caps, "mode", "decode") != "decode"
         or shared_page_table
-        or caps.route not in ("auto", "paged_grouped")
-        or caps.output_index_space == "physical"
+        or route not in ("auto", "paged_grouped")
+        or output_index_space != "logical"
     ):
         return False
     k_stride = None if cache is None else int(cache.stride(0))
@@ -101,7 +104,7 @@ def supports_fp8_request_ids(
             page_size=int(caps.page_size),
             topk=int(caps.topk),
             has_request_ids=True,
-            score_mode=str(caps.score_mode),
+            score_mode=str(score_mode),
             output_physical_slots=False,
             k_cache_row_stride=k_stride,
             k_cache_alignment=k_align,
@@ -140,14 +143,31 @@ class PreparedSparseIndexer:
 
     def __init__(self, query, weights, cache, page_table, lengths, active_width, output, *,
                  caps, session, name, workspace, scores=None, request_ids=None):
-        if (
-            request_ids is not None
-            and getattr(caps, "cache_format", "fp8") == "fp8"
-            and _b12x_fp8_grouped_decode_predicate() is None
-        ):
-            raise RuntimeError(
-                "PreparedSparseIndexer with request_ids requires b12x grouped planar-FP8 decode support"
-            )
+        if request_ids is not None:
+            is_fp8 = getattr(caps, "cache_format", "fp8") == "fp8"
+            if is_fp8 and _b12x_fp8_grouped_decode_predicate() is None:
+                raise RuntimeError(
+                    "PreparedSparseIndexer with request_ids requires b12x grouped planar-FP8 decode support"
+                )
+            if page_table.ndim != 2 or page_table.shape[0] < 1:
+                raise ValueError("request_ids requires a non-empty 2D page_table")
+            if (
+                request_ids.ndim != 1
+                or request_ids.shape[0] != query.shape[0]
+                or request_ids.dtype != torch.int32
+                or request_ids.device != query.device
+                or not request_ids.is_contiguous()
+            ):
+                raise ValueError("request_ids must be contiguous int32 [rows] on the query device")
+            if is_fp8 and not supports_fp8_request_ids(
+                caps,
+                query=query,
+                cache=cache,
+                shared_page_table=page_table.stride(0) == 0,
+            ):
+                raise ValueError(
+                    "PreparedSparseIndexer with request_ids requires an eligible FP8 grouped decode plan"
+                )
         self.inputs = {"q_fp8": query, "query_weights": weights, "index_k_cache": cache,
             "page_table": page_table, "cache_lengths": lengths, "active_width": active_width,
             "output_indices": output, "output_scores": scores}
