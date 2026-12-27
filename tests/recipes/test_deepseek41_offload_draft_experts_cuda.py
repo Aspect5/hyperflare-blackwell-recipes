@@ -126,7 +126,6 @@ def _check_invocation_discriminator(mapped, reference, rows):
         )
         assert mapped_op.plan.invocation.get("host_mapped_weights") is True
         assert "host_mapped_weights" not in resident_op.plan.invocation
-        arena.release_preparation()
 
 
 def _check_replay(mapped, reference, rows):
