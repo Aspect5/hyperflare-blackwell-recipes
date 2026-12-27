@@ -475,11 +475,15 @@ def test_checkpoint_output_replay(checkpoint_output, rows, monkeypatch):
     source = torch.randn((rows, original.groups * 8, 512), device=device, dtype=torch.bfloat16, generator=gen)
     positions = torch.arange(rows, device=device).flip(0)
     angles = torch.randn((rows, 64), device=device, dtype=torch.float32, generator=gen)
-    override = WoProjectionConfig(backend="a16_tc_gemv", decode_tile_n=16, wo_a_split_k=2,
-                                  wo_b_split_k=2, wo_a_warps=8, wo_b_warps=8)
-    plan = wo_projection.plan
-    monkeypatch.setattr(wo_projection, "plan", lambda caps, *, invocation: plan(
-        caps, invocation=invocation, override=override))
+    # b12x supports inverse-RoPE A16 TC-GEMV through 32 rows. Wider
+    # batches exercise operand restoration and the dense MXFP8 plan.
+    direct = rows <= 32
+    if direct:
+        override = WoProjectionConfig(backend="a16_tc_gemv", decode_tile_n=16, wo_a_split_k=2,
+                                      wo_b_split_k=2, wo_a_warps=8, wo_b_warps=8)
+        plan = wo_projection.plan
+        monkeypatch.setattr(wo_projection, "plan", lambda caps, *, invocation: plan(
+            caps, invocation=invocation, override=override))
     with RecordedPreparationSession(device=device, checkpoint="packed-output", workload_schema="split",
                                     numerical_policy="mxfp8", compile_workers=2) as session:
         examples = {}
@@ -497,7 +501,7 @@ def test_checkpoint_output_replay(checkpoint_output, rows, monkeypatch):
             ops.append(op.functional(session=session))
             outputs.append(out)
         session.tune()
-        assert all(op.packed_bf16 for op in ops[1:])
+        assert all(op.packed_output and op.packed_bf16 == direct for op in ops[1:])
 
         def forward():
             for op, out in zip(ops, outputs, strict=True):
@@ -572,10 +576,16 @@ def test_checkpoint_shared_replay(checkpoint_shared, rows, mode, monkeypatch):
     gen = torch.Generator(device=device).manual_seed(490)
     source = torch.randn((rows, 5120), device=device, dtype=torch.bfloat16, generator=gen)
     if mode == "a16":
-        cfg = BlockscaledConfig(mode=mode, a16_backend="tc_gemv", tile_n=16, tile_k=64,
-                                split_k=4, mma_warps=4, tc_gemv_dsmem=False)
         plan = blockscaled.plan
-        monkeypatch.setattr(blockscaled, "plan", lambda query, **kw: plan(query, **{**kw, "override": cfg}))
+
+        def a16_plan(query, **kw):
+            # Split whole K64 tiles. TP2 gives the down projection 18 tiles.
+            split_k = 4 if query.in_features % 256 == 0 else 2
+            cfg = BlockscaledConfig(mode=mode, a16_backend="tc_gemv", tile_n=16, tile_k=64,
+                                    split_k=split_k, mma_warps=4, tc_gemv_dsmem=False)
+            return plan(query, **{**kw, "override": cfg})
+
+        monkeypatch.setattr(blockscaled, "plan", a16_plan)
     arena = ScratchArena(device)
     with RecordedPreparationSession(device=device, checkpoint="shared-up", workload_schema="overlap",
                                     numerical_policy="mxfp8", compile_workers=2) as session:

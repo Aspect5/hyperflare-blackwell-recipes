@@ -100,6 +100,7 @@ def _assert_bf16_parity(actual, expected):
 
 
 def _check_replay(mapped, reference, rows):
+    from b12x.moe import fused_moe
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
 
@@ -120,6 +121,8 @@ def _check_replay(mapped, reference, rows):
             PreparedRoutedExperts(
                 source, weights, ids, scores, torch.empty_like(source),
                 session=session, name=name, workspace=arena,
+                # The replay check requires a fixed reduction order on both placements.
+                routing=fused_moe.RoutingSpec(deterministic_output=True),
             ).functional(session=session)
             for name, weights in (("mapped", mapped), ("resident", reference))
         ]

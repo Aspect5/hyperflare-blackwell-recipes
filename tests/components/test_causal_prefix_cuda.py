@@ -5,6 +5,7 @@
 
 """Prepared GPU prefix allocation must match the scalar frontier oracle exactly."""
 
+import inspect
 import os
 import random
 
@@ -95,7 +96,8 @@ def test_signed_zero_frontier_order_and_fp64_underflow_survival():
             submitted.tolist(), submitted.tolist(), limits.tolist(), budget, 3)
 
 
-def test_compiler_access_analysis_preserves_read_only_prefix_inputs():
+@pytest.mark.parametrize("latency", [None, False, True])
+def test_compiler_access_analysis_preserves_read_only_prefix_inputs(latency):
     from torch._higher_order_ops.triton_kernel_wrap import identify_accessed_tensors
     from hyperflare_recipes.components.causal_prefix import _allocate
 
@@ -108,7 +110,18 @@ def test_compiler_access_analysis_preserves_read_only_prefix_inputs():
     valid = torch.empty_like(submitted)
     operation = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid, limits,
         lengths, valid, token_capacity=6, request_capacity=4)
-    arguments = dict(zip(_allocate.arg_names, operation.args, strict=True))
+    adaptive = ()
+    outputs = {"Lengths", "Valid"}
+    if latency is not None:
+        history = torch.zeros(9 * 9, device="cuda", dtype=torch.float64)
+        costs = torch.ones_like(confidence)
+        expected = torch.empty(4, device="cuda", dtype=torch.float64)
+        adaptive = (history, costs, expected, latency)
+        outputs.add("Expected")
+    # The unpriced call omits the optional adaptive inputs.
+    call = inspect.signature(_allocate.fn).bind(*operation.args, *adaptive)
+    call.apply_defaults()
+    arguments = dict(call.arguments)
     arguments.update(num_warps=4, enable_fp_fusion=False)
     accesses = identify_accessed_tensors(_allocate, arguments, {})
-    assert {dependency.name for dependency in accesses.read_writes.writes} == {"Lengths", "Valid"}
+    assert {dependency.name for dependency in accesses.read_writes.writes} == outputs
