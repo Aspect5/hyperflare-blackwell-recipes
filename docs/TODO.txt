@@ -133,12 +133,14 @@
 [ ] Complete exported-core ignition export and flare run decode parity and
     throughput A/B qualification for GLM-5.3-Flash fused MTP draft input mask
     and paired RMSNorm (hyperflare_recipes/recipes/glm53/mtp.py,
-    _draft_input_norm), plus SM121 (12, 1) evaluation. Single-GPU SM120
-    operator parity (32/32 bit-exact, 0 ULP) and CUDA-graph microbenchmarks
-    (2.46x to 3.71x) are verified; deferred pending dedicated multi-GPU TP4
-    GLM-5.3 export and serving qualification. Close when exported-core flare
-    run confirms parity and no decode regression on SM120 TP4 (and SM121 is
-    either qualified and enabled or explicitly left unfused).
+    _draft_input_norm) on SM120 and SM121. Single-GPU operator parity (32/32
+    bit-exact, 0 ULP on SM120; 64/64 bit-exact eager and torch.compile plus
+    12/12 aot_forward CUDA-graph replay parity on GB10 SM121) and CUDA-graph
+    microbenchmarks (2.46x to 3.71x on SM120; 50.2% to 56.3% warm and 50.4%
+    to 65.0% cold-DRAM latency reduction across rows 1 to 8 on GB10 SM121)
+    are verified; deferred pending dedicated multi-GPU exported-core GLM-5.3
+    export and serving qualification. Close when exported-core flare run
+    confirms parity and no decode regression on SM120 TP4 and SM121.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range

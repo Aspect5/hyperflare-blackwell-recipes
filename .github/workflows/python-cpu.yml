@@ -282,6 +282,7 @@ jobs:
             tests/recipes/test_muse_glimmer_steering.py \
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
+            tests/recipes/test_glm53_draft_norm.py \
             tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_glm54_dcp4.py \
             tests/recipes/test_ling33_recipe.py \
