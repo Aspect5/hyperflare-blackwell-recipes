@@ -270,7 +270,9 @@ def _sm12x_block_fp8_moe_op(
         workspace13=workspace13,
         workspace2=workspace2,
     )
-    q1.zero_()
+    # FC1 writes every routed row (< m_boundary) in q1 and FC2 predicates scatter
+    # on local < m_valid, so unwritten q1 tail rows never contribute to output.
+    # sf1 and output still require zeroing for padded scale columns and atomic scatter.
     sf1.zero_()
     cute_dsl_sm12x_fc1_act_q1_fp8(
         a_q,
