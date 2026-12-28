@@ -22,6 +22,7 @@ from .qk_norm_rope import (
     can_muse_glimmer_qk_norm_rope,
     muse_glimmer_qk_norm_rope_kv_scatter,
     muse_glimmer_qk_norm_rope_qkv,
+    muse_glimmer_qk_norm_rope_window_scatter,
 )
 
 
@@ -256,22 +257,29 @@ class PreparedAttention(torch.nn.Module):
             key, value, pages_example = key_cache, value_cache, metadata.page_table
         self.scatter_key_cache = None
         self.scatter_value_cache = None
+        self.scatter_backing = None
+        self.scatter_k_offset = 0
+        self.scatter_v_offset = 0
         self.writer = None
-        if geometry.window < 0 or mode == "decode":
+        if geometry.window < 0:
             self.scatter_key_cache = key
             self.scatter_value_cache = value
-            if not self._use_fused_qk_norm_rope:
-                self.writer = PreparedPagedKVWriter(
-                    scratch.key,
-                    scratch.value,
-                    key,
-                    value,
-                    slots_example,
-                    k_scale=self.k_scale,
-                    v_scale=self.v_scale,
-                    session=session,
-                    name=name + ".cache_write",
-                ).functional()
+        elif mode == "decode":
+            self.scatter_backing = pool.reserved_backing.view(pool.kv_dtype)
+            self.scatter_k_offset = pool.layout.region(f"layer{layer}.key").offset // pool.kv_dtype.itemsize
+            self.scatter_v_offset = pool.layout.region(f"layer{layer}.value").offset // pool.kv_dtype.itemsize
+        if (geometry.window < 0 or mode == "decode") and not self._use_fused_qk_norm_rope:
+            self.writer = PreparedPagedKVWriter(
+                scratch.key,
+                scratch.value,
+                key,
+                value,
+                slots_example,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
+                session=session,
+                name=name + ".cache_write",
+            ).functional()
         if geometry.window > 0:
             tuning_page_count = (
                 key.shape[0]
@@ -421,12 +429,11 @@ class PreparedAttention(torch.nn.Module):
                 k_scale=self.k_scale,
                 v_scale=self.v_scale,
                 token_page_table=m.token_page_table,
-                window=-1,
             )
             lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
             pages = m.page_table
         elif self.mode == "decode":
-            q = muse_glimmer_qk_norm_rope_kv_scatter(
+            q = muse_glimmer_qk_norm_rope_window_scatter(
                 projected,
                 num_q_heads=self.heads,
                 num_kv_heads=self.kv_heads,
@@ -435,13 +442,13 @@ class PreparedAttention(torch.nn.Module):
                 query_factor=self.query_factor,
                 positions=m.positions,
                 inv_freq=inv_freq,
-                k_cache=self.scatter_key_cache,
-                v_cache=self.scatter_value_cache,
+                backing=self.scatter_backing,
+                k_elem_offset=self.scatter_k_offset,
+                v_elem_offset=self.scatter_v_offset,
                 k_scale=self.k_scale,
                 v_scale=self.v_scale,
                 requests=m.requests,
                 state_rows=m.state_rows,
-                window_row_stride=self.window_row_stride,
                 window=a.window,
             )
             pages = (m.state_rows[:, None] * self.window_row_stride + self.window_columns[None]).int()

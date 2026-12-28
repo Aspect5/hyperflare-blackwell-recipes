@@ -421,6 +421,7 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
     from hyperflare_recipes.recipes.muse_glimmer.qk_norm_rope import (
         _muse_glimmer_qk_norm_rope_qkv_kernel,
         _muse_glimmer_qk_norm_rope_scatter_kernel,
+        _muse_glimmer_qk_norm_rope_window_scatter_kernel,
         can_muse_glimmer_qk_norm_rope,
     )
 
@@ -485,10 +486,9 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
         )
         assert len(compiled.asm["ptx"]) > 0
 
-    for slot_mode, apply_rope, kv_fp8, has_scale in (
-        (0, False, True, True),
-        (1, True, True, True),
-        (0, False, False, False),
+    for apply_rope, kv_fp8, has_scale in (
+        (False, True, True),
+        (False, False, False),
     ):
         kv_ty = "*fp8e4nv" if kv_fp8 else "*bf16"
         scatter_sig = {
@@ -499,10 +499,9 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
             "v_cache_ptr": kv_ty, "v_cache_s0": "i64", "v_cache_s1": "i64", "v_cache_s2": "i64",
             "k_scale_ptr": "*fp32" if has_scale else "*bf16",
             "v_scale_ptr": "*fp32" if has_scale else "*bf16",
-            "token_page_table_ptr": "*i32" if slot_mode == 0 else "*i64",
+            "token_page_table_ptr": "*i32",
             "table_stride": "i32", "table_cols": "i32",
-            "requests_ptr": "*i64", "state_rows_ptr": "*i64",
-            "window_row_stride": "i32", "cache_capacity": "i64", "num_tokens": "i32",
+            "num_pages": "i64", "num_tokens": "i32",
         }
         compiled = triton.compiler.compile(
             ASTSource(
@@ -510,8 +509,36 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
                 signature=scatter_sig,
                 constexprs={
                     "EPS": 1e-6, "QUERY_FACTOR": 1.0, "NUM_Q_HEADS": 16, "NUM_KV_HEADS": 1,
-                    "HEAD_DIM": 128, "APPLY_ROPE": apply_rope, "SLOT_MODE": slot_mode,
-                    "PAGE_TOKENS": 128, "WINDOW": 2048 if slot_mode == 1 else 1,
+                    "HEAD_DIM": 128, "APPLY_ROPE": apply_rope, "PAGE_TOKENS": 128,
+                    "KV_IS_FP8": kv_fp8, "HAS_K_SCALE": has_scale, "HAS_V_SCALE": has_scale,
+                    "BLOCK_T": 1,
+                },
+            ),
+            target=target,
+            options={"num_warps": 2, "enable_fp_fusion": False},
+        )
+        assert len(compiled.asm["ptx"]) > 0
+
+    for kv_fp8, has_scale in ((True, True), (False, False)):
+        kv_ty = "*fp8e4nv" if kv_fp8 else "*bf16"
+        win_sig = {
+            "projected_ptr": "*bf16", "proj_stride": "i32",
+            "positions_ptr": "*i64", "inv_freq_ptr": "*fp32",
+            "q_out_ptr": "*bf16", "q_out_stride": "i32",
+            "backing_ptr": kv_ty, "backing_stride": "i64",
+            "k_elem_offset": "i64", "v_elem_offset": "i64", "num_backing_rows": "i64",
+            "k_scale_ptr": "*fp32" if has_scale else "*bf16",
+            "v_scale_ptr": "*fp32" if has_scale else "*bf16",
+            "requests_ptr": "*i64", "state_rows_ptr": "*i64",
+            "num_state_rows": "i64", "num_tokens": "i32",
+        }
+        compiled = triton.compiler.compile(
+            ASTSource(
+                fn=_muse_glimmer_qk_norm_rope_window_scatter_kernel,
+                signature=win_sig,
+                constexprs={
+                    "EPS": 1e-6, "QUERY_FACTOR": 1.0, "NUM_Q_HEADS": 16, "NUM_KV_HEADS": 1,
+                    "HEAD_DIM": 128, "APPLY_ROPE": True, "WINDOW": 2048,
                     "KV_IS_FP8": kv_fp8, "HAS_K_SCALE": has_scale, "HAS_V_SCALE": has_scale,
                     "BLOCK_T": 1,
                 },
@@ -524,12 +551,17 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
 
 def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
     from hyperflare_recipes.recipes.muse_glimmer import attention as glimmer_attn
+    from hyperflare_recipes.recipes.muse_glimmer import qk_norm_rope as qkn_mod
     from hyperflare_recipes.recipes.muse_glimmer.config import AttentionGeometry
 
     calls: list[tuple[str, dict]] = []
 
     def fake_scatter(projected, **kwargs):
         calls.append(("scatter", kwargs))
+        return torch.zeros((projected.shape[0], kwargs["num_q_heads"], kwargs["head_dim"]), dtype=projected.dtype)
+
+    def fake_window_scatter(projected, **kwargs):
+        calls.append(("window_scatter", kwargs))
         return torch.zeros((projected.shape[0], kwargs["num_q_heads"], kwargs["head_dim"]), dtype=projected.dtype)
 
     def fake_qkv(projected, **kwargs):
@@ -542,6 +574,7 @@ def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
         )
 
     monkeypatch.setattr(glimmer_attn, "muse_glimmer_qk_norm_rope_kv_scatter", fake_scatter)
+    monkeypatch.setattr(glimmer_attn, "muse_glimmer_qk_norm_rope_window_scatter", fake_window_scatter)
     monkeypatch.setattr(glimmer_attn, "muse_glimmer_qk_norm_rope_qkv", fake_qkv)
     monkeypatch.setattr(glimmer_attn, "stage_windows", lambda *args, **kwargs: None)
 
@@ -561,7 +594,7 @@ def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
 
     for mode, window, rotary_dim, expected_kind in (
         ("verify", -1, 0, "scatter"),
-        ("decode", 2048, d, "scatter"),
+        ("decode", 2048, d, "window_scatter"),
         ("verify", 2048, d, "qkv"),
     ):
         calls.clear()
@@ -581,6 +614,9 @@ def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
         attn.v_scale = torch.tensor([0.5], dtype=torch.float32)
         attn.scatter_key_cache = torch.zeros((2, 128, hkv, d), dtype=torch.float8_e4m3fn)
         attn.scatter_value_cache = torch.zeros((2, 128, hkv, d), dtype=torch.float8_e4m3fn)
+        attn.scatter_backing = torch.zeros((2, 4096 * d), dtype=torch.float8_e4m3fn)
+        attn.scatter_k_offset = 0
+        attn.scatter_v_offset = 2048 * d
         attn.key_cache = torch.zeros((2, 2048, hkv, d), dtype=torch.float8_e4m3fn)
         attn.value_cache = torch.zeros((2, 2048, hkv, d), dtype=torch.float8_e4m3fn)
         attn.kv_dtype = torch.float8_e4m3fn
@@ -599,8 +635,60 @@ def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
         assert torch.allclose(out.float(), torch.sigmoid(gate_expected.float()), atol=1e-2)
         if expected_kind == "qkv":
             assert len(attn._active_records) == 1
-        else:
+        elif expected_kind == "window_scatter":
+            assert calls[0][1]["backing"] is attn.scatter_backing
+            assert calls[0][1]["k_elem_offset"] == 0
+            assert calls[0][1]["v_elem_offset"] == 2048 * d
             assert calls[0][1]["window"] == window
+        else:
+            assert calls[0][1]["k_cache"] is attn.scatter_key_cache
+            assert calls[0][1]["v_cache"] is attn.scatter_value_cache
+
+    # Input validation checks on contiguity, integer dtypes, empty state_rows, and offset bounds.
+    class _FakeCuda:
+        def __init__(self, t_obj):
+            self._t = t_obj
+            self.is_cuda = True
+            self.device = torch.device("cuda:0")
+
+        def __getattr__(self, item):
+            return getattr(self._t, item)
+
+    monkeypatch.setattr(qkn_mod, "can_muse_glimmer_qk_norm_rope", lambda *a, **kw: True)
+    proj_c = _FakeCuda(projected)
+    pos_ok = _FakeCuda(torch.arange(t, dtype=torch.int64))
+    pos_noncontig = _FakeCuda(torch.arange(t * 2, dtype=torch.int64)[::2])
+    pos_float = _FakeCuda(torch.arange(t, dtype=torch.float32))
+    inv_noncontig = _FakeCuda(torch.ones((d,), dtype=torch.float32)[::2])
+    backing_ok = _FakeCuda(torch.zeros((2, 2 * 16 * d), dtype=torch.float8_e4m3fn))
+    req_ok = _FakeCuda(torch.zeros((t,), dtype=torch.int64))
+    srow_empty = _FakeCuda(torch.empty((0,), dtype=torch.int64))
+    srow_ok = _FakeCuda(torch.tensor([0, 1], dtype=torch.int64))
+
+    with pytest.raises(ValueError, match="contiguous 1D int32/int64 positions"):
+        qkn_mod.muse_glimmer_qk_norm_rope_qkv(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6, positions=pos_noncontig, inv_freq=_FakeCuda(torch.ones((d // 2,), dtype=torch.float32)),
+        )
+    with pytest.raises(ValueError, match="contiguous 1D int32/int64 positions"):
+        qkn_mod.muse_glimmer_qk_norm_rope_qkv(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6, positions=pos_float, inv_freq=_FakeCuda(torch.ones((d // 2,), dtype=torch.float32)),
+        )
+    with pytest.raises(ValueError, match="contiguous FP32"):
+        qkn_mod.muse_glimmer_qk_norm_rope_qkv(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6, positions=pos_ok, inv_freq=inv_noncontig,
+        )
+    with pytest.raises(ValueError, match="non-empty state_rows"):
+        qkn_mod.muse_glimmer_qk_norm_rope_window_scatter(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6,
+            positions=pos_ok, inv_freq=None, backing=backing_ok,
+            k_elem_offset=0, v_elem_offset=16 * d, requests=req_ok, state_rows=srow_empty, window=16,
+        )
+    with pytest.raises(ValueError, match="exceed backing row width"):
+        qkn_mod.muse_glimmer_qk_norm_rope_window_scatter(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6,
+            positions=pos_ok, inv_freq=None, backing=backing_ok,
+            k_elem_offset=0, v_elem_offset=17 * d, requests=req_ok, state_rows=srow_ok, window=16,
+        )
 
 
 def _eager_muse_glimmer_qk_norm_rope(projected, *, heads, kv_heads, head_dim, eps, query_factor, positions, inv_freq):
@@ -632,6 +720,7 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
     from hyperflare_recipes.recipes.muse_glimmer.qk_norm_rope import (
         muse_glimmer_qk_norm_rope_kv_scatter,
         muse_glimmer_qk_norm_rope_qkv,
+        muse_glimmer_qk_norm_rope_window_scatter,
     )
 
     device = torch.device("cuda:0")
@@ -666,8 +755,6 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
         dtype=torch.int32,
         device=device,
     )
-    requests = torch.arange(tokens, dtype=torch.int64, device=device) % 2
-    state_rows = torch.tensor([0, 1], dtype=torch.int64, device=device)
     k_scale = torch.tensor([0.05], dtype=torch.float32, device=device)
     v_scale = torch.tensor([0.08], dtype=torch.float32, device=device)
 
@@ -688,7 +775,7 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
             projected, num_q_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
             eps=eps, query_factor=1.0, positions=positions, inv_freq=None,
             k_cache=kc, v_cache=vc, k_scale=scales[0], v_scale=scales[1],
-            token_page_table=token_page_table, window=-1,
+            token_page_table=token_page_table,
         )
         torch.testing.assert_close(q_got.float(), q_ref.float(), rtol=2e-2, atol=2e-2)
         for i in range(tokens):
@@ -717,46 +804,51 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
         else:
             assert torch.equal(vc, vc_ref)
 
-        # SWA decode RoPE scatter (window=2048, window_row_stride=16 pages/row).
-        kc_w = torch.full((32, 128, kv_heads, head_dim), 1.25, dtype=torch.bfloat16, device=device).to(kv_dtype)
-        vc_w = torch.full((32, 128, kv_heads, head_dim), -1.25, dtype=torch.bfloat16, device=device).to(kv_dtype)
-        kc_w_ref, vc_w_ref = kc_w.clone(), vc_w.clone()
-        # Use unique positions per request so scatter writes are deterministic.
-        swa_pos = torch.tensor([0, 1, 2047, 2048, 5, 6, -1, -1, 10, 11, 2050, 2051, 20, 21, -1, 25], dtype=torch.int64, device=device)
+        # Single-backing SWA decode RoPE scatter (window=2048, including negative and OOB request guards).
+        win_elems = 2048 * kv_heads * head_dim
+        backing = torch.full((3, 2 * win_elems), 1.25, dtype=torch.bfloat16, device=device).to(kv_dtype)
+        backing_ref = backing.clone()
+        swa_pos = torch.tensor([0, 1, 2047, 2048, 5, 6, -1, -1, 10, 11, 2050, 2051, 20, 21, 30, 31], dtype=torch.int64, device=device)
+        swa_req = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, -1, 99, 0, 1], dtype=torch.int64, device=device)
+        swa_srows = torch.tensor([1, 2], dtype=torch.int64, device=device)
         q_ref_w, k_ref_w, v_ref_w = _eager_muse_glimmer_qk_norm_rope(
             projected, heads=heads, kv_heads=kv_heads, head_dim=head_dim,
             eps=eps, query_factor=1.0, positions=swa_pos, inv_freq=inv_freq,
         )
-        q_got_w = muse_glimmer_qk_norm_rope_kv_scatter(
+        q_got_w = muse_glimmer_qk_norm_rope_window_scatter(
             projected, num_q_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
             eps=eps, query_factor=1.0, positions=swa_pos, inv_freq=inv_freq,
-            k_cache=kc_w, v_cache=vc_w, k_scale=scales[0], v_scale=scales[1],
-            requests=requests, state_rows=state_rows, window_row_stride=16, window=2048,
+            backing=backing, k_elem_offset=0, v_elem_offset=win_elems,
+            k_scale=scales[0], v_scale=scales[1],
+            requests=swa_req, state_rows=swa_srows, window=2048,
         )
         torch.testing.assert_close(q_got_w.float(), q_ref_w.float(), rtol=2e-2, atol=2e-2)
         for i in range(tokens):
             p = int(swa_pos[i].item())
-            if p < 0:
+            r = int(swa_req[i].item())
+            if p < 0 or r < 0 or r >= swa_srows.numel():
                 continue
-            srow = int(state_rows[requests[i]].item())
-            slot = srow * 16 * 128 + (p % 2048)
-            page, off = slot // 128, slot % 128
-            kv_k = k_ref_w[i].float()
-            kv_v = v_ref_w[i].float()
+            srow = int(swa_srows[r].item())
+            off = (p % 2048) * kv_heads * head_dim
+            kv_k = k_ref_w[i].float().reshape(-1)
+            kv_v = v_ref_w[i].float().reshape(-1)
             if kv_dtype == torch.float8_e4m3fn:
                 if scales[0] is not None:
                     kv_k = kv_k / scales[0].float()
                     kv_v = kv_v / scales[1].float()
-                kc_w_ref[page, off] = kv_k.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                vc_w_ref[page, off] = kv_v.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                backing_ref[srow, off : off + kv_heads * head_dim] = kv_k.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                backing_ref[srow, win_elems + off : win_elems + off + kv_heads * head_dim] = kv_v.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
             else:
-                kc_w_ref[page, off] = k_ref_w[i]
-                vc_w_ref[page, off] = v_ref_w[i]
-        torch.testing.assert_close(kc_w.float(), kc_w_ref.float(), rtol=2e-2, atol=2e-2)
+                backing_ref[srow, off : off + kv_heads * head_dim] = k_ref_w[i].reshape(-1)
+                backing_ref[srow, win_elems + off : win_elems + off + kv_heads * head_dim] = v_ref_w[i].reshape(-1)
+        # Row 0 must remain completely untouched (proving negative/OOB requests do not clobber row 0).
         if kv_dtype == torch.float8_e4m3fn:
-            assert torch.equal(vc_w.view(torch.uint8), vc_w_ref.view(torch.uint8))
+            assert torch.equal(backing[0].view(torch.uint8), backing_ref[0].view(torch.uint8))
+            assert torch.equal(backing[:, win_elems:].view(torch.uint8), backing_ref[:, win_elems:].view(torch.uint8))
         else:
-            assert torch.equal(vc_w, vc_w_ref)
+            assert torch.equal(backing[0], backing_ref[0])
+            assert torch.equal(backing[:, win_elems:], backing_ref[:, win_elems:])
+        torch.testing.assert_close(backing[:, :win_elems].float(), backing_ref[:, :win_elems].float(), rtol=2e-2, atol=2e-2)
 
     # 3. Verify torch.compile(fullgraph=True) + torch.cuda.CUDAGraph() capture & replay for both kernels.
     @torch.compile(fullgraph=True)
@@ -769,7 +861,7 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
             proj, num_q_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
             eps=eps, query_factor=1.0, positions=pos, inv_freq=None,
             k_cache=kc_in, v_cache=vc_in, k_scale=ks, v_scale=vs,
-            token_page_table=tpt, window=-1,
+            token_page_table=tpt,
         )
         return q1, k1, v1, q2
 
@@ -788,3 +880,135 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
     assert torch.equal(k1_g, k1_e)
     assert torch.equal(v1_g, v1_e)
     assert torch.equal(q2_g, q2_e)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "bf16"])
+@torch.no_grad()
+def test_muse_glimmer_swa_decode_continuation_pool_compiled_and_aot_cuda(kv_cache_dtype: str):
+    """Real ContinuationPool SWA decode scatters into reserved_backing with zero backing clones under torch.compile & compile_forward."""
+    from ignition.preparation.compilation import compile_forward
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.muse_glimmer.config import ModelConfig
+    from hyperflare_recipes.recipes.muse_glimmer.pool import ContinuationPool
+    from hyperflare_recipes.recipes.muse_glimmer.qk_norm_rope import muse_glimmer_qk_norm_rope_window_scatter
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
+    device = torch.device("cuda:0")
+    heads, kv_heads, head_dim, window, eps = 16, 1, 128, 2048, 1e-6
+    cfg = ModelConfig(
+        text={
+            "hidden_size": 2048,
+            "intermediate_size": 4096,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "num_hidden_layers": 3,
+            "vocab_size": 256,
+            "sliding_window": window,
+            "layer_types": ["sliding_attention", "sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 500000.0, 0.0],
+        },
+        quantization={},
+    )
+    shard = TensorParallelShard(0, 1)
+    pool = ContinuationPool.allocate(
+        cfg,
+        shard,
+        slots=4,
+        pages=4,
+        device=device,
+        kv_dtype=kv_cache_dtype,
+        dflash=False,
+    )
+    assert pool.reserved_backing.shape[0] == 4
+    layer = 1
+    backing = pool.reserved_backing.view(pool.kv_dtype)
+    k_region = pool.layout.region(f"layer{layer}.key")
+    v_region = pool.layout.region(f"layer{layer}.value")
+    k_off = k_region.offset // pool.kv_dtype.itemsize
+    v_off = v_region.offset // pool.kv_dtype.itemsize
+    k_pages = pool.window_pages(layer, "key")
+    v_pages = pool.window_pages(layer, "value")
+    row_stride = pool.window_page_stride(layer)
+
+    tokens = 6
+    gen = torch.Generator(device=device).manual_seed(77)
+    projected = (torch.randn((tokens, (2 * heads + 2 * kv_heads) * head_dim), dtype=torch.bfloat16, device=device, generator=gen) * 2.5).contiguous()
+    inv_freq = (1.0 / (500000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))).contiguous()
+    positions = torch.tensor([0, 129, 2047, 2048, -1, 17], dtype=torch.int64, device=device)
+    requests = torch.tensor([0, 1, 0, 1, 0, -1], dtype=torch.int64, device=device)
+    state_rows = torch.tensor([1, 3], dtype=torch.int64, device=device)
+    k_scale = torch.tensor([0.05], dtype=torch.float32, device=device) if kv_cache_dtype == "fp8" else None
+    v_scale = torch.tensor([0.08], dtype=torch.float32, device=device) if kv_cache_dtype == "fp8" else None
+
+    # Eager reference.
+    pool.reserved_backing.fill_(0xA5)
+    q_ref = muse_glimmer_qk_norm_rope_window_scatter(
+        projected, num_q_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
+        eps=eps, query_factor=1.0, positions=positions, inv_freq=inv_freq,
+        backing=backing, k_elem_offset=k_off, v_elem_offset=v_off,
+        k_scale=k_scale, v_scale=v_scale, requests=requests, state_rows=state_rows, window=window,
+    )
+    ref_backing = pool.reserved_backing.clone()
+
+    # Compiled fullgraph + compile_forward reading back via read-only pool.window_pages must not clone backing.
+    probe_k = torch.empty((2, kv_heads, head_dim), dtype=pool.kv_dtype, device=device)
+    probe_v = torch.empty((2, kv_heads, head_dim), dtype=pool.kv_dtype, device=device)
+    q_buf = torch.empty_like(q_ref)
+
+    def step():
+        q_out = muse_glimmer_qk_norm_rope_window_scatter(
+            projected, num_q_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
+            eps=eps, query_factor=1.0, positions=positions, inv_freq=inv_freq,
+            backing=backing, k_elem_offset=k_off, v_elem_offset=v_off,
+            k_scale=k_scale, v_scale=v_scale, requests=requests, state_rows=state_rows, window=window,
+        )
+        q_buf.copy_(q_out)
+        # Read scattered slots back through the read-only window_pages views (as PreparedPagedAttention does).
+        probe_k[0].copy_(k_pages[1 * row_stride + 0, 0])
+        probe_k[1].copy_(k_pages[3 * row_stride + 1, 1])
+        probe_v[0].copy_(v_pages[1 * row_stride + 0, 0])
+        probe_v[1].copy_(v_pages[3 * row_stride + 1, 1])
+
+    compiled = compile_forward(step)
+    pool.reserved_backing.fill_(0xA5)
+    q_buf.fill_(float("nan"))
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    base_mem = torch.cuda.memory_allocated(device)
+    compiled()
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated(device) - base_mem
+    assert peak_delta < pool.reserved_backing.nbytes // 2, (
+        f"unexpected backing clone during SWA decode scatter: peak_delta={peak_delta}, backing={pool.reserved_backing.nbytes}"
+    )
+    assert torch.equal(q_buf, q_ref)
+    assert torch.equal(pool.reserved_backing, ref_backing)
+
+    # Confirm all bytes outside layer 1 K/V regions on active rows [1, 3] retained 0xA5 sentinels.
+    layer1_mask = torch.zeros_like(pool.reserved_backing, dtype=torch.bool)
+    for row_idx in (1, 3):
+        layer1_mask[row_idx, k_region.offset : k_region.offset + k_region.nbytes] = True
+        layer1_mask[row_idx, v_region.offset : v_region.offset + v_region.nbytes] = True
+    assert bool((pool.reserved_backing[~layer1_mask] == 0xA5).all())
+    # Confirm read-only window_pages views observed the scattered values (not stale 0xA5).
+    slot_bytes = kv_heads * head_dim * pool.kv_dtype.itemsize
+    assert torch.equal(
+        probe_k[0].contiguous().view(torch.uint8).reshape(-1),
+        ref_backing[1, k_region.offset : k_region.offset + slot_bytes].reshape(-1),
+    )
+    assert torch.equal(
+        probe_v[0].contiguous().view(torch.uint8).reshape(-1),
+        ref_backing[1, v_region.offset : v_region.offset + slot_bytes].reshape(-1),
+    )
+
+    assert_cuda_graph_zero_alloc_replay(
+        compiled,
+        outputs=(pool.reserved_backing, q_buf, probe_k, probe_v),
+        reset=lambda: (pool.reserved_backing.fill_(0xA5), q_buf.fill_(float("nan"))),
+        check_determinism=True,
+    )
