@@ -2089,11 +2089,17 @@ def test_ling33_sm12x_block_fp8_moe_poisoned_q1_and_graph_reuse(
     from hyperflare_recipes.recipes.ling33.moe import (
         _sm12x_block_fp8_moe_op,
         _sm12x_moe_scratch_shapes,
+        _supports_predicated_fc2_scatter,
     )
 
     device = torch.device("cuda", 0)
     if torch.cuda.get_device_capability(device)[0] < 12:
         pytest.skip("requires SM120+ device")
+    if not _supports_predicated_fc2_scatter():
+        pytest.skip(
+            "requires FlashInfer SM12x predicated FC2 scatter "
+            "(local-inference-lab/flashinfer#825)"
+        )
 
     gen = torch.Generator(device=device).manual_seed(2026)
     if pattern == "multi_tile_boundary":
@@ -2274,12 +2280,12 @@ def test_ling33_sm12x_block_fp8_moe_poisoned_q1_and_graph_reuse(
         route_tail = route_idx.clone()
         route_tail[tokens // 2 :] = -1
         route_none = torch.full((tokens, top_k), -1, device=device, dtype=torch.int32)
-        for next_route, repoison in (
-            (route_idx, None),
-            (route_tail, None),
-            (route_none, None),
-            (route_tail, 0x7F),
-            (route_idx, 0x7E),
+        for route_name, next_route, repoison in (
+            ("balanced", route_idx, None),
+            ("unrouted_tail", route_tail, None),
+            ("all_unrouted", route_none, None),
+            ("unrouted_tail", route_tail, 0x7F),
+            ("balanced", route_idx, 0x7E),
         ):
             route_buf.copy_(next_route)
             if repoison is not None:
@@ -2290,3 +2296,7 @@ def test_ling33_sm12x_block_fp8_moe_poisoned_q1_and_graph_reuse(
             torch.cuda.synchronize()
             assert torch.isfinite(out_g).all()
             assert torch.allclose(out_g.float(), ref_step.float(), atol=2e-2, rtol=2e-2)
+            if route_name == "unrouted_tail":
+                assert bool((out_g[tokens // 2 :] == 0).all().item())
+            elif route_name == "all_unrouted":
+                assert bool((out_g == 0).all().item())
