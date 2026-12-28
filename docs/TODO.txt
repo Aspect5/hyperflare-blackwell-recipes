@@ -412,15 +412,16 @@
     component references for mixed `steering_scale` requests at 0.0, 0.5, and
     1.0. Close when those configurations pass export and live serving checks.
 
-[ ] Require Layer-3 qualification before admitting GLM-5.3 SM120 small-batch
-    KDA decode gate fusion (`DecodeGates` in
-    `hyperflare_recipes/recipes/glm53/kda_projections.py`, active on SM120
-    decode at `heads in (16, 32, 64), tokens <= 4` across default decode
+[ ] Require Layer-3 qualification before admitting GLM-5.3 SM120/SM121
+    small-batch KDA decode gate fusion (`DecodeGates` in
+    `hyperflare_recipes/recipes/glm53/kda_projections.py`, active on SM120 and
+    SM121 decode at `heads in (16, 32, 64), tokens <= 4` across default decode
     capacities `(4, 2, 1)`). Run checkpoint-backed `test_glm53_kda.py` and
     `test_glm53_mtp_state_cuda.py` with `FLARE_GLM53_SNAPSHOT`, plus matched
     `ignition export` and live `flare run` A/B behind concurrent `qkv_proj`
-    on TP4 (and TP2/TP1). Close when exported-core parity and net decode
-    latency pass.
+    on TP4 (and TP2/TP1) on both SM120 and SM121 (full GLM-5.3 safetensors
+    checkpoints were absent on the GB10 verification host). Close when
+    exported-core parity and net decode latency pass on both architectures.
 
 [ ] Require Layer-3 qualification before admitting GLM-5.3 schema-v2
     `pre_o_proj` steering for serving. CPU tests cover persistent offset-zero
