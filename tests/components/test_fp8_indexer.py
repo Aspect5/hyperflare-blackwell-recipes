@@ -92,6 +92,13 @@ def test_wrap_triton_callsites_pass_disjoint_storages_cpu(monkeypatch):
         projected, qw, kw, angles, eps=1e-6, write_qbf=True, write_scale_rows=True
     )
     assert len(recorded) == 5
+    for kernel, args, kwargs in recorded[3:]:
+        bound_names = set(kernel.arg_names[: len(args)]) | set(kwargs)
+        assert set(kernel.arg_names).issubset(bound_names), (
+            f"missing optional kernel args for wrap_triton: {set(kernel.arg_names) - bound_names}"
+        )
+        for ptr_name in ("ANGLES", "COS", "SIN", "KV_SWA_OUT"):
+            assert isinstance(kwargs[ptr_name], torch.Tensor)
 
 
 @pytest.mark.parametrize("hadamard", [False, True])

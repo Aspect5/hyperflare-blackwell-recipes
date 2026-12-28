@@ -283,6 +283,10 @@ def mla_norm_quantize_swa_mxfp8(
     swa_mxfp8_u8 = torch.empty((rows, 528), dtype=torch.uint8, device=device)
     fuse_kv_rope = angles is not None
     angles_arg = angles.contiguous() if fuse_kv_rope else torch.empty((1,), dtype=torch.float32, device=device)
+    # TorchInductor's triton_kernel_wrap requires explicit non-None bindings for all optional
+    # pointer parameters in mla_norm_mxfp8_kernel.
+    cos_unused = torch.empty((1,), dtype=torch.float32, device=device)
+    sin_unused = torch.empty((1,), dtype=torch.float32, device=device)
     torch.library.wrap_triton(mla_norm_mxfp8_kernel)[(rows, 2, 1)](
         x_contig,
         q_norm_weight,
@@ -303,6 +307,11 @@ def mla_norm_quantize_swa_mxfp8(
         SPLIT_ANGLES=bool(split_angles),
         WRITE_QBF=bool(write_qbf),
         WRITE_SCALE_ROWS=bool(write_scale_rows),
+        COS=cos_unused,
+        SIN=sin_unused,
+        COS_STRIDE=0,
+        SIN_STRIDE=0,
+        KV_ROPE_DIM=0,
         KV_SWA_OUT=swa_mxfp8_u8,
         QUANTIZE_SWA_KV=True,
         WRITE_KV_BF16=False,
