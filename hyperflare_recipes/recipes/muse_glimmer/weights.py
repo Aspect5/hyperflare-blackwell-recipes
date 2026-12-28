@@ -195,7 +195,7 @@ class GlimmerLoader(DirectWeightLoader):
         return head_bf16
 
     def load_embedding(self, config, shard):
-        """Load BF16 embeddings directly or dequantize W4A16_NVFP4 rows in bounded chunks."""
+        """Load BF16 embeddings directly or dequantize NVFP4/W4A16_NVFP4 rows in bounded chunks."""
         prefix = PREFIX + ".embed_tokens"
         vocab, hidden = config.vocabulary, config.hidden
         source = self._sources[f"{prefix}.weight"]
@@ -221,7 +221,7 @@ class GlimmerLoader(DirectWeightLoader):
                 or scale.dtype != torch.float8_e4m3fn or scale.shape != (vocab, hidden // 16)
                 or scale2.dtype != torch.float32 or scale2.numel() != 1
                 or not bool((torch.isfinite(scale2) & (scale2 > 0)).all())):
-            raise ValueError(f"{prefix}: invalid W4A16_NVFP4 embedding storage")
+            raise ValueError(f"{prefix}: invalid NVFP4 embedding storage")
         gain = float(scale2.item())
         source = source[:, first // 2:last // 2]
         scale = scale[:, first // 16:last // 16]
