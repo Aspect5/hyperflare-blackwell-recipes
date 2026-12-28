@@ -627,6 +627,11 @@ class PreparedParallelDraftRound:
         compact_target = self.use_compact_target_logits
         private = self._is_private_round()
         grammar_kw = {"grammar_delivery": False} if private else {}
+        compact_kw = (
+            {"sample_indices": self.metadata.sample_indices, "batch": b, "width": w}
+            if compact_target
+            else {}
+        )
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -642,11 +647,6 @@ class PreparedParallelDraftRound:
             topk_runtime = getattr(o, "target_topk_runtime", None)
             if o.weights.shard.world_size > 1 and topk_runtime is None:
                 raise ValueError("distributed vocabulary_top_k verification requires target_topk_runtime")
-            compact_kw = (
-                {"sample_indices": self.metadata.sample_indices, "batch": b, "width": w}
-                if compact_target
-                else {}
-            )
             target = PreparedVocabularyTopKDistributions(
                 target_local_logits,
                 *args,
@@ -847,6 +847,7 @@ class PreparedParallelDraftRound:
                     session=o.session,
                     coordinator=o.collectives["coordinator"],
                     name=self.name + ".logprobs",
+                    **compact_kw,
                 )
             commit_logits = None
             commit_logprobs = logprobs

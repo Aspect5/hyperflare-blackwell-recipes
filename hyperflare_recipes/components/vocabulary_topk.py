@@ -246,6 +246,14 @@ def _topk_target_stage1(
         if col >= tl.load(TokenLimits + row):
             tl.store(OutKeys + out_base + k_offs, tl.full((K_PAD,), -1, dtype=tl.int64), mask=k_offs < K_MAX)
             return
+    if HAS_SAMPLE_INDICES:
+        raw_idx = tl.load(SampleIndices + pid0).to(tl.int64)
+        if (raw_idx < 0) | (raw_idx >= LOGIT_ROWS):
+            tl.store(OutKeys + out_base + k_offs, tl.full((K_PAD,), -1, dtype=tl.int64), mask=k_offs < K_MAX)
+            return
+        logit_row = raw_idx
+    else:
+        logit_row = pid0.to(tl.int64)
 
     vocab_off = tl.load(VocabOffset).to(tl.int32)
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
@@ -280,11 +288,6 @@ def _topk_target_stage1(
 
     offs = tl.arange(0, TILE)
     chunk_base = chunk * (TILES_PER_CHUNK * TILE)
-    logit_row = (
-        tl.minimum(tl.maximum(tl.load(SampleIndices + pid0).to(tl.int64), 0), LOGIT_ROWS - 1)
-        if HAS_SAMPLE_INDICES
-        else pid0.to(tl.int64)
-    )
     logit_base = logit_row * logit_stride
 
     if IS_BF16 and (TILES_PER_CHUNK * TILE <= 65536):
@@ -815,6 +818,7 @@ class PreparedVocabularyTopKDistributions:
                 raise ValueError("compact vocabulary top-k logits require non-empty 2D [T, local_V] storage")
             if batch is None or width is None:
                 raise ValueError("compact vocabulary top-k requires explicit batch and width")
+            _geometry(batch, width)
             local_vocab = logits.shape[1]
             _tensor(sample_indices, (batch * width,), torch.int64, logits.device, "sample_indices")
             logit_rows = logits.shape[0]
@@ -1113,8 +1117,10 @@ class PreparedVocabularyTopKDistributions:
             raise ValueError("vocabulary top-k sample_indices must match the prepared contract")
         if logits.ndim not in (2, 3) or not logits.is_contiguous():
             raise ValueError("vocabulary top-k run() requires contiguous 2D or 3D logits")
-        if self._has_sample_indices and (logits.ndim != 2 or logits.shape[0] != self._logit_rows):
-            raise ValueError("compact vocabulary top-k run() requires [T, local_V] logits matching prepared capacity")
+        if self._has_sample_indices:
+            if logits.ndim != 2 or logits.shape[0] != self._logit_rows or logits.shape[1] != self.local_vocab:
+                raise ValueError("compact vocabulary top-k run() requires [T, local_V] logits matching prepared capacity")
+            _tensor(sample_indices, (self.batch * self.width,), torch.int64, logits.device, "sample_indices")
         slots, generations, live_rows = _resolve_rows(self, slots, generations, live_rows, "vocabulary top-k")
         device, b, w, k = logits.device, self.batch, self.width, self.max_top_k
         ids = torch.empty((b, w, k), dtype=torch.int64, device=device) if ids is None else ids
