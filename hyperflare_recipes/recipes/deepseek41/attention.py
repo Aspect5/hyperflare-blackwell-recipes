@@ -263,12 +263,16 @@ def mla_norm_quantize_swa_mxfp8(
 
     rows = int(projected.shape[0])
     device = projected.device
+    x_contig = projected.contiguous()
     values_shape, rows_shape, mma_shape = mxfp8.dense_rows_storage_shapes(rows, q_features)
+    # Use dedicated non-aliasing dummy outputs for unused mutated operands (QBF when
+    # write_qbf=False and KV since WRITE_KV_BF16=False) so TorchInductor never aliases X.
     query_low = (
-        torch.empty((rows, q_features), dtype=torch.bfloat16, device=device)
+        torch.empty((rows, q_features), dtype=projected.dtype, device=device)
         if write_qbf
-        else projected[:1, :1]
+        else torch.empty((1, 1), dtype=projected.dtype, device=device)
     )
+    kv_unused = torch.empty((1, 1), dtype=projected.dtype, device=device)
     values_base = torch.empty(values_shape, dtype=torch.float8_e4m3fn, device=device)
     scale_rows_base = (
         torch.empty(rows_shape, dtype=torch.uint8, device=device)
@@ -278,13 +282,13 @@ def mla_norm_quantize_swa_mxfp8(
     scale_mma_base = torch.empty(mma_shape, dtype=torch.uint8, device=device)
     swa_mxfp8_u8 = torch.empty((rows, 528), dtype=torch.uint8, device=device)
     fuse_kv_rope = angles is not None
-    angles_arg = angles.contiguous() if fuse_kv_rope else projected[:1, :1]
+    angles_arg = angles.contiguous() if fuse_kv_rope else torch.empty((1,), dtype=torch.float32, device=device)
     torch.library.wrap_triton(mla_norm_mxfp8_kernel)[(rows, 2, 1)](
-        projected.contiguous(),
+        x_contig,
         q_norm_weight,
         kv_norm_weight,
         query_low,
-        projected,
+        kv_unused,
         values_base,
         scale_rows_base,
         scale_mma_base,
