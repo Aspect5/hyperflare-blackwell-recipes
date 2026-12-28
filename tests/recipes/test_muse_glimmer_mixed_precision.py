@@ -242,7 +242,7 @@ def test_inspect_replacement_and_online_mxfp8_validation(tmp_path):
     assert r3_cp.online_quantized_device_bytes == {}
     expected_fp8_head_extra = (
         ((((202048 + 127) // 128) * 128) - 202048) * (6656 // 32)
-        + (202048 // 128) * (6656 // 128) * 4
+        + ((202048 + 127) // 128) * (6656 // 128) * 4
     )
     expected_fp8_head_delta = 202048 * 6656 * (33 - 18) // 32 + expected_fp8_head_extra
     assert r3_cp.device_bytes == meta_cp.device_bytes + expected_fp8_head_delta + expected_attn_delta
@@ -700,10 +700,12 @@ def test_round3_nvfp4_embed_and_tensor_fp8_head_cuda(tmp_path):
         assert int(head_tp2_r1.packed.values[64:].cpu().view(torch.uint8).sum().item()) == 0
 
     # Verify numerical parity and CUDA-graph replay for rows < 128 (b12x blockscaled.mm) and rows >= 128 (scaled_mm).
+    tp2_r1_ref = torch.cat([head_fp8[128:192], torch.zeros((64, hidden), dtype=torch.float8_e4m3fn)], dim=0)
     for rows, head_w, ref_slice in (
         (4, head_tp1, head_fp8),
         (128, head_tp1, head_fp8),
-        (4, head_tp2_r1, torch.cat([head_fp8[128:192], torch.zeros((64, hidden), dtype=torch.float8_e4m3fn)], dim=0)),
+        (4, head_tp2_r1, tp2_r1_ref),
+        (128, head_tp2_r1, tp2_r1_ref),
     ):
         x = (torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 2.0).contiguous()
         out = torch.full((rows, head_w.out_features), float("nan"), dtype=torch.bfloat16, device=device)
