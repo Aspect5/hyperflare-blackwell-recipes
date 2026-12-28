@@ -185,6 +185,8 @@ def test_norm_and_write_fp8_index_keys_compiled_and_cudagraph_parity_cuda(
 
     fwd_compiled = compile_forward(_graph_fwd)
     fwd_compiled()
+    cache_fwd_ref = cache_graph.clone()
+    torch.testing.assert_close(cache_fwd_ref, cache_eager, rtol=0, atol=0)
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):
@@ -194,7 +196,7 @@ def test_norm_and_write_fp8_index_keys_compiled_and_cudagraph_parity_cuda(
             out_graph.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        torch.testing.assert_close(cache_graph, cache_compiled, rtol=0, atol=0)
+        torch.testing.assert_close(cache_graph, cache_fwd_ref, rtol=0, atol=0)
         if write_out:
             torch.testing.assert_close(out_graph, out_eager, rtol=0, atol=0)
     finally:
@@ -243,7 +245,13 @@ def test_mla_norm_quantize_swa_mxfp8_compiled_and_cudagraph_parity_cuda(write_qb
     torch.testing.assert_close(projected, projected_saved, rtol=0, atol=0)
     torch.testing.assert_close(swa_comp, swa_eager, rtol=0, atol=0)
     torch.testing.assert_close(bases_comp[0].view(torch.uint8), bases_eager[0].view(torch.uint8), rtol=0, atol=0)
-    torch.testing.assert_close(bases_comp[2], bases_eager[2], rtol=0, atol=0)
+    # scale_mma_base is padded to 128 rows via torch.empty; compare the live rows 0..rows-1.
+    torch.testing.assert_close(
+        bases_comp[2][:, :, :, :rows, 0, :],
+        bases_eager[2][:, :, :, :rows, 0, :],
+        rtol=0,
+        atol=0,
+    )
     if write_qbf:
         torch.testing.assert_close(q_comp, q_eager, rtol=0, atol=0)
 
@@ -278,7 +286,12 @@ def test_mla_norm_quantize_swa_mxfp8_compiled_and_cudagraph_parity_cuda(write_qb
         torch.testing.assert_close(projected, projected_saved, rtol=0, atol=0)
         torch.testing.assert_close(swa_out, swa_eager, rtol=0, atol=0)
         torch.testing.assert_close(vals_out, bases_eager[0].view(torch.uint8), rtol=0, atol=0)
-        torch.testing.assert_close(smma_out, bases_eager[2], rtol=0, atol=0)
+        torch.testing.assert_close(
+            smma_out[:, :, :, :rows, 0, :],
+            bases_eager[2][:, :, :, :rows, 0, :],
+            rtol=0,
+            atol=0,
+        )
         if q_out is not None:
             torch.testing.assert_close(q_out, q_eager, rtol=0, atol=0)
     finally:
