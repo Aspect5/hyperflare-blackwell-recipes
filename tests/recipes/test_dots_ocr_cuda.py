@@ -527,15 +527,17 @@ def test_dots_ocr_auxiliary_cute_kernels_parity(patches: int):
     pixels = torch.randn((p, 1176), generator=gen, device=device, dtype=torch.float32)
     positions = torch.randint(0, 32, (p, 2), generator=gen, device=device, dtype=torch.int64)
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64.0))
-    # A 20 x 24 patch grid leaves 32 unused rows in the first capture bucket.
+    # Test the kernel's write extent on active slices. Serving zeroes padding
+    # before processing the entire bucket.
     capacity = PATCH_CAPACITIES[0]
     patch_buf = torch.full((capacity, 588), torch.nan, dtype=torch.bfloat16, device=device)
     cos_buf = torch.full((capacity, 64), torch.nan, dtype=torch.float32, device=device)
     sin_buf = torch.full_like(cos_buf, torch.nan)
     out_588, cos, sin = patch_buf[:p], cos_buf[:p], sin_buf[:p]
     cute_vision_patch_and_rope2d(pixels, positions, inv_freq, out_588, cos, sin)
-    for buf in (patch_buf, cos_buf, sin_buf):
-        assert torch.isnan(buf[p:]).all()
+    if p < capacity:
+        for buf in (patch_buf, cos_buf, sin_buf):
+            assert torch.isnan(buf[p:]).all()
     ref_588 = pixels.view(p, 3, 2, 196)[:, :, 0, :].reshape(p, 588).to(torch.bfloat16)
     ref_angles = torch.cat([positions[:, 0:1].float() * inv_freq, positions[:, 1:2].float() * inv_freq], dim=-1)
     assert torch.equal(out_588, ref_588)
@@ -708,7 +710,8 @@ def test_vision_sm120_fp8_attn_cuda_graph_replay():
 
     def run():
         cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
-        cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, max(seq_lens))
+        # Serving uses the bucket capacity as the sequence length bound.
+        cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, cap)
 
     run()
     torch.cuda.synchronize(device)
