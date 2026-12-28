@@ -813,6 +813,8 @@ def muse_glimmer_qk_norm_rope_window_scatter(
         or max(k_elem_offset, v_elem_offset) + region_elems > backing.shape[1]
     ):
         raise ValueError("SWA window scatter element offsets exceed backing row width")
+    if abs(k_elem_offset - v_elem_offset) < region_elems:
+        raise ValueError("SWA window scatter K and V backing regions must be disjoint")
 
     kv_is_fp8 = backing.dtype == torch.float8_e4m3fn
     has_k_scale, has_v_scale = _validate_kv_scales(k_scale, v_scale, kv_is_fp8=kv_is_fp8, device=device)

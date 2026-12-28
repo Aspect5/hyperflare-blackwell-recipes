@@ -486,9 +486,12 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
         )
         assert len(compiled.asm["ptx"]) > 0
 
-    for apply_rope, kv_fp8, has_scale in (
-        (False, True, True),
-        (False, False, False),
+    for apply_rope, kv_fp8, has_scale, block_t, warps in (
+        (False, True, True, 1, 2),
+        (False, True, True, 4, 4),
+        (False, True, True, 16, 4),
+        (True, True, True, 16, 4),
+        (False, False, False, 1, 2),
     ):
         kv_ty = "*fp8e4nv" if kv_fp8 else "*bf16"
         scatter_sig = {
@@ -511,15 +514,20 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
                     "EPS": 1e-6, "QUERY_FACTOR": 1.0, "NUM_Q_HEADS": 16, "NUM_KV_HEADS": 1,
                     "HEAD_DIM": 128, "APPLY_ROPE": apply_rope, "PAGE_TOKENS": 128,
                     "KV_IS_FP8": kv_fp8, "HAS_K_SCALE": has_scale, "HAS_V_SCALE": has_scale,
-                    "BLOCK_T": 1,
+                    "BLOCK_T": block_t,
                 },
             ),
             target=target,
-            options={"num_warps": 2, "enable_fp_fusion": False},
+            options={"num_warps": warps, "enable_fp_fusion": False},
         )
         assert len(compiled.asm["ptx"]) > 0
 
-    for kv_fp8, has_scale in ((True, True), (False, False)):
+    for kv_fp8, has_scale, block_t, warps in (
+        (True, True, 1, 2),
+        (True, True, 4, 4),
+        (True, True, 16, 4),
+        (False, False, 1, 2),
+    ):
         kv_ty = "*fp8e4nv" if kv_fp8 else "*bf16"
         win_sig = {
             "projected_ptr": "*bf16", "proj_stride": "i32",
@@ -540,11 +548,11 @@ def test_muse_glimmer_qk_norm_rope_eligibility_and_offline_compile_cpu():
                     "EPS": 1e-6, "QUERY_FACTOR": 1.0, "NUM_Q_HEADS": 16, "NUM_KV_HEADS": 1,
                     "HEAD_DIM": 128, "APPLY_ROPE": True, "WINDOW": 2048,
                     "KV_IS_FP8": kv_fp8, "HAS_K_SCALE": has_scale, "HAS_V_SCALE": has_scale,
-                    "BLOCK_T": 1,
+                    "BLOCK_T": block_t,
                 },
             ),
             target=target,
-            options={"num_warps": 2, "enable_fp_fusion": False},
+            options={"num_warps": warps, "enable_fp_fusion": False},
         )
         assert len(compiled.asm["ptx"]) > 0
 
@@ -689,6 +697,12 @@ def test_prepared_attention_routes_fused_qk_norm_rope_cpu(monkeypatch):
             positions=pos_ok, inv_freq=None, backing=backing_ok,
             k_elem_offset=0, v_elem_offset=17 * d, requests=req_ok, state_rows=srow_ok, window=16,
         )
+    with pytest.raises(ValueError, match="disjoint"):
+        qkn_mod.muse_glimmer_qk_norm_rope_window_scatter(
+            proj_c, num_q_heads=hq, num_kv_heads=hkv, head_dim=d, eps=1e-6,
+            positions=pos_ok, inv_freq=None, backing=backing_ok,
+            k_elem_offset=0, v_elem_offset=8 * d, requests=req_ok, state_rows=srow_ok, window=16,
+        )
 
 
 def _eager_muse_glimmer_qk_norm_rope(projected, *, heads, kv_heads, head_dim, eps, query_factor, positions, inv_freq):
@@ -757,9 +771,11 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
     )
     k_scale = torch.tensor([0.05], dtype=torch.float32, device=device)
     v_scale = torch.tensor([0.08], dtype=torch.float32, device=device)
+    sat_scale = torch.tensor([1e-3], dtype=torch.float32, device=device)
 
     for kv_dtype, scales in (
         (torch.float8_e4m3fn, (k_scale, v_scale)),
+        (torch.float8_e4m3fn, (sat_scale, sat_scale)),
         (torch.float8_e4m3fn, (None, None)),
         (torch.bfloat16, (None, None)),
     ):
@@ -865,21 +881,123 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
         )
         return q1, k1, v1, q2
 
-    kc_g = torch.zeros((6, 128, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
-    vc_g = torch.zeros((6, 128, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    kc_g = torch.empty((6, 128, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    vc_g = torch.empty((6, 128, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    kc_g.view(torch.uint8).fill_(0x7F)
+    vc_g.view(torch.uint8).fill_(0x7F)
     q1_e, k1_e, v1_e, q2_e = compiled_both(projected, positions, token_page_table, kc_g, vc_g, k_scale, v_scale)
+    kc_e = kc_g.clone()
+    vc_e = vc_g.clone()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         q1_g, k1_g, v1_g, q2_g = compiled_both(projected, positions, token_page_table, kc_g, vc_g, k_scale, v_scale)
     q1_g.fill_(float("nan"))
+    k1_g.fill_(float("nan"))
+    v1_g.fill_(float("nan"))
     q2_g.fill_(float("nan"))
+    kc_g.view(torch.uint8).fill_(0x7F)
+    vc_g.view(torch.uint8).fill_(0x7F)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(q1_g, q1_e)
     assert torch.equal(k1_g, k1_e)
     assert torch.equal(v1_g, v1_e)
     assert torch.equal(q2_g, q2_e)
+    assert torch.equal(kc_g.view(torch.uint8), kc_e.view(torch.uint8))
+    assert torch.equal(vc_g.view(torch.uint8), vc_e.view(torch.uint8))
+    active_mask = torch.zeros((6, 128), dtype=torch.bool, device=device)
+    for i in range(tokens):
+        p = int(positions[i].item())
+        if p < 0:
+            continue
+        col = min(p // 128, token_page_table.shape[1] - 1)
+        page = int(token_page_table[i, col].item())
+        if page >= 0:
+            active_mask[page, p % 128] = True
+    assert bool((kc_g.view(torch.uint8)[~active_mask] == 0x7F).all())
+    assert bool((vc_g.view(torch.uint8)[~active_mask] == 0x7F).all())
+    assert torch.isfinite(kc_g[active_mask].float()).all()
+    assert torch.isfinite(vc_g[active_mask].float()).all()
+
+
+class _SwaWindowScatterAotForward(torch.nn.Module):
+    def __init__(
+        self,
+        *,
+        projected: torch.Tensor,
+        inv_freq: torch.Tensor,
+        positions: torch.Tensor,
+        requests: torch.Tensor,
+        state_rows: torch.Tensor,
+        backing: torch.Tensor,
+        k_pages: torch.Tensor,
+        v_pages: torch.Tensor,
+        k_scale: torch.Tensor | None,
+        v_scale: torch.Tensor | None,
+        q_buf: torch.Tensor,
+        probe_k: torch.Tensor,
+        probe_v: torch.Tensor,
+        heads: int,
+        kv_heads: int,
+        head_dim: int,
+        eps: float,
+        window: int,
+        k_off: int,
+        v_off: int,
+        row_stride: int,
+    ):
+        super().__init__()
+        self.projected = projected
+        self.inv_freq = inv_freq
+        self.positions = positions
+        self.requests = requests
+        self.state_rows = state_rows
+        self.backing = backing
+        self.k_pages = k_pages
+        self.v_pages = v_pages
+        self.k_scale = k_scale
+        self.v_scale = v_scale
+        self.q_buf = q_buf
+        self.probe_k = probe_k
+        self.probe_v = probe_v
+        self.heads = heads
+        self.kv_heads = kv_heads
+        self.head_dim = head_dim
+        self.eps = eps
+        self.window = window
+        self.k_off = k_off
+        self.v_off = v_off
+        self.row_stride = row_stride
+
+    def forward(self):
+        from hyperflare_recipes.recipes.muse_glimmer.qk_norm_rope import (
+            muse_glimmer_qk_norm_rope_window_scatter,
+        )
+
+        q_out = muse_glimmer_qk_norm_rope_window_scatter(
+            self.projected,
+            num_q_heads=self.heads,
+            num_kv_heads=self.kv_heads,
+            head_dim=self.head_dim,
+            eps=self.eps,
+            query_factor=1.0,
+            positions=self.positions,
+            inv_freq=self.inv_freq,
+            backing=self.backing,
+            k_elem_offset=self.k_off,
+            v_elem_offset=self.v_off,
+            k_scale=self.k_scale,
+            v_scale=self.v_scale,
+            requests=self.requests,
+            state_rows=self.state_rows,
+            window=self.window,
+        )
+        self.q_buf.copy_(q_out)
+        self.probe_k[0].copy_(self.k_pages[1 * self.row_stride + 0, 0])
+        self.probe_k[1].copy_(self.k_pages[3 * self.row_stride + 1, 1])
+        self.probe_v[0].copy_(self.v_pages[1 * self.row_stride + 0, 0])
+        self.probe_v[1].copy_(self.v_pages[3 * self.row_stride + 1, 1])
 
 
 @pytest.mark.skipif(
@@ -888,8 +1006,9 @@ def test_muse_glimmer_qk_norm_rope_qkv_and_scatter_parity_cuda():
 )
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "bf16"])
 @torch.no_grad()
-def test_muse_glimmer_swa_decode_continuation_pool_compiled_and_aot_cuda(kv_cache_dtype: str):
-    """Real ContinuationPool SWA decode scatters into reserved_backing with zero backing clones under torch.compile & compile_forward."""
+def test_muse_glimmer_swa_decode_continuation_pool_compiled_and_aot_cuda(tmp_path, kv_cache_dtype: str):
+    """Real ContinuationPool SWA decode scatters into reserved_backing with zero backing clones under compile_forward and aot_forward."""
+    from ignition.preparation.aot import aot_forward
     from ignition.preparation.compilation import compile_forward
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.muse_glimmer.config import ModelConfig
@@ -1012,3 +1131,46 @@ def test_muse_glimmer_swa_decode_continuation_pool_compiled_and_aot_cuda(kv_cach
         reset=lambda: (pool.reserved_backing.fill_(0xA5), q_buf.fill_(float("nan"))),
         check_determinism=True,
     )
+
+    # Real ignition aot_forward save/load/rebind onto a second ContinuationPool with zero backing clones.
+    aot_mod = _SwaWindowScatterAotForward(
+        projected=projected, inv_freq=inv_freq, positions=positions, requests=requests, state_rows=state_rows,
+        backing=backing, k_pages=k_pages, v_pages=v_pages, k_scale=k_scale, v_scale=v_scale,
+        q_buf=q_buf, probe_k=probe_k, probe_v=probe_v,
+        heads=heads, kv_heads=kv_heads, head_dim=head_dim, eps=eps, window=window,
+        k_off=k_off, v_off=v_off, row_stride=row_stride,
+    )
+    artifact = aot_forward(aot_mod, options={"compile_threads": 1})
+    saved = tmp_path / f"swa_window_scatter_{kv_cache_dtype}.bin"
+    artifact.save_compiled_function(str(saved))
+    with saved.open("rb") as source:
+        restored = torch.compiler.load_compiled_function(source)
+
+    pool2 = ContinuationPool.allocate(cfg, shard, slots=4, pages=4, device=device, kv_dtype=kv_cache_dtype, dflash=False)
+    q_buf2 = torch.empty_like(q_ref)
+    probe_k2 = torch.empty_like(probe_k)
+    probe_v2 = torch.empty_like(probe_v)
+    rebound_mod = _SwaWindowScatterAotForward(
+        projected=projected, inv_freq=inv_freq, positions=positions, requests=requests, state_rows=state_rows,
+        backing=pool2.reserved_backing.view(pool2.kv_dtype),
+        k_pages=pool2.window_pages(layer, "key"), v_pages=pool2.window_pages(layer, "value"),
+        k_scale=k_scale, v_scale=v_scale, q_buf=q_buf2, probe_k=probe_k2, probe_v=probe_v2,
+        heads=heads, kv_heads=kv_heads, head_dim=head_dim, eps=eps, window=window,
+        k_off=k_off, v_off=v_off, row_stride=row_stride,
+    )
+    assert restored.guard_check(rebound_mod)
+    pool2.reserved_backing.fill_(0xA5)
+    q_buf2.fill_(float("nan"))
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    base_mem2 = torch.cuda.memory_allocated(device)
+    restored(rebound_mod)
+    torch.cuda.synchronize()
+    peak_delta2 = torch.cuda.max_memory_allocated(device) - base_mem2
+    assert peak_delta2 < pool2.reserved_backing.nbytes // 2, (
+        f"unexpected backing clone during aot_forward SWA scatter: peak_delta={peak_delta2}, backing={pool2.reserved_backing.nbytes}"
+    )
+    assert torch.equal(q_buf2, q_ref)
+    assert torch.equal(pool2.reserved_backing, ref_backing)
+    assert torch.equal(probe_k2, probe_k)
+    assert torch.equal(probe_v2, probe_v)
