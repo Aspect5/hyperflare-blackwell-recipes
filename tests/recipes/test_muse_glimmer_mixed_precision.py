@@ -623,10 +623,11 @@ def test_el8_loader_and_kv_scales_cuda(tmp_path):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
 )
+@torch.no_grad()
 def test_round3_nvfp4_embed_and_tensor_fp8_head_cuda(tmp_path):
+    from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from hyperflare_recipes.recipes.muse_glimmer.weights import _FP4_E2M1_TABLE
-    from ignition.preparation.tuning import PreparationSession
 
     device = torch.device("cuda:0")
     # 192 % 64 == 0 and 192 % 128 == 64 (mirrors vocab_size=202048 and TP2 rank-1 tail padding).
@@ -698,22 +699,30 @@ def test_round3_nvfp4_embed_and_tensor_fp8_head_cuda(tmp_path):
         assert head_tp2_r1.out_features == width2 == 128
         assert int(head_tp2_r1.packed.values[64:].cpu().view(torch.uint8).sum().item()) == 0
 
-    # Verify numerical parity for both rows < 128 (b12x blockscaled.mm) and rows >= 128 (scaled_mm).
+    # Verify numerical parity and CUDA-graph replay for rows < 128 (b12x blockscaled.mm) and rows >= 128 (scaled_mm).
     for rows, head_w, ref_slice in (
         (4, head_tp1, head_fp8),
         (128, head_tp1, head_fp8),
         (4, head_tp2_r1, torch.cat([head_fp8[128:192], torch.zeros((64, hidden), dtype=torch.float8_e4m3fn)], dim=0)),
     ):
-        session = PreparationSession()
         x = (torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 2.0).contiguous()
         out = torch.full((rows, head_w.out_features), float("nan"), dtype=torch.bfloat16, device=device)
-        proj = TensorFP8Projection(x, head_w, out, session=session, name=f"test_r3_head_{rows}_{head_w.out_features}")
-        session.tune()
-        with session.capture():
-            res = proj(x)
+        with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+            proj = TensorFP8Projection(
+                x, head_w, out, session=session, name=f"test_r3_head_{rows}_{head_w.out_features}"
+            )
+            assert proj.use_scaled_mm == (rows >= 128)
+            proj(x)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                proj(x)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
         x_q = (x.float() / head_i_scale.to(device)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         ref = (x_q.float() @ ref_slice.to(device).float().t()) * (float(head_w_scale.item()) * float(head_i_scale.item()))
-        assert torch.isfinite(res).all()
-        assert torch.allclose(res.float(), ref, rtol=0.05, atol=0.05)
+        assert torch.isfinite(out).all()
+        assert torch.allclose(out.float(), ref, rtol=0.05, atol=0.05)
         if head_w is head_tp2_r1:
-            assert torch.equal(res[:, 64:], torch.zeros_like(res[:, 64:]))
+            assert torch.equal(out[:, 64:], torch.zeros_like(out[:, 64:]))
