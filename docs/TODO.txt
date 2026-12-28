@@ -454,14 +454,17 @@
     export and live serving parity.
 
 [ ] Qualify Muse Glimmer fused Q/K RMSNorm + NeoX RoPE + KV cache scatter
-    (`hyperflare_recipes/recipes/muse_glimmer/qk_norm_rope.py`) through isolated
-    single-PR exported-core serving (`ignition export` + live `flare run CORE`)
-    on SM121 and discrete SM120/SM103 GPUs. CPU eligibility/validation tests,
-    offline SM120 PTX compilation, SM121 CUDA parity/graph-replay and zero-clone
-    `ContinuationPool` `torch.compile`/`compile_forward` tests, per-layer ABBA
-    benchmarks, and combined-stack SM121 TP2 `ignition export` + live
-    `flare run` serving are verified. Close when isolated exported-core serving
-    on SM121 and SM120/SM103 runs pass.
+    (`hyperflare_recipes/recipes/muse_glimmer/qk_norm_rope.py`) on discrete
+    SM120 and SM103 GPUs (and isolated single-PR TP2 / `--kv-cache-dtype bf16`
+    exported-core serving). CPU eligibility/validation tests, offline SM120 PTX
+    compilation (`BLOCK_T in (1, 4, 16)`), SM121 CUDA parity/graph-replay and
+    zero-clone `ContinuationPool` `compile_forward` + `aot_forward` save/load/rebind
+    tests (`fp8` and `bf16`), per-layer ABBA benchmarks, isolated SM121 TP1
+    `ignition export` + live `flare run` (`--mtp-draft-tokens 0` plain `decode`
+    and speculative `MTP=15` `prefill`/`verify`), and combined-stack SM121 TP2
+    `ignition export` + live `flare run` serving are verified. Close when
+    discrete SM120/SM103 and isolated TP2 / `--kv-cache-dtype bf16` exports
+    pass live serving parity.
 
 [ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
     Muse Glimmer (`muse_glimmer` / `muse-glimmer-1.5-30b-nvfp4`) at two-host
