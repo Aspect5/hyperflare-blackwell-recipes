@@ -1272,6 +1272,10 @@
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
 
+PreparedIsoCastAttention component (`hyperflare_recipes/components/isocast_attention.py`):
+- [ ] Qualify PreparedIsoCastAttention on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoCast KV cache compression.
+
 [ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
     (1) `tests/components/test_ring_commit_cuda.py` with qualification-enabled
     Heliopause on discrete SM103 and SM121 hardware, (2) a Layer-3 TP=4
