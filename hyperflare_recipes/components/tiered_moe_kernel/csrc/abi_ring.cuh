@@ -473,15 +473,26 @@ __device__ __forceinline__ RateBucketSlice load_rate_bucket_slice(
     return RateBucketSlice{erate, vr_base, vr_cap, vr_off, rr_base, rr_cap, rr_off};
 }
 
-__device__ __forceinline__ bool layer_no_nvme_needed(int64_t vcap, int64_t rcap, int E) {
+// Variable-size directories can mirror the device tier in a partial host
+// pool. Only disjoint tiers can add their capacities to establish coverage.
+__device__ __forceinline__ bool layer_no_nvme_needed(
+    int64_t vcap, int64_t rcap, int E, bool variable, bool varrate_full_fit
+) {
     if (rcap <= 0 || rcap >= E) return true;
+    if (variable) return vcap >= E || varrate_full_fit;
     return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
 }
 
-__device__ __forceinline__ bool layer_no_second_horizon_needed(int64_t vcap, int64_t rcap, int E) {
-    if (rcap <= 0) return true;
-    if (rcap >= E) return (vcap <= 0 || vcap >= E);
-    return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
+__device__ __forceinline__ bool layer_no_second_horizon_needed(
+    const uint8_t* control, const int64_t* dir_meta, const int64_t* vram_slot_byte_off, int layer, int E
+) {
+    const int64_t vcap = m_vram_cap(const_cast<int64_t*>(dir_meta), layer);
+    const int64_t rcap = m_ram_cap(const_cast<int64_t*>(dir_meta), layer);
+    // A calibrated second head can still prefetch host hits into device memory.
+    if (rcap >= E) return vcap <= 0 || vcap >= E;
+    const auto flags = query_varrate_disjoint_flags(
+        reinterpret_cast<const ControlHeader*>(control), dir_meta, vram_slot_byte_off, vcap, rcap, E);
+    return layer_no_nvme_needed(vcap, rcap, E, vram_slot_byte_off != nullptr, flags.varrate_full_fit);
 }
 
 // Partition completion_slots (>= 2, enforced by tiered_moe_init_kernel) into [0, half) for

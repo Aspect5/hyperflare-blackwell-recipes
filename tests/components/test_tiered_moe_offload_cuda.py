@@ -6506,9 +6506,9 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         for idx in range(L5 * E5)
     ]
     dev_pool5 = s_active5 * max_slab + 672 * 1024  # 168 KiB/layer -> 28 VRAM experts/layer
-    host_pool5 = 912 * 1024  # inclusive (>= 672 KiB) & partial (< 1536 KiB) -> 38 RAM experts/layer
-    # vcap + rcap = 66 >= 64 (would hit buggy `s_vcap + s_rcap >= E`), while
-    # (vcap - excl_clean_ring(28)) + rcap = 25 + 38 = 63 < 64 (passes dual-horizon scorer).
+    # 40 host slots mirror all 28 device experts. Even after subtracting the
+    # fixed-size clean ring, 25 + 40 looks full, but 24 experts are disk-only.
+    host_pool5 = 960 * 1024
     (
         control5, device_pool5, status_out5, layer_weights5, priority_order5,
         vram_slot_byte_off5, ram_slot_byte_off5, state5, canon_meta5, _active5,
@@ -6523,6 +6523,7 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
     )
     worker5.start()
     try:
+        compute_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_init_varrate(
                 state5[0], state5[1], state5[2],
@@ -6539,14 +6540,12 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
 
         vcap5_l1 = int(state5[2][16 + 4 * 1 + 1].item())
         rcap5_l1 = int(state5[2][16 + 4 * 1 + 3].item())
-        assert vcap5_l1 + rcap5_l1 >= E5 and rcap5_l1 < E5, (
-            f"expected inclusive partial overlap (vcap+rcap>=E, rcap<E), got vcap={vcap5_l1}, rcap={rcap5_l1}"
-        )
+        assert (vcap5_l1, rcap5_l1) == (28, 40)
         vram5 = state5[3].cpu().tolist()
         ram5 = state5[4].cpu().tolist()
         disk_only5 = [e for e in range(E5) if vram5[E5 + e] < 0 and ram5[E5 + e] < 0]
-        assert disk_only5
-        target5 = disk_only5[0]
+        assert len(disk_only5) == 24
+        target5, stale5 = disk_only5[:2]
         target5_idx = E5 + target5
 
         h_in5 = torch.ones((1, H_pref), dtype=torch.bfloat16, device=device)
@@ -6554,8 +6553,11 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         logits5 = torch.zeros((2 * 8 * E5,), dtype=torch.float32, device=device)
         w_router5 = torch.full((E5, H_pref), -2.0, dtype=torch.bfloat16, device=device)
         w_router5[target5, :] = 10.0
+        # A skipped score kernel would send the previous winner to the transfer ring.
+        logits5[8 * E5 + stale5] = 10000.0
 
         cmds_before5 = len(worker5.commands_seen)
+        compute_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_direct_prefetch(
                 *state5,
@@ -6571,9 +6573,8 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         compute_stream.synchronize()
         worker5.wait_idle()
         nvme_cmds5 = worker5.commands_seen[cmds_before5:]
-        assert any(cmd[0] == OPCODE_DISK_TO_HOST and cmd[1] == target5_idx for cmd in nvme_cmds5), (
-            f"inclusive partial varrate (vcap+rcap>=E, rcap<E) must still issue DISK_TO_HOST, saw {nvme_cmds5}"
-        )
+        assert logits5[8 * E5 : 9 * E5].argmax().item() == target5
+        assert [cmd[1] for cmd in nvme_cmds5 if cmd[0] == OPCODE_DISK_TO_HOST] == [target5_idx]
 
         # Case 5b: Inclusive partial varrate pool (`ram_inclusive == true`, `s_rcap < E`) must
         # NOT invert LRU, ossify VRAM slots, or force bypass-only prefetch after RAM LRU evicts
