@@ -327,6 +327,7 @@ jobs:
             tests/recipes/test_deepseek41_row_shard_prefill.py \
             tests/recipes/test_deepseek41_row_shard_attention.py \
             tests/recipes/test_deepseek41_attn_direct_share.py \
+            tests/recipes/test_deepseek41_roce_asym_half_attn.py \
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_persistent_decode.py \
             tests/recipes/test_deepseek41_trellismx.py \
