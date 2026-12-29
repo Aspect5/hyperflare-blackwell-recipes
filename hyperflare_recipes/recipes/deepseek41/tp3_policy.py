@@ -1031,7 +1031,7 @@ class DeepSeek41TP3Policy:
 
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                prune_wide_p64=True,
+                prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
                 glue_pass2=True,
