@@ -3,13 +3,15 @@
     (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
     now that `NVIDIA/hyperflare-inference#1297` has landed.
 
-[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`, BF16 and `--online-mxfp8`) on
-    SM121 (GB10), SM103 (GB300, verifying fallback from SM12x fused MXFP8
+[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`) with `--online-mxfp8` on SM121
+    (GB10). See `docs/models/dots_ocr.md` for the BF16 configuration.
+    Qualify BF16 and MXFP8 on SM103 (GB300, verifying fallback from SM12x fused MXFP8
     projections, decode megakernel, and SM120 FP8 vision attention), CUDA Green
     Context partitioned SM serving (verifying runtime `clamp_largest_axis` down
     to `min_compute_sms=2`), and `--reuse-weights` core rebuilds. Single-GPU
-    SM120 export, `qualify/disposable_replay.py`, 5-graph compiled-vs-uncompiled
-    graph replay parity, and live `flare run` serving are qualified.
+    export, disposable replay and live `flare run` image serving are qualified
+    on SM120 (BF16 and MXFP8) and SM121 (BF16). SM120 also passed five-graph
+    replay parity checks between compiled and uncompiled execution.
 
 [ ] Qualify Qwen video input (`video_url` / `<|video_pad|>` token `248057`)
     via GPU core export (`ignition export`) and native `flare run` serving
