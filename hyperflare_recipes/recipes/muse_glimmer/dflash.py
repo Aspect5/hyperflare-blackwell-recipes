@@ -13,10 +13,10 @@ from .config import PAGE_TOKENS
 from .recipe import RECIPE
 
 
-def _target_decoder(weights, tables, scratch, metadata, pool, **kwargs):
+def _target_decoder(weights, tables, scratch, metadata, pool, *, compact_logits: bool = False, **kwargs):
     from .decoder import PreparedDecoder
 
-    return PreparedDecoder(weights, scratch, metadata, pool, **kwargs)
+    return PreparedDecoder(weights, scratch, metadata, pool, compact_logits=compact_logits, **kwargs)
 
 
 class SpeculativePreparation(DFlash2Preparation):
@@ -38,5 +38,6 @@ class SpeculativePreparation(DFlash2Preparation):
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
             head_activation_mode=projection_activation_mode(weights.head),
+            convolution_runtime=embedding_runtime,
             **kwargs,
         )
