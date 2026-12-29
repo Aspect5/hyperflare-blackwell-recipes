@@ -673,6 +673,20 @@ class TieredMoeOffloadParameters(ParameterGroup):
              "knapsack priorities; omitted learned exports fetch the pinned checkpoint from "
              "local-inference-lab/hyperflare-offload-predictors",
     )
+    placement_profile: str | None = param(
+        None,
+        flag="--offload-placement-profile",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="offload_placement_profile",
+        dict_key="offload_placement_profile",
+        scope=ParameterScope.DEPLOYMENT,
+        help="set initial layer shares and expert priorities from a JSON usage profile on an offload-only export",
+    )
+    placement_sha256: str | None = param(
+        None, cli=False, value_type=str, in_dict=False,
+        manifest_key="offload_placement_sha256", scope=ParameterScope.TARGET_WEIGHT,
+    )
     extents_dir: str | None = param(
         None,
         flag="--offload-extents-dir",
@@ -748,6 +762,26 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
                 f"got {self.default_multi_gpu_predictor!r}"
             )
+
+        if self.placement_profile is not None and self.placement_sha256 is None:
+            from hyperflare_recipes.components.offload_placement import PlacementProfile
+
+            try:
+                profile = PlacementProfile.read(self.placement_profile)
+            except (OSError, ValueError) as exc:
+                raise UsageError(f"--offload-placement-profile: {exc}") from exc
+            object.__setattr__(self, "placement_sha256", profile.sha256)
+
+    def from_manifest(self, values):
+        path = values.get("offload_placement_profile")
+        digest = values.get("offload_placement_sha256")
+        if path is None and digest is None:
+            return super().from_manifest(values)
+        import re
+
+        if not isinstance(path, str) or not path or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise UsageError("placement profile requires a path and SHA-256 in the preparation manifest")
+        return replace(super().from_manifest(values), offload_only=True)
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -881,10 +915,13 @@ class TieredMoeOffloadParameters(ParameterGroup):
             and world_size is not None
             and world_size > 1
             and self.default_multi_gpu_predictor == "none"
+            and self.placement_profile is None
         )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.placement_profile is not None and not (self.enabled and self.offload_only):
+            raise UsageError("--offload-placement-profile requires --enable-offload --offload-only")
         if self.offload_only and not self.enabled:
             raise UsageError("--offload-only requires --enable-offload")
         if self.offload_only and context.command is not None and context.command != "export":
@@ -1099,6 +1136,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.append("--offload-only")
         if self.predictor_mode != "auto":
             args.extend(["--offload-predictor", self.predictor_mode])
+        if self.placement_profile is not None:
+            args.extend(["--offload-placement-profile", self.placement_profile])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
         if (

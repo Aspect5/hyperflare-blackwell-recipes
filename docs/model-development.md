@@ -55,7 +55,7 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     `--draft-body-quantization`, `--markov-head-quantization`)
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
     `--offload-predictor auto|learned|direct|none`,
-    `--offload-predictor-weights`, `--offload-extents-dir`,
+    `--offload-predictor-weights`, `--offload-placement-profile`, `--offload-extents-dir`,
     `--offload-max-concurrency`): on SM120/SM121 packed FP4 MoE recipes,
     `--enable-offload` exports one unified core with fixed-residency and 3-tier
     offload deployments sharing 4 KiB-aligned routed-expert slabs. Unified
@@ -65,7 +65,10 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     explicit concurrency, and clamping any larger explicit `--image-concurrency`
     on the offload child). Add `--offload-only` to omit the resident deployment,
     which clamps omitted concurrency/speculation defaults to leaner offload
-    bounds.
+    bounds. An [expert placement profile](model-preparation.md#initial-expert-placement)
+    supplies the two startup tensors for an offload-only export. Each rank
+    validates the profile against its packed experts before recording the
+    directory initializer.
 - Put single-recipe options on a recipe-local `RecipeParameters` subclass via
   `param(...)`, overriding hooks (`validate`, `filter_world_sizes`,
   `adjust_weights_bytes`, `adjust_rank_costs`, `manifest_parameters`,

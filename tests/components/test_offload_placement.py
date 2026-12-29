@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Startup tables produced by the shared offload export path."""
+
+import argparse
+from dataclasses import replace
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.offload_placement import PlacementProfile
+from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, _placement_tensors
+from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as deepseek
+from hyperflare_recipes.recipes.qwen38.recipe import RECIPE as qwen
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, ParameterScope
+
+
+def _usage(path, counts):
+    path.write_text(json.dumps({"format": "tiered-moe-usage-v1", "counts": counts}))
+    return str(path)
+
+
+def _attach(group, tmp_path, *, world_size=1, rank=0):
+    return TieredMoeAttachment.configure(
+        group, model_tag="fixture", num_layers=2, num_experts=4, top_k=2, hidden_size=256, intermediate_size=256,
+        kernel_cache=tmp_path, external_experts=True, world_size=world_size, rank=rank,
+    )
+
+
+@pytest.mark.parametrize("recipe", [deepseek, qwen], ids=["deepseek", "qwen"])
+def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
+    defaults = recipe.parameters
+    context = ParameterContext(
+        recipe=recipe, command="export", checkpoint=recipe.checkpoints[0],
+        world_size=1, root=defaults, defaults=defaults,
+    )
+    parser = argparse.ArgumentParser()
+    defaults.add_arguments(parser, context)
+    path = tmp_path / "counts.json"
+    flag = "--offload-placement-profile"
+    args = ["--enable-offload", "--offload-only", "--offload-predictor", "none", flag,
+            _usage(path, [[0, 1, 2, 1], [6, 0, 1, 1]])]
+    params = defaults.resolve(parser.parse_args(args), None, "", context)
+    ctx = replace(context, root=params)
+    params.validate(ctx)
+    group = params.tiered_moe_offload
+    assert group.reproduction_args(ctx) == args
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    entries = params.manifest_parameters(ctx)
+    assert ("offload_placement_sha256", ParameterScope.TARGET_WEIGHT, digest) in entries
+    values = {key: value for key, _, value in entries}
+    restored = defaults.from_manifest(values).tiered_moe_offload
+    assert restored == group
+    attached = _attach(restored, tmp_path)
+    assert attached.identity_fields()["tiered_moe_placement_sha256"] == digest
+    shares, order = _placement_tensors(attached.config, attached.packer)
+    assert torch.equal(shares, torch.tensor([1 / 3, 2 / 3], dtype=torch.float32))
+    assert shares.is_contiguous() and shares.dtype == torch.float32
+    assert order.is_contiguous() and order.dtype == torch.int32
+    assert order.tolist() == [[2, 1, 3, 0], [0, 2, 3, 1]]
+
+    _usage(path, [[1, 0, 2, 1], [6, 0, 1, 1]])
+    changed = defaults.resolve(parser.parse_args(args), None, "", context).tiered_moe_offload
+    assert attached.identity_fields() != TieredMoeAttachment.identity_fields_for(changed)
+    with pytest.raises(ValueError, match="changed"):
+        _placement_tensors(attached.config, attached.packer)
+    path.unlink()
+    assert defaults.from_manifest(values).tiered_moe_offload == group
+    for key in ("offload_placement_profile", "offload_placement_sha256"):
+        with pytest.raises(UsageError, match="manifest"):
+            defaults.from_manifest({k: v for k, v in values.items() if k != key})
+        with pytest.raises(UsageError, match="manifest"):
+            defaults.from_manifest({**values, key: 1})
+    with pytest.raises(UsageError, match=flag):
+        defaults.resolve(parser.parse_args(args), None, "", context)
+
+
+def test_placement_requires_an_offload_export(tmp_path):
+    base = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
+    context = ParameterContext(command="export")
+    default = _attach(base, tmp_path)
+    assert _placement_tensors(default.config, default.packer) is None
+    assert all("placement" not in key for key, _, _ in base.manifest_parameters(context))
+    assert "tiered_moe_placement_sha256" not in TieredMoeAttachment.identity_fields_for(base)
+    profile = _usage(tmp_path / "counts.json", [[1, 0], [0, 1]])
+    for enabled in (True, False):
+        with pytest.raises(UsageError, match="--offload-placement-profile"):
+            replace(base, enabled=enabled, placement_profile=profile).validate(context)
+    group = replace(base, offload_only=True, placement_profile=profile)
+    with pytest.raises(ValueError, match="dimensions"):
+        attached = _attach(group, tmp_path)
+        _placement_tensors(attached.config, attached.packer)
+
+
+def test_placement_overrides_demand_only_knapsack_without_disabling_lookahead(tmp_path):
+    base = TieredMoeOffloadParameters(
+        enabled=True, offload_only=True, default_predictor_model="fixture", default_multi_gpu_predictor="none",
+    )
+    assert base.uses_default_knapsack(world_size=2)
+    group = replace(base, placement_profile=_usage(tmp_path / "counts.json", [[1, 0], [0, 1]]))
+    assert not group.uses_default_knapsack(world_size=2)
+    resolved = TieredMoeAttachment.resolve_parameters(group, model_tag="fixture", world_size=2)
+    assert resolved.predictor_mode == "none" and resolved.predictor_weights is None
+    assert group.resolved_predictor_mode(world_size=1) == "learned"
+    assert replace(group, predictor_mode="direct").resolved_predictor_mode(world_size=2) == "direct"
+
+
+@pytest.mark.parametrize("counts", [
+    None, [], [[]], [0], [[0, 0]], [[1], [1, 2]], [[1, -1]], [[True]], [[1.5]], [["1"]],
+    [[float("nan")]], [[float("inf")]], [[1], [10 ** 40]], [[10 ** 400]],
+])
+def test_invalid_usage_counts(tmp_path, counts):
+    with pytest.raises(UsageError, match="--offload-placement-profile"):
+        TieredMoeOffloadParameters(placement_profile=_usage(tmp_path / "counts.json", counts))
+
+
+@pytest.mark.parametrize("payload", [
+    '[]', '{}', '{"format":"tiered-moe-usage-v1","counts":[[1]],"counts":[[2]]}',
+    '{"format":"tiered-moe-usage-v1","counts":[[1]],"unused":true}',
+])
+def test_invalid_placement_fields(tmp_path, payload):
+    path = tmp_path / "profile.json"
+    path.write_text(payload)
+    with pytest.raises(ValueError):
+        PlacementProfile.read(path)
+
+
+def _ranked_profile(path, **changes):
+    # Each rank holds one half of each intermediate projection.
+    geometry = [[98304, 147456], [[0, 1, 0, 1], [1, 0, 1, 0]]]
+    data = {
+        "format": "trellismx-placement-v1",
+        "rate_sha256": hashlib.sha256(json.dumps(geometry, separators=(",", ":")).encode()).hexdigest(),
+        "layer_weights": [3, 1],
+        "priority_order": [[1, 3, 0, 2], [3, 0, 1, 2]],
+    }
+    path.write_text(json.dumps({**data, **changes}))
+    return str(path)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_size_bound_placement_uses_packed_rank_layout(tmp_path, rank):
+    path = _ranked_profile(tmp_path / "profile.json")
+    params = TieredMoeOffloadParameters(enabled=True, offload_only=True, placement_profile=path)
+    packer = _attach(params, tmp_path, world_size=2, rank=rank).packer
+    with pytest.raises(ValueError, match="packed TrellisMX"):
+        _placement_tensors(packer.config, packer)
+    for layer, codes in enumerate(([0, 2, 0, 2], [2, 0, 2, 0])):
+        words = 2 * (16 + 24) * 256
+        streams = SimpleNamespace(
+            experts=4, hidden=256, intermediate=256, rate_set=("k2", "k3"),
+            expert_rate=torch.tensor(codes, dtype=torch.int32),
+            w13_stream=torch.zeros(2 * words, dtype=torch.int32), w2_stream=torch.zeros(words, dtype=torch.int32),
+            sidecar_manifest_sha256="1" * 64,
+        )
+        packer.attach_resident_layer(layer, SimpleNamespace(_trellismx_p8_runtime=streams))
+    packer.finalize()
+    shares, order = _placement_tensors(packer.config, packer)
+    assert shares.tolist() == [0.75, 0.25]
+    assert order.tolist() == [[1, 3, 0, 2], [3, 0, 1, 2]]
+    packer.expert_rates_cpu[0] = packer.expert_rates_cpu[0].flip(0)
+    with pytest.raises(ValueError, match="rate_sha256"):
+        _placement_tensors(packer.config, packer)
+
+
+@pytest.mark.parametrize("fields", [
+    {"rate_sha256": "bad"}, {"layer_weights": [False, 1]}, {"layer_weights": [float("inf"), 1]},
+    {"layer_weights": [0, 1]}, {"layer_weights": [1]}, {"layer_weights": [1e308, 1e308]},
+    *({"priority_order": [[0, 1, 2], row]} for row in ([1, 1, 2], [0, 1], [0, -1, 2], [0, True, 2], [0, 1, 3])),
+])
+def test_invalid_size_bound_placement(tmp_path, fields):
+    with pytest.raises(ValueError):
+        PlacementProfile.read(_ranked_profile(tmp_path / "profile.json", **fields))

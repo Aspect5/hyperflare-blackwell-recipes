@@ -215,6 +215,44 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
 
+### Initial expert placement
+
+Use `--offload-placement-profile PATH` with `--enable-offload --offload-only`
+to seed the expert directory from a representative workload. For example,
+to use demand-only transfers after startup, run
+
+```sh
+.venv/bin/ignition export MODEL --gpus 0 --enable-offload --offload-only \
+  --offload-predictor none --offload-placement-profile usage.json
+```
+
+Build `usage.json` from routed expert IDs in the model's packed layer order.
+For each step and layer, increment each distinct expert's count once across
+all valid rows. Omit padding and shared experts. A two-layer model with four
+routed experts per layer could use
+
+```json
+{"format":"tiered-moe-usage-v1","counts":[[0,1,2,1],[6,0,1,1]]}
+```
+
+Each row needs a nonnegative integer for every expert and a positive sum.
+The row sums give the layers their relative shares of the pool. The first
+layer in the example gets a third of the budget and ranks experts 2, 1, 3,
+then 0. Ties favor the lower ID. The directory still accounts for slab sizes,
+bypass space and the available host and device memory.
+
+An export can also read a `trellismx-placement-v1` JSON object with
+`layer_weights` (one positive weight per layer), `priority_order` (one
+permutation per layer) and `rate_sha256`. This digest is the lowercase SHA-256
+of the compact JSON encoding of `[full_expert_bytes_by_rate, rate_ids_by_layer]`
+with no whitespace. The exporter checks it against the packed sizes and rate
+indices on each rank.
+
+The profile takes precedence over predictor placement data. Lookahead still
+uses the selected predictor. Keep the profile for re-export. Its path and
+content digest enter the preparation manifest, and serving uses the exported
+tensors. Omitting the flag preserves the recipe's default placement.
+
 ## Official recipe catalog
 
 All 29 recipes registered in
