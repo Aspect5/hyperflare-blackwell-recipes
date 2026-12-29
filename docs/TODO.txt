@@ -1205,3 +1205,14 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Qualify single-launch GDN speculative commit on SM121
+    (`hyperflare_recipes/components/gdn_recovery.py`, `PreparedGDNCommit`)
+    through full `ignition export` and live `flare run CORE` speculative
+    serving on `qwen38` and `qwen38_dense` checkpoints on SM121 (GB10), and
+    confirm non-regression on discrete SM120 and SM103 hosts. Verified so far:
+    CPU capability-policy unit tests, SM121 CUDA parity/graph-replay tests, and
+    54-point cold-DRAM interleaved A/B/B/A `PreparedGDNCommit` benchmarks on
+    GB10; full Qwen3.8 safetensors checkpoints and discrete SM120/SM103 hardware
+    were unavailable on the test host. Close once exported-core serving on
+    SM121 and CUDA runs on SM120/SM103 pass.
