@@ -695,6 +695,19 @@ class TieredMoeOffloadParameters(ParameterGroup):
         help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
              "(single integer N or per-TP schedule TP:N,... for unified --tp export; default: 4)",
     )
+    staging_limit: int | None = param(
+        None,
+        flag="--offload-staging-limit",
+        metavar="N",
+        value_type=int,
+        min_value=2,
+        max_value=256,
+        manifest_key="offload_staging_limit",
+        dict_key="offload_staging_limit",
+        scope=ParameterScope.DEPLOYMENT,
+        help="cap the recipe's decode and prefill expert staging slots per rank. Smaller limits can "
+             "leave more device memory for persistent experts and require more passes per layer",
+    )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_multi_gpu_predictor: str | None = None
@@ -900,6 +913,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 )
             if self.offload_max_concurrency is not None:
                 raise UsageError("--offload-max-concurrency requires --enable-offload")
+            if self.staging_limit is not None:
+                raise UsageError("--offload-staging-limit requires --enable-offload")
             if self.extents_dir is not None and any(
                 gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
@@ -1019,6 +1034,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
             offload_only=False,
             predictor_mode="auto",
             predictor_weights=None,
+            staging_limit=None,
             extents_dir=extents_dir,
             offload_max_concurrency=None,
             auto_extents_dir=auto_extents_dir,
@@ -1070,6 +1086,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
                     "--offload-max-concurrency",
+                    "--offload-staging-limit",
                 ),
                 extra_args=("--offload-extents-dir", extents_dir),
                 optional_on_capacity_error=optional_resident,
@@ -1101,6 +1118,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
+        if self.staging_limit is not None:
+            args.extend(["--offload-staging-limit", str(self.staging_limit)])
         if (
             self.offload_max_concurrency is not None
             and not self.offload_only

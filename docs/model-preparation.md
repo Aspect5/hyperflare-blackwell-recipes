@@ -192,6 +192,22 @@ alongside universal `ignition` flags (`--max-concurrency`,
   buffers `Opaque` when resident slab sharing is active through
   `--enable-offload` or `--offload-extents-dir`, or when
   `--expert-scale-compression csf` is enabled).
+
+  `--offload-staging-limit N` caps the per-rank decode and prefill staging
+  capacities independently. It applies only to the offload deployment. Use
+  an integer from the larger of 2 and the number of experts selected per
+  token through 256. Omitting the option keeps both recipe defaults. A limit
+  above a default leaves that capacity unchanged.
+
+  The temporary slots can hold one decode pass or two consecutive prefill
+  waves. A smaller limit can leave more of the device pool available for
+  persistent experts. It can also increase the number of passes and change
+  floating-point reduction order. For example, with 128 slots and six routes
+  per token, a limit of 96 still fits all 16 rows of a demand-only decode.
+  A limit of 16 sends that batch through tiled execution. Other constraints
+  such as predictor width can select tiled execution even when all routes fit.
+  The limit leaves checkpoint precision and request concurrency unchanged.
+
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
