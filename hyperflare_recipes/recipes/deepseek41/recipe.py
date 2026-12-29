@@ -748,7 +748,8 @@ class DeepSeek41Parameters(RecipeParameters):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
             # unified-memory GPUs (>16 GiB), tight integrated preparation zeroes that 1 GiB
-            # growth reserve while host_memory retains the 8 GiB OS headroom, checkpoint and
+            # growth reserve (and caps integrated host headroom at 2 GiB during tuning and
+            # forward compilation on >64 GiB TP=2 resident TrellisMX), checkpoint and
             # sidecar page cache is dropped after load, and plan.reserve_bytes still adds on top.
             return 0
         if (

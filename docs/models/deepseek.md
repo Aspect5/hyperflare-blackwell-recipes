@@ -196,7 +196,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   unified free memory during tuning, compilation, and capture. Tight integrated
   preparation budgets (`0` bytes tuning-growth reserve and `256 MiB`
   compile-worker device budget) apply on integrated GPUs for EXL3 checkpoints,
-  TP3 exports, and TP2 resident TrellisMX exports (non-offload).
+  TP3 exports, and TP2 resident TrellisMX exports (non-offload); for resident
+  TP2 TrellisMX on `> 64 GiB` integrated GPUs, `deepseek41` also caps
+  Ignition's integrated host headroom at `2 GiB` during `session.tune()` and
+  `capture_forwards()`.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
