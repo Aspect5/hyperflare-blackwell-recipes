@@ -285,6 +285,7 @@ jobs:
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_glm53_kda_projections.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
+            tests/recipes/test_glm53_draft_norm.py \
             tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_glm54_dcp4.py \
             tests/recipes/test_ling33_recipe.py \
