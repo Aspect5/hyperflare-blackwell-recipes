@@ -1,7 +1,12 @@
-[ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) on SM103 and SM121
-    (non-FP8-TMA ViT fallback) and collapse temporary compatibility probes
-    (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
-    now that `NVIDIA/hyperflare-inference#1297` has landed.
+[ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) with Layer-3
+    `ignition export` and live `flare run` on SM103 (non-FP8-TMA ViT fallback)
+    and SM121 (including `--online-mxfp8` FP8-TMA ViT scopes; Layer-2 SM121
+    CUDA parity and `CUDAGraph` replay are verified, while full checkpoint
+    export and serving were blocked by the absence of a local
+    `nvidia/Nemotron-3.5-Parse` checkpoint on the GB10 host), and collapse
+    temporary compatibility probes (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and
+    `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`) now that
+    `NVIDIA/hyperflare-inference#1297` has landed.
 
 [ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`) with `--online-mxfp8` on SM121
     (GB10). See `docs/models/dots_ocr.md` for the BF16 configuration.
