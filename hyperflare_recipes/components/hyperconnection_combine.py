@@ -46,7 +46,6 @@ _PLE_COMBINE_DOWN_STAGES2_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _TILED_REDUCE_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _EMBED_INIT_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
 _COMBINE_ONLY_MLP_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
-_PLE_COMBINE_DOWN_R320_STAGES3_SMEM_FLOOR_BYTES = 128 * 1024
 
 
 @triton.autotune(configs=[_COMBINE_NORM_CONFIG], key=[])
@@ -2286,21 +2285,31 @@ def _device_max_shared_memory_optin(device: torch.device) -> int | None:
     return int(limit) if int(limit) > 0 else None
 
 
-def _ple_combine_down_stage_candidates(lowrank: int, max_shared_bytes: int | None) -> tuple[int, ...]:
+def _ple_combine_down_block_m(lowrank: int) -> int:
+    """Return ``BM`` for ``_ple_combine_down_factored_split4``.
+
+    At ``R > 256`` (``R=320``), ``BM=32`` holds a 32x320 FP32 accumulator tile
+    that spills to local memory (255 regs, 120 B stack on SM121) and exceeds
+    SM120/SM121's 99 KiB per-block shared-memory limit at ``num_stages=3``
+    (111,104 B). Halving ``BM`` to 16 keeps registers spill-free (144 regs, 0 B
+    stack) and reduces 3-stage shared memory to 96,768 B (within 99 KiB).
+    """
+    return 16 if lowrank > 256 else 32
+
+
+def _ple_combine_down_stage_candidates(
+    lowrank: int,
+    max_shared_bytes: int | None,
+) -> tuple[int, ...]:
     """Return candidate pipeline stages for ``_ple_combine_down_factored_split4``.
 
-    With ``R > 256``, the kernel pipelines both the 256-column and 64-column weight tiles
-    simultaneously alongside three BF16 input tiles; ``num_stages=3`` exceeds SM120/SM121's
-    99 KiB (101,376 B) per-block shared-memory limit (111,104 B on Triton 3.8), so devices
-    below 128 KiB opt-in SMEM select ``num_stages=2`` directly while keeping ``num_stages=3``
-    for ``R <= 256`` and larger-SMEM architectures such as SM103 (228 KiB).
+    With ``_ple_combine_down_block_m(lowrank)`` (``BM=16`` for ``R > 256``,
+    ``BM=32`` for ``R <= 256``), ``num_stages=3`` fits within SM120/SM121's
+    99 KiB (101,376 B) per-block shared-memory limit, so warmup tries
+    ``(3, 2)`` and relies on the ``shared > hw_smem`` / ``_init_handles()``
+    fallback if a compiler build exceeds the device limit.
     """
-    if (
-        lowrank > 256
-        and max_shared_bytes is not None
-        and max_shared_bytes < _PLE_COMBINE_DOWN_R320_STAGES3_SMEM_FLOOR_BYTES
-    ):
-        return (2,)
+    del lowrank, max_shared_bytes
     return (3, 2)
 
 
@@ -2333,7 +2342,7 @@ def warmup_ple_combine_down_no_norm(
         or not down_weight.is_contiguous()
     ):
         raise ValueError(f"ple_combine_down_no_norm requires contiguous BF16 [>={out_rows}, {4 * hidden}] down_weight")
-    bm, bk = 32, 64
+    bm, bk = _ple_combine_down_block_m(lowrank), 64
     cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
     cn_options = {
         "EPS": float(eps),
@@ -2419,7 +2428,11 @@ def launch_ple_combine_down_no_norm(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if len(spec) == 5:
         cn_grid, cn_options, red_grid, red_options, expected_tokens = spec
-        cn_stages = 2 if int(cn_options.get("R", red_options["R"])) > 256 else _TILED_DOWN_NO_NORM_CONFIG.num_stages
+        cn_stages = (
+            2
+            if int(cn_options.get("R", red_options["R"])) > 256 and int(cn_options.get("BM", 32)) > 16
+            else _TILED_DOWN_NO_NORM_CONFIG.num_stages
+        )
     elif len(spec) == 6:
         cn_grid, cn_options, red_grid, red_options, expected_tokens, cn_stages = spec
     else:
