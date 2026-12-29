@@ -841,6 +841,15 @@
     Close once each remaining configuration passes core export and native
     serving parity checks.
 
+[ ] Qualify `--bpe-shadow-guard` (`hyperflare_recipes/components/bpe_shadow_guard.py`)
+    with full Layer-3 `ignition export` and live `flare run CORE` multi-GPU TP
+    serving on `kimi3` / `kimi31` (both enabled and omitted, including
+    speculative rounds). Layer-1 CPU/`TRITON_INTERPRET=1`/recipe-wiring tests
+    and Layer-2 SM120 CUDA compilation, `torch.compile(fullgraph=True)`, CUDA
+    Graph replay, NaN-poisoned scratch, and real Kimi-K3.1-Pro checkpoint
+    discovery/logit reproduction are verified. Close once exported-core
+    multi-GPU serving passes parity and throughput qualification.
+
 [ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
     4B/9B dense replacement checkpoints) `ignition export` and native
     `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
