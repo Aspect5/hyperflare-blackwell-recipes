@@ -73,10 +73,15 @@
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
 - **Text precision and KV storage:** Target text layers support both
   `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
-  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, and either `W4A16_NVFP4`
-  (expanded on load) or unquantized `BF16` embeddings and `lm_head`. When the
+  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
+  `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
   checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks
-  `lm_head` to `MXFP8` on load (leaving the DFlash2 draft body unchanged). Each
+  `lm_head` to `MXFP8` on load (leaving the DFlash2 draft body unchanged);
+  native per-tensor `FP8` `lm_head` checkpoints (such as
+  `original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD` rev `b65c2b7376`,
+  qualified at TP2 on SM121 with FP8 KV, vision, and DFlash2 without
+  `--online-mxfp8`) load directly via `TensorFP8Weight`. Each
   continuation stores 39 circular sliding windows of 2,048 tokens; the 13
   global NoPE layers use 128-token paged KV storage.
   `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with

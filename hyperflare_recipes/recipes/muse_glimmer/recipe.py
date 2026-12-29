@@ -50,8 +50,13 @@ _DRAFT_BYTES = 1_870_207_632 + 5 * (2048 * 6656 * 9 // 16 + 4)
 _EMBEDDING_EXPANSION = 202048 * 6656 * (32 - 9) // 16 - 4
 # Exact byte deltas when switching projections from W4A16_NVFP4 (18/32 B/elem) to checkpoint-native
 # MXFP8 (34/32 B/elem, retaining scale_rows and scale_mma), online MXFP8 (33/32 B/elem with
-# retain_scale_rows=False), or BF16 (64/32 B/elem).
+# retain_scale_rows=False), per-tensor FP8 (33/32 B/elem for E4M3 values + unit scale_mma plus
+# row-pad and unit block_scale overhead), or BF16 (64/32 B/elem).
 _HEAD_ELEMS = 202048 * 6656
+_TENSOR_FP8_HEAD_EXTRA_BYTES = (
+    ((((202048 + 127) // 128) * 128) - 202048) * (6656 // 32)
+    + ((202048 + 127) // 128) * (6656 // 128) * 4
+)
 _VISION_FC1_LAYER_ELEMS = 8960 * 1536
 _BF16_TO_MXFP8_HEAD_SAVINGS = _HEAD_ELEMS * (64 - 33) // 32
 # One image slot stores VISION_FEATURES x VISION_WIDTH BF16 embeddings in the VisionState arena.
@@ -196,6 +201,8 @@ def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool]:
         text_bytes += _HEAD_ELEMS * (64 - 18) // 32
     elif head_entry.get("quant_algo") == "MXFP8":
         text_bytes += _HEAD_ELEMS * (34 - 18) // 32
+    elif head_entry.get("quant_algo") == "FP8":
+        text_bytes += _HEAD_ELEMS * (33 - 18) // 32 + _TENSOR_FP8_HEAD_EXTRA_BYTES
     for layer in range(cfg.layers):
         base = f"{PREFIX}.layers.{layer}.self_attn"
         if quant[f"{base}.q_proj"].get("quant_algo") == "MXFP8":
