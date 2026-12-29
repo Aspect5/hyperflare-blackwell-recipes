@@ -1342,6 +1342,10 @@ PreparedIsoCastAttention component (`hyperflare_recipes/components/isocast_atten
     were unavailable on the test host. Close once exported-core serving on
     SM121 and CUDA runs on SM120/SM103 pass.
 
+PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_indexer.py`):
+- [ ] Qualify PreparedIsoIndexSelector on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoIndex 2-bit sparse selection.
+
 [ ] Qualify Qwen3.8 / Qwen4-35B `VisionScratch` `GraphBufferPool` aliasing and
     `CoreStorage.scratch_pool().retire()` (`hyperflare_recipes/recipes/qwen38/bootstrap.py`)
     through full multimodal `ignition export` and live `flare run CORE` serving
