@@ -485,6 +485,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def engram_presharded(self) -> str | None:
+        return self.parameters.engram_presharded
+
+    @property
     def dcp(self) -> bool:
         if hasattr(self.parameters, "dcp_enabled"):
             return bool(self.parameters.dcp_enabled)
@@ -643,6 +647,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.engram_presharded is not None:
+                raise ValueError("reference SM103 preparation does not support --engram-presharded")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -655,6 +661,8 @@ class PreparationConfig(BasePreparationConfig):
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
         if self.is_exl3:
+            if self.engram_presharded is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
             if self.tiered_moe_offload.uses_shared_extents:
                 raise ValueError(
                     "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
@@ -2425,6 +2433,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    engram_presharded_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2442,6 +2451,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if engram_presharded_sha256 is not None:
+        payload["engram_presharded_sha256"] = engram_presharded_sha256
     return payload
 
 
@@ -2864,6 +2875,8 @@ def _prepare_rank_impl(
         if cfg_file.is_file():
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
     if is_exl3:
+        if config.engram_presharded is not None:
+            raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
         if is_sm103(device):
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
@@ -3037,6 +3050,7 @@ def _prepare_rank_impl(
         lcm_shards=lcm_shards,
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        engram_presharded=config.engram_presharded,
     )
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
@@ -3345,6 +3359,7 @@ def _prepare_rank_impl(
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
