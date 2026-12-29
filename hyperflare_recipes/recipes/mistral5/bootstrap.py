@@ -540,19 +540,6 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.localspark.mtp_local_window
 
     @property
-    def speculative_widths(self) -> tuple[int, ...]:
-        base = super().speculative_widths
-        if (
-            self.parameters.speculation is not None
-            and self.parameters.speculation.adaptive
-            and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
-            and 3 not in base
-        ):
-            return tuple(sorted((*base, 3)))
-        return base
-
-    @property
     def lm_head_quantization(self) -> str | None:
         return self.parameters.lm_head_quantization.lm_head_quantization
 

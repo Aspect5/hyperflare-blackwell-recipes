@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import hashlib
 import json
 from pathlib import Path
@@ -525,6 +525,20 @@ class LocalSparkParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class _Mistral5SpeculationParameters(SpeculationParameters):
+    """Adaptive verification width catalog for Mistral 5, adding W=3 and W=5."""
+
+    @property
+    def widths(self) -> tuple[int, ...]:
+        base = super().widths
+        if not self.adaptive or self.packed_verification:
+            return base
+        max_width = self.draft_tokens + 1
+        extra = tuple(w for w in (3, 5) if w < max_width and w not in base)
+        return tuple(sorted((*base, *extra))) if extra else base
+
+
+@dataclass(frozen=True)
 class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
     """Checkpoint-aware tiered MoE offload weight budgeting for Mistral 5 Nano and Flash."""
 
@@ -656,6 +670,14 @@ class Mistral5Parameters(RecipeParameters):
     localspark: LocalSparkParameters = LocalSparkParameters()
 
     def __post_init__(self) -> None:
+        if type(self.speculation) is SpeculationParameters:
+            object.__setattr__(
+                self,
+                "speculation",
+                _Mistral5SpeculationParameters(
+                    **{f.name: getattr(self.speculation, f.name) for f in fields(SpeculationParameters)}
+                ),
+            )
         if type(self.mixed_prefill) is MixedPrefillParameters:
             object.__setattr__(
                 self,
@@ -931,7 +953,7 @@ RECIPE = Recipe(
         max_concurrency=8,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=SpeculationParameters(
+        speculation=_Mistral5SpeculationParameters(
             draft_tokens=3,
             max_draft_tokens=7,
             token_capacity=64,
