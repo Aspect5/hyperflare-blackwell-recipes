@@ -1388,3 +1388,14 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     production-capacity `CoreStorage.scratch_pool().retire()` GPU memory A/B;
     `RadixArk/GLM-5.4-NVFP4` safetensors were absent on the test host. Close
     once full multimodal export and live serving pass.
+
+[ ] Verify `ergo_split_down` dynamic `active_sms` persistent prefill launch
+    (`hyperflare_recipes/components/csrc/ergo_split_down.cu`,
+    `hyperflare_recipes/components/ergo_split_down.py`, and
+    `hyperflare_recipes/components/megamoe.py`) on physical SM103 (Blackwell
+    Ultra) hardware with `FLARE_RUN_CUDA_TESTS=1 pytest tests/recipes/test_ergo_sm103.py`,
+    including `limit_active_sm_count` / Green Context partitions and full Ergo
+    `ignition export` + `flare run` validation. Verified so far: `nvcc`
+    `-gencode=arch=compute_103a,code=sm_103a` extension compilation and CPU
+    contract tests; physical SM103 hardware was unavailable on the test host.
+    Close once SM103 runtime CUDA tests pass.
