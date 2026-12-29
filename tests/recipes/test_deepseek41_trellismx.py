@@ -1915,8 +1915,9 @@ def test_direct_safetensors_loader_no_double_close_on_buffered_reopen_failure(tm
     assert closed_fds == opened_fds
 
 
-def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_path, monkeypatch):
-    """A weight-bank tensor at an odd byte offset executes the misaligned clone path without pinning its span mmap."""
+@pytest.mark.parametrize("prefix_size", [137, 138, 139, 140])
+def test_direct_safetensors_loader_weight_bank_word_alignment(tmp_path, monkeypatch, prefix_size):
+    """Only word-aligned banks may retain the span mapping."""
     import json
     import mmap
     import os
@@ -1927,16 +1928,16 @@ def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_pat
         pytest.skip("requires POSIX os.preadv and MAP_ANONYMOUS")
 
     gen = torch.Generator().manual_seed(456)
-    expected_prefix = torch.randint(0, 256, (137,), generator=gen, dtype=torch.uint8)
+    expected_prefix = torch.randint(0, 256, (prefix_size,), generator=gen, dtype=torch.uint8)
     expected_k2 = torch.randint(-32768, 32768, (32,), generator=gen, dtype=torch.int16)
     prefix_bytes = expected_prefix.numpy().tobytes()
     k2_bytes = expected_k2.numpy().tobytes()
-    assert len(prefix_bytes) == 137 and len(k2_bytes) == 64
+    assert len(prefix_bytes) == prefix_size and len(k2_bytes) == 64
 
     header_obj = {
         "__metadata__": {"schema": "misaligned-test"},
-        "prefix_u8": {"dtype": "U8", "shape": [137], "data_offsets": [0, 137]},
-        "w13_trellis_k2": {"dtype": "I16", "shape": [32], "data_offsets": [137, 137 + 64]},
+        "prefix_u8": {"dtype": "U8", "shape": [prefix_size], "data_offsets": [0, prefix_size]},
+        "w13_trellis_k2": {"dtype": "I16", "shape": [32], "data_offsets": [prefix_size, prefix_size + 64]},
     }
     header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
     pad = (-len(header_bytes)) % 8
@@ -1963,11 +1964,17 @@ def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_pat
     assert got["w13_trellis_k2"].dtype == torch.int16
     assert got["w13_trellis_k2"].shape == (32,)
     assert torch.equal(got["w13_trellis_k2"], expected_k2)
-    assert got["w13_trellis_k2"].untyped_storage().data_ptr() % 2 == 0
+    assert torch.equal(got["w13_trellis_k2"].view(torch.int32), expected_k2.view(torch.int32))
+    assert got["w13_trellis_k2"].data_ptr() % 4 == 0
     assert got["w13_trellis_k2"].untyped_storage().data_ptr() != got["prefix_u8"].untyped_storage().data_ptr()
-    # Every anonymous mmap (header and span) must be closed because the misaligned weight bank was cloned.
     assert len(created_mmaps) >= 2
-    assert all(mm.closed for mm in created_mmaps)
+    if prefix_size % 4:
+        assert all(mm.closed for mm in created_mmaps)
+    else:
+        # The aligned bank retains the span and the header can be released.
+        retained, = (mm for mm in created_mmaps if not mm.closed)
+        span = torch.frombuffer(retained, dtype=torch.uint8)
+        assert got["w13_trellis_k2"].untyped_storage().data_ptr() == span.data_ptr()
 
 
 def test_direct_safetensors_loader_rejects_malformed_layout_and_metadata(tmp_path):

@@ -838,7 +838,9 @@ def _load_safetensors_direct_cpu(
                         rel0 = f0 - a_start
                         rel1 = f1 - a_start
                         raw_slice = base_u8[rel0:rel1]
-                        if _is_weight_bank_key(name) and (rel0 % dt.itemsize) == 0:
+                        # The resident packer and offload scale reader view int16 banks as int32 words.
+                        bank_alignment = torch.int32.itemsize if dt == torch.int16 else dt.itemsize
+                        if _is_weight_bank_key(name) and rel0 % bank_alignment == 0:
                             tensors[name] = raw_slice.view(dt).reshape(shape)
                             mm_kept = True
                         else:
