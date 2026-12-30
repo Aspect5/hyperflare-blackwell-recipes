@@ -3168,12 +3168,10 @@ __global__ void issue_prefetch_kernel(
     __shared__ uint64_t s_tail;
     __shared__ uint64_t s_cached_head;
     __shared__ uint64_t s_start_tail;
-    __shared__ int32_t s_stop;
     if (tid == 0) {
         s_start_tail = hdr->cmd_tail;
         s_tail = s_start_tail;
         s_cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
-        s_stop = 0;
     }
     __syncthreads();
 
@@ -3256,8 +3254,11 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
 
+        // With no victim reduction, warp zero can exhaust the bypass ring
+        // before other warps enter the iteration. Vote at the closing barrier
+        // so every warp finishes the same set of candidates.
         for (int p = 0; p < top_cnt; ++p) {
-            if (s_stop) break;
+            bool stop = false;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const int32_t rslot_p = ram_slot[idx];
@@ -3315,7 +3316,7 @@ __global__ void issue_prefetch_kernel(
                             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                     }
                     if (!staged) {
-                        s_stop = 1;
+                        stop = true;
                     } else {
                         s_slot_scores[vr_off + free_vi] = UINT64_MAX;
                         if (rslot_p >= 0) {
@@ -3389,7 +3390,7 @@ __global__ void issue_prefetch_kernel(
                                     ram_inflight_cookie[old_idx] = d2h_cookie;
                                     if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_idx] = d2h_n_cmds;
                                 } else {
-                                    s_stop = 1;
+                                    stop = true;
                                 }
                             }
                         }
@@ -3413,7 +3414,7 @@ __global__ void issue_prefetch_kernel(
                         break;
                     }
                     if (dst < 0) {
-                        s_stop = 1;
+                        stop = true;
                     } else {
                         uint32_t cslot = 0;
                         uint64_t cookie = 0;
@@ -3439,7 +3440,7 @@ __global__ void issue_prefetch_kernel(
                                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         }
                         if (!staged) {
-                            s_stop = 1;
+                            stop = true;
                         } else {
                             int32_t old_idx = vram_owner[dst];
                             if (old_idx >= 0) {
@@ -3490,7 +3491,7 @@ __global__ void issue_prefetch_kernel(
                     }
                 }
             }
-            __syncthreads();
+            if (__syncthreads_or(stop)) break;
         }
         if (tid == 0 && s_tail > s_start_tail) {
             commit_ring_tail(hdr, ring_cap, s_tail);
@@ -3532,7 +3533,7 @@ __global__ void issue_prefetch_kernel(
         __syncthreads();
 
         for (int p = 0; p < top_cnt; ++p) {
-            if (s_stop) break;
+            bool stop = false;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const RateBucketSlice rbs = load_rate_bucket_slice(
@@ -3561,7 +3562,7 @@ __global__ void issue_prefetch_kernel(
                         idx, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds,
                         ram_slot_byte_off, expert_rate_all, rate_bytes)) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     s_rslot_scores[rr_off + cold_ri] = UINT64_MAX;
                     int32_t old_re = ram_owner[dst_ram];
@@ -3584,7 +3585,7 @@ __global__ void issue_prefetch_kernel(
                     if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = n_cmds;
                 }
             }
-            __syncthreads();
+            if (__syncthreads_or(stop)) break;
         }
         if (tid == 0 && s_tail > s_start_tail) {
             commit_ring_tail(hdr, ring_cap, s_tail);
@@ -3665,7 +3666,7 @@ __global__ void issue_prefetch_kernel(
                            && (do_nvme_to_ram ? (ram_slot_byte_off != nullptr) : (vram_slot_byte_off != nullptr)));
     // Parallel SMEM argmin + horizon-pinned staging + single batched ring commit (~3 us total!)
     for (int p = 0; p < top_cnt; ++p) {
-        if (s_stop) break;
+        bool stop = false;
         const int best_e = s_top_ids[p];
         const int idx = target_layer * E + best_e;
         int sub_off = 0;
@@ -3718,7 +3719,7 @@ __global__ void issue_prefetch_kernel(
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                 }
                 if (!staged) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     int32_t old_e = vram_owner[dst];
                     if (old_e >= 0) {
@@ -3759,7 +3760,7 @@ __global__ void issue_prefetch_kernel(
                         idx, dst, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds,
                         ram_slot_byte_off, expert_rate_all, rate_bytes)) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     int32_t old_e = ram_owner[dst];
                     if (old_e >= 0) {
@@ -3782,7 +3783,7 @@ __global__ void issue_prefetch_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (__syncthreads_or(stop)) break;
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
