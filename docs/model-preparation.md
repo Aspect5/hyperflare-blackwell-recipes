@@ -192,27 +192,26 @@ alongside universal `ignition` flags (`--max-concurrency`,
   buffers `Opaque` when resident slab sharing is active through
   `--enable-offload` or `--offload-extents-dir`, or when
   `--expert-scale-compression csf` is enabled).
-
-  `--offload-staging-limit N` caps the per-rank decode and prefill staging
-  capacities independently. It applies only to the offload deployment. Use
-  an integer from the larger of 2 and the number of experts selected per
-  token through 256. Omitting the option keeps both recipe defaults. A limit
-  above a default leaves that capacity unchanged.
-
-  The temporary slots can hold one decode pass or two consecutive prefill
-  waves. A smaller limit can leave more of the device pool available for
-  persistent experts. It can also increase the number of passes and change
-  floating-point reduction order. For example, with 128 slots and six routes
-  per token, a limit of 96 still fits all 16 rows of a demand-only decode.
-  A limit of 16 sends that batch through tiled execution. Other constraints
-  such as predictor width can select tiled execution even when all routes fit.
-  The limit leaves checkpoint precision and request concurrency unchanged.
-
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
   default to `csf`; `qwen38`, `qwen4_35b`, `step5`, `minimax_m3`, `inkling2`,
   `inkling2_mini`, `mistral5` opt in).
+- **`--offload-staging-limit N`** caps decode and prefill staging separately
+  on each rank of the `--enable-offload` deployment. Use an integer from
+  `max(2, top_k)` through 256, where `top_k` is the number of routed experts
+  per token. Each capacity is the smaller of the limit and the recipe
+  default. Omitting the flag keeps both defaults.
+
+  The temporary slots hold one decode pass or two consecutive prefill
+  waves. A smaller limit can leave more of the device pool available for
+  persistent experts. It can also increase the number of passes and change
+  floating-point reduction order. With 128 slots and six routes per token,
+  `--offload-staging-limit 96` still fits 16 rows in one demand-only decode
+  pass. A limit of 16 sends that batch through tiled execution. Other
+  constraints such as predictor width can select tiled execution even when
+  all routes fit. The limit preserves checkpoint precision and request
+  concurrency.
 - **`--online-mxfp8` / `--online-mxfp8-scope`:** Converts eligible BF16
   projections to MXFP8 at load time (scope choices are recipe-specific).
 - **`--draft-head-quantization` / `--draft-body-quantization` /
