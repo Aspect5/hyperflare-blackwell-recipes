@@ -681,7 +681,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         manifest_key="offload_placement_profile",
         dict_key="offload_placement_profile",
         scope=ParameterScope.DEPLOYMENT,
-        help="set initial layer shares and expert priorities from a JSON usage profile on an offload-only export",
+        help="seed the offload deployment from a JSON usage profile during export. "
+             "A resident deployment with shared extents records only the profile identity",
     )
     placement_sha256: str | None = param(
         None, cli=False, value_type=str, in_dict=False,
@@ -781,7 +782,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
         if not isinstance(path, str) or not path or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise UsageError("placement profile requires a path and SHA-256 in the preparation manifest")
-        return replace(super().from_manifest(values), offload_only=True)
+        group = super().from_manifest(values)
+        return replace(group, offload_only=group.enabled)
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -920,8 +922,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.placement_profile is not None and not (self.enabled and self.offload_only):
-            raise UsageError("--offload-placement-profile requires --enable-offload --offload-only")
+        if self.placement_profile is not None:
+            if context.command not in (None, "export"):
+                raise UsageError("--offload-placement-profile is supported by ignition export only")
+            if not self.uses_shared_extents:
+                raise UsageError("--offload-placement-profile requires --enable-offload or --offload-extents-dir")
         if self.offload_only and not self.enabled:
             raise UsageError("--offload-only requires --enable-offload")
         if self.offload_only and context.command is not None and context.command != "export":
@@ -1050,6 +1055,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             and context.root.vision.image_concurrency is not None
             and context.root.vision.image_concurrency > planned_offload_mc
         )
+        # Both children need the same target-weight digest for core combination.
+        # The resident child packs shared extents without using the placement table.
         resident = replace(
             self,
             enabled=False,
@@ -1130,7 +1137,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            return ["--offload-extents-dir", self.extents_dir] if self._has_user_extents_dir else []
+            if not self._has_user_extents_dir:
+                return []
+            args = ["--offload-extents-dir", self.extents_dir]
+            if self.placement_profile is not None:
+                args.extend(["--offload-placement-profile", self.placement_profile])
+            return args
         args = ["--enable-offload"]
         if self.offload_only:
             args.append("--offload-only")

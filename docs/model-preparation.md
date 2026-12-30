@@ -217,14 +217,21 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ### Initial expert placement
 
-Use `--offload-placement-profile PATH` with `--enable-offload --offload-only`
-to seed the expert directory from a representative workload. For example,
-to use demand-only transfers after startup, run
+Use `--offload-placement-profile PATH` with `--enable-offload` to seed the
+expert directory from a representative workload. For example, to export
+both deployments and use demand-only transfers after startup, run
 
 ```sh
-.venv/bin/ignition export MODEL --gpus 0 --enable-offload --offload-only \
+.venv/bin/ignition export MODEL --gpus 0 --enable-offload \
   --offload-predictor none --offload-placement-profile usage.json
 ```
+
+Only the offload deployment uses the table. Both deployments record the
+same profile digest so the exporter can combine them and detect a changed
+profile during weight reuse. When exporting the resident deployment
+separately with `--offload-extents-dir`, supply the same profile if you
+plan to combine it with an offload deployment. To omit the resident
+deployment, add `--offload-only`.
 
 Build `usage.json` offline from a representative recording of routed expert
 IDs in the model's packed layer order. For each step, supply a CPU `int32` or

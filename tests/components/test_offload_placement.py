@@ -91,6 +91,64 @@ def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
         defaults.resolve(parser.parse_args(args), None, "", context)
 
 
+@pytest.mark.parametrize("alias", ["qwen3.8-flash", "deepseek-v4.1-flash"])
+@pytest.mark.parametrize("world", [1, 2])
+def test_unified_export_preserves_placement_identity_in_both_children(tmp_path, alias, world):
+    from hyperflare_recipes.recipes import recipes, resolve
+    from ignition.cli import export_option_arities, parse_args, preparation
+    from ignition.cli.serve import _rewrite_export_argv
+    from ignition.parameters import explicit_flags_from_args
+
+    model = resolve(alias)
+    path = _usage(tmp_path / "expert usage.json", [[0, 1, 2, 1], [2, 2, 2, 2]])
+    digest = hashlib.sha256((tmp_path / "expert usage.json").read_bytes()).hexdigest()
+    flag = "--offload-placement-profile"
+    raw = ["export", alias, "--enable-offload", "--offload-predictor", "none", flag, path]
+
+    def parameters(argv):
+        args = parse_args(argv, recipes=recipes())
+        params = preparation.resolve_parameters(model, args, None, world_size=world, command="export")
+        context = ParameterContext(
+            recipe=model.recipe, checkpoint=model.checkpoint, root=params, defaults=model.recipe.parameters,
+            world_size=world, explicit_flags=explicit_flags_from_args(args), command="export",
+        )
+        params.validate(context)
+        return params, context, {**export_option_arities(), **getattr(args, "_option_arities", {})}
+
+    parent, context, arities = parameters(raw)
+    assert parent.tiered_moe_offload.reproduction_args(context) == raw[2:]
+    entries = parent.unified_export_entries(context, kernel_cache=tmp_path, staging_dir=tmp_path)
+    assert [entry.label for entry in entries] == ["resident", "offload"]
+    shared = []
+    for entry in entries:
+        argv = _rewrite_export_argv(
+            raw, arities=arities, strip_flags=entry.strip_flags, extra_args=entry.extra_args,
+            destination=tmp_path / entry.label,
+        )
+        child, ctx, _ = parameters(argv)
+        group = child.tiered_moe_offload
+        assert group.placement_sha256 == entry.parameters.tiered_moe_offload.placement_sha256 == digest
+        manifest = child.manifest_parameters(ctx)
+        assert ("offload_placement_sha256", ParameterScope.TARGET_WEIGHT, digest) in manifest
+        # Core combination compares all parameters outside deployment scope.
+        shared.append({k: (scope, v) for k, scope, v in manifest if scope != ParameterScope.DEPLOYMENT})
+        assert flag in group.reproduction_args(ctx)
+        restored = model.recipe.parameters.from_manifest({k: v for k, _, v in manifest}).tiered_moe_offload
+        assert restored.enabled == restored.offload_only == (entry.label == "offload")
+        assert restored.placement_sha256 == digest
+        for rank in range(world):
+            att = _attach(group, tmp_path, world_size=world, rank=rank)
+            if entry.label == "resident":
+                assert not att.enabled
+                assert TieredMoeAttachment.identity_fields_for(group) == {}
+                assert _placement_tensors(att.config, att.packer) is None
+            else:
+                assert att.enabled
+                _, order = _placement_tensors(att.config, att.packer)
+                assert order.tolist() == [[2, 1, 3, 0], [0, 1, 2, 3]]
+    assert shared[0] == shared[1]
+
+
 @pytest.mark.parametrize("steps,reason", [
     ([], "at least one valid"),
     ([(torch.tensor([[[0]]]), 0)], "at least one valid"),
@@ -115,7 +173,7 @@ def test_invalid_expert_count(experts):
         usage_profile_json(_recording(), num_experts=experts)
 
 
-def test_placement_requires_an_offload_export(tmp_path):
+def test_placement_requires_an_export_with_expert_extents(tmp_path):
     base = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
     context = ParameterContext(command="export")
     default = _attach(base, tmp_path)
@@ -123,9 +181,10 @@ def test_placement_requires_an_offload_export(tmp_path):
     assert all("placement" not in key for key, _, _ in base.manifest_parameters(context))
     assert "tiered_moe_placement_sha256" not in TieredMoeAttachment.identity_fields_for(base)
     profile = _usage(tmp_path / "counts.json", [[1, 0], [0, 1]])
-    for enabled in (True, False):
-        with pytest.raises(UsageError, match="--offload-placement-profile"):
-            replace(base, enabled=enabled, placement_profile=profile).validate(context)
+    with pytest.raises(UsageError, match="--offload-placement-profile"):
+        TieredMoeOffloadParameters(placement_profile=profile).validate(context)
+    with pytest.raises(UsageError, match="ignition export only"):
+        replace(base, placement_profile=profile).validate(replace(context, command="bench"))
     group = replace(base, offload_only=True, placement_profile=profile)
     with pytest.raises(ValueError, match="dimensions"):
         attached = _attach(group, tmp_path)
