@@ -2336,7 +2336,7 @@ def test_bvt32_sidecar_resolution_world_size_guard_and_persist(tmp_path, monkeyp
                 device=torch.device("cpu"),
             )
 
-    # persist_p8_runtime_fields(..., is_v9_e2m1=True) copies every CUDA persistent tensor into CoreStorage.
+    # persist_p8_runtime_fields(..., is_v9_e2m1=True) copies every CUDA persistent tensor into active CoreStorage.
     copied: list[str] = []
     recorded: list[int] = []
 
@@ -2364,6 +2364,7 @@ def test_bvt32_sidecar_resolution_world_size_guard_and_persist(tmp_path, monkeyp
         lambda t: recorded.append(int(t.numel())),
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr("ignition.preparation.persistent.active_core_storage", lambda: object())
     packer_mod.persist_p8_runtime_fields(fake_rt, include_streams=True)
     assert copied == ["torch.uint8", "torch.float16"]
     assert recorded == [8, 4]
