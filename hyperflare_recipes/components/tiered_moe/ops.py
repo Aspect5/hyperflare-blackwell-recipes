@@ -366,6 +366,9 @@ def _op_fork_direct_prefetch(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
 ) -> None:
+    # The dependency is the remapped [rows, top_k] route matrix. Only its
+    # shape is needed, so no transient storage crosses onto the auxiliary stream.
+    one_expert_top_k = order_dep.shape[1] if m_dma == 1 and m_nvme == 0 else 0
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
@@ -396,6 +399,7 @@ def _op_fork_direct_prefetch(
             atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
             pred_reads[4] if len(pred_reads) >= 5 else None,
+            one_expert_top_k,
         )
 
 

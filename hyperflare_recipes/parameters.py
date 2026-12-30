@@ -651,7 +651,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         "auto",
         flag="--offload-predictor",
         metavar="MODE",
-        choices=("auto", "learned", "direct", "none"),
+        choices=("auto", "learned", "direct", "direct-one", "none"),
         manifest_key="offload_predictor",
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
@@ -659,7 +659,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
              "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
              "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
-             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "Embed-Reshaper), direct (zero-parameter router projection), direct-one (prefetch at most one "
+             "expert into a spare slot for the following layer), or none (demand-only, no network fetch "
              "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(

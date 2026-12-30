@@ -1593,8 +1593,16 @@ __global__ void score_horizons_dual_kernel(
         if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
     }
 
-    const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
+    // Only single-horizon direct lookahead launches a second tile. Both tiles
+    // read the same count of live rows and write disjoint parts of DMA scratch.
+    const int first = static_cast<int>(blockIdx.z) * MAX_T;
+    const int valid = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
+    const int n_tok = min(MAX_T, valid - first);
     if (n_tok <= 0) return;
+    if (first != 0) {
+        h_in += first * H;
+        logits_dma_out += first * E;
+    }
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2682,7 +2690,8 @@ __global__ void issue_prefetch_kernel(
     const int32_t* expert_rate_all = nullptr,
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
-    const float* __restrict__ tok_surv = nullptr
+    const float* __restrict__ tok_surv = nullptr,
+    bool one_expert = false
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
 
@@ -2742,8 +2751,12 @@ __global__ void issue_prefetch_kernel(
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const bool partial_varrate_ram = varrate_disjoint && has_ram_tier && (s_rcap < static_cast<int64_t>(E));
-    const bool use_bypass_prefetch = (!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
-        && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || partial_varrate_ram);
+    // A single speculative copy can only borrow a bypass slot. Require a
+    // complete host layer so this path never issues a disk read or a demotion.
+    if (one_expert && (s_rcap < E || bypass_cap <= 0 || exclusive_ram)) return;
+    const bool use_bypass_prefetch = one_expert ||
+        ((!do_nvme_to_ram) && (!ram_far_dma) && (bypass_cap >= 64)
+         && ((!is_varrate_pool && (exclusive_ram || !has_ram_tier)) || partial_varrate_ram));
     const uint64_t total_pending = do_nvme_to_ram
         ? s_active_inflight
         : (s_active_inflight + s_ring_queued);
@@ -2777,7 +2790,7 @@ __global__ void issue_prefetch_kernel(
     __shared__ float s_tmp[SMEM_CAP];
     __shared__ float s_red[8];
     __shared__ int32_t s_red_idx[8];
-    __shared__ float s_thresh[8];
+    __shared__ float s_thresh[16];
     __shared__ float s_sk;
     __shared__ float s_skp1;
     __shared__ int32_t s_pick_done;
@@ -2811,7 +2824,7 @@ __global__ void issue_prefetch_kernel(
     __syncthreads();
     const bool has_live_surv = (s_has_live_surv != 0);
 
-    const int tok_lim = min(n_tok, 8);
+    const int tok_lim = min(n_tok, one_expert ? 16 : 8);
     const int64_t slab_bytes_gate = dir_meta[2];
     const bool large_slab = (slab_bytes_gate >= (8LL << 20))
         || (is_varrate_pool && slab_bytes_gate >= (4LL << 20));
@@ -2822,12 +2835,12 @@ __global__ void issue_prefetch_kernel(
         //   When top_k_margin > 0: shift row by exact top-k rank boundary 0.5 * (s_(k) + s_(k+1))
         //   before applying sigmoid(cal_alpha * margin + cal_beta).
         //   P_union(e) = 1 - prod_{t=0..tok_lim-1} (1 - surv[t] * p_{t,e})
-        if (E <= 1024 && tok_lim <= 8) {
-            // Warp-parallel register top-k margin: 1 warp per token, zero block barriers inside the k loop.
-            if (warp < tok_lim) {
+        if (E <= 1024) {
+            // Each warp computes the boundary for one row at a time.
+            for (int token = warp; token < tok_lim; token += 8) {
                 float thresh = 0.0f;
                 if (top_k_margin > 0 && top_k_margin < E) {
-                    const float* row = logits_in + warp * E;
+                    const float* row = logits_in + token * E;
                     // Compile-time unrolled register array + 32-bit mask keeps all 32 entries in
                     // hardware registers (zero local-memory spill).
                     float reg_v[32];
@@ -2871,13 +2884,15 @@ __global__ void issue_prefetch_kernel(
                     }
                     thresh = 0.5f * (sk + skp1);
                 }
-                if (lane == 0) s_thresh[warp] = thresh;
+                if (lane == 0) s_thresh[token] = thresh;
             }
             __syncthreads();
             for (int e = tid; e < E; e += 256) {
                 float u_prod = 1.0f;
                 for (int t = 0; t < tok_lim; ++t) {
-                    const float sw = has_live_surv
+                    // Direct-one counts every live row once. The eight-entry
+                    // speculative survival vector belongs to learned lookahead.
+                    const float sw = one_expert ? 1.0f : has_live_surv
                         ? s_tok_surv[t]
                         : surv[(spec_width > 1) ? (t % min(spec_width, 8)) : 0];
                     float sc_m = logits_in[t * E + e] - s_thresh[t];
@@ -2928,7 +2943,7 @@ __global__ void issue_prefetch_kernel(
                     }
                     thresh = 0.5f * (s_sk + s_skp1);
                 }
-                const float sw = has_live_surv
+                const float sw = one_expert ? 1.0f : has_live_surv
                     ? s_tok_surv[t]
                     : surv[(spec_width > 1) ? (t % min(spec_width, 8)) : 0];
                 for (int e = tid; e < E; e += 256) {
@@ -2951,7 +2966,9 @@ __global__ void issue_prefetch_kernel(
         //   * ram_far_dma (100% RAM-resident 2nd horizon k_nvme=4 & embed_L1..L3): strict 0.80.
         //   * NVMe->RAM warm (partial RAM): 0.58 when RAM >= 60% else 0.78; 2-tier: 0.78.
         // - Small slabs (< 8 MiB, E < 512): aggressive prefetching (0.22 / 0.30 / 0.38 / 0.55 far).
-        if (E >= 512 && !large_slab) {
+        if (one_expert) {
+            min_prob = 0.85f;
+        } else if (E >= 512 && !large_slab) {
             if (do_nvme_to_ram) {
                 const float base_p = exclusive_ram ? ((n_tok == 1) ? 0.78f : 0.56f) : 0.30f;
                 const int low_mark = (single_tok_excl ? 2 : 4) * disk_cmds;
@@ -3075,6 +3092,20 @@ __global__ void issue_prefetch_kernel(
     // Parallel filter across 256 threads: retire completed inflight transfers & apply confidence gate
     for (int e = tid; e < E; e += 256) {
         int idx = target_layer * E + e;
+        if (one_expert) {
+            // Leave demand ownership and pending work untouched. A competing
+            // copy can finish on the normal demand path.
+            const int32_t rs = ram_slot[idx];
+            if (!(s_union[e] >= min_prob && s_union[e] <= 1.0f) ||
+                vram_slot[idx] >= 0 || inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0 ||
+                rs < 0 || ram_owner[rs] != e ||
+                (ram_slot_comp[rs] >= 0 && !slot_group_done(
+                    comp, comp_slots_u32, ram_slot_comp[rs], read_n_cmds(ram_slot_n_cmds, rs),
+                    ram_slot_cookie[rs], is_dev))) {
+                s_union[e] = -1.0f;
+            }
+            continue;
+        }
         int32_t r_inf = ram_inflight_slot[idx];
         if (r_inf >= 0 && slot_group_done(
                 comp, comp_slots_u32, ram_inflight_comp[idx],
@@ -3139,7 +3170,10 @@ __global__ void issue_prefetch_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_down_sync(0xffffffffu, best_v, off);
             int oi = __shfl_down_sync(0xffffffffu, best_i, off);
-            if (ov > best_v) { best_v = ov; best_i = oi; }
+            if (ov > best_v || (one_expert && ov == best_v && oi >= 0 && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
         }
         if (lane == 0) { s_red[warp] = best_v; s_red_idx[warp] = best_i; }
         __syncthreads();
@@ -3147,7 +3181,10 @@ __global__ void issue_prefetch_kernel(
             float gv = -1.0f;
             int gi = -1;
             for (int w = 0; w < 8; ++w) {
-                if (s_red[w] > gv) { gv = s_red[w]; gi = s_red_idx[w]; }
+                if (s_red[w] > gv || (one_expert && s_red[w] == gv && s_red_idx[w] >= 0 && s_red_idx[w] < gi)) {
+                    gv = s_red[w];
+                    gi = s_red_idx[w];
+                }
             }
             if (gi >= 0) {
                 s_top_ids[s_top_cnt] = gi;
@@ -3867,7 +3904,8 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    c10::optional<torch::Tensor> tok_surv
+    c10::optional<torch::Tensor> tok_surv,
+    int one_expert_top_k
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch",
@@ -3894,7 +3932,16 @@ void tiered_moe_direct_prefetch(
     const int32_t* er_ptr = expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr;
     const int64_t* rb_ptr = rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr;
     const float* ts_ptr = (tok_surv.has_value() && tok_surv->numel() >= 8) ? tok_surv->data_ptr<float>() : nullptr;
-    int tok_grid = std::min(T_cap, 8);
+    const bool one_expert = one_expert_top_k != 0;
+    if (one_expert) {
+        TORCH_CHECK(one_expert_top_k > 0 && one_expert_top_k < E, "expected 0 < top_k < E");
+        TORCH_CHECK(m_dma == 1 && m_nvme == 0 && T_cap > 0 && T_cap <= 16,
+                    "single-expert prefetch requires one DMA, no disk budget and 1 to 16 rows");
+        // The margin heuristic uses sigmoid scores for its bounded input
+        // range. It never changes the router that selects the actual experts.
+        is_sigmoid = 1;
+    }
+    int tok_grid = std::min(T_cap, one_expert ? 16 : 8);
     int score_blocks = (E + 7) / 8;
     const bool do_dma = (tl_dma >= 0 && m_dma > 0);
     const bool do_nvme = (tl_nvme >= 0 && m_nvme > 0 && w_router_nvme.has_value());
@@ -3902,7 +3949,7 @@ void tiered_moe_direct_prefetch(
     float* lg_nvme_ptr = lg_dma_ptr + static_cast<size_t>(8) * E;
 
     if (do_dma || do_nvme) {
-        dim3 grid_s(score_blocks, do_nvme ? 2 : 1, 1);
+        dim3 grid_s(score_blocks, do_nvme ? 2 : 1, tok_grid > 8 ? 2 : 1);
         const bool router_i8 = (w_router_dma.scalar_type() == at::kChar);
         if (router_i8) {
             TORCH_CHECK((H % 16) == 0, "direct_prefetch INT8 router requires H % 16 == 0, got ", H);
@@ -3955,8 +4002,8 @@ void tiered_moe_direct_prefetch(
             v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
-            0.0f, 0.0f, 0, 0, 5, atom_cfg,
-            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr);
+            16.05f, -0.83f, one_expert, one_expert_top_k, one_expert ? 3 : 5, atom_cfg,
+            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, one_expert);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(

@@ -302,6 +302,8 @@ class PreparedTieredRoutedExperts:
         nvme_hi = 36 if runtime.config.num_experts >= 512 else 18
         self._m_dma = max(8, min(dma_hi, int(round(self.top_k * (0.90 + 0.35 * (w_eff - 1))))))
         self._m_nvme = max(10, min(nvme_hi, int(round(self.top_k * (1.05 + 0.35 * (w_eff - 1))))))
+        if runtime.config.predictor_mode == "direct-one":
+            self._m_dma, self._m_nvme = 1, 0
 
         # Evaluate zero-copy SM120 NVFP4 direct-pool eligibility before allocating any staging buffer.
         hidden = int(source.shape[1])
