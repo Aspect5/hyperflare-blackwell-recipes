@@ -5,12 +5,54 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
+
+def usage_profile_json(steps: Iterable[tuple[torch.Tensor, int]], *, num_experts: int) -> str:
+    """Count distinct routed experts per layer and step in an offline CPU recording.
+
+    Each step supplies integer IDs shaped [layers, rows, top_k] in packed layer
+    order and the length of the valid row prefix. Exclude shared experts.
+    """
+    import torch
+
+    if type(num_experts) is not int or num_experts <= 0:
+        raise ValueError("num_experts must be a positive integer")
+    counts = None
+    for step, (ids, valid_rows) in enumerate(steps):
+        if not isinstance(ids, torch.Tensor) or ids.device.type != "cpu" or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"step {step} requires CPU int32 or int64 routed expert IDs")
+        if ids.ndim != 3 or not ids.shape[0] or not ids.shape[2]:
+            raise ValueError(f"step {step} requires IDs shaped [layers, rows, top_k]")
+        layers, rows, _ = ids.shape
+        if type(valid_rows) is not int or not 0 <= valid_rows <= rows:
+            raise ValueError(f"step {step} has an invalid row count")
+        if counts is None:
+            counts = torch.zeros((layers, num_experts), dtype=torch.int64, device="cpu")
+            used = torch.empty_like(counts, dtype=torch.bool)
+        elif layers != counts.shape[0]:
+            raise ValueError(f"step {step} has a different layer count")
+        if not valid_rows:
+            continue
+        active = ids[:, :valid_rows].flatten(1).long()
+        if active.min() < 0 or active.max() >= num_experts:
+            raise ValueError(f"step {step} has an out-of-range routed expert ID")
+        # Several rows can use the same copy. Set a bit before counting the step.
+        used.zero_().scatter_(1, active, True)
+        counts.add_(used)
+    if counts is None or not counts.any():
+        raise ValueError("expected at least one valid row")
+    return json.dumps({"format": "tiered-moe-usage-v1", "counts": counts.tolist()}, separators=(",", ":"))
 
 
 def _unique_fields(pairs):

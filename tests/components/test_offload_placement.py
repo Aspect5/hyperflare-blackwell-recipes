@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hyperflare_recipes.components.offload_placement import PlacementProfile
+from hyperflare_recipes.components.offload_placement import PlacementProfile, usage_profile_json
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, _placement_tensors
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as deepseek
@@ -33,6 +33,15 @@ def _attach(group, tmp_path, *, world_size=1, rank=0):
     )
 
 
+def _recording():
+    # Reuse one padded buffer for two steps, with repeated routes in layer zero.
+    ids = torch.tensor([[[1, 2], [1, 2], [-1, -1]], [[0, 2], [3, 1], [4, 4]]], dtype=torch.int32)
+    yield ids, 2
+    ids[0, :2] = torch.tensor([2, 3])
+    yield ids[:, :2].long(), 2
+    yield ids, 0
+
+
 @pytest.mark.parametrize("recipe", [deepseek, qwen], ids=["deepseek", "qwen"])
 def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
     defaults = recipe.parameters
@@ -44,8 +53,9 @@ def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
     defaults.add_arguments(parser, context)
     path = tmp_path / "counts.json"
     flag = "--offload-placement-profile"
-    args = ["--enable-offload", "--offload-only", "--offload-predictor", "none", flag,
-            _usage(path, [[0, 1, 2, 1], [6, 0, 1, 1]])]
+    path.write_text(usage_profile_json(_recording(), num_experts=4))
+    assert json.loads(path.read_text()) == {"format": "tiered-moe-usage-v1", "counts": [[0, 1, 2, 1], [2, 2, 2, 2]]}
+    args = ["--enable-offload", "--offload-only", "--offload-predictor", "none", flag, str(path)]
     params = defaults.resolve(parser.parse_args(args), None, "", context)
     ctx = replace(context, root=params)
     params.validate(ctx)
@@ -63,7 +73,7 @@ def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
     assert torch.equal(shares, torch.tensor([1 / 3, 2 / 3], dtype=torch.float32))
     assert shares.is_contiguous() and shares.dtype == torch.float32
     assert order.is_contiguous() and order.dtype == torch.int32
-    assert order.tolist() == [[2, 1, 3, 0], [0, 2, 3, 1]]
+    assert order.tolist() == [[2, 1, 3, 0], [0, 1, 2, 3]]
 
     _usage(path, [[1, 0, 2, 1], [6, 0, 1, 1]])
     changed = defaults.resolve(parser.parse_args(args), None, "", context).tiered_moe_offload
@@ -79,6 +89,30 @@ def test_usage_export_roundtrip_and_replacement(tmp_path, recipe):
             defaults.from_manifest({**values, key: 1})
     with pytest.raises(UsageError, match=flag):
         defaults.resolve(parser.parse_args(args), None, "", context)
+
+
+@pytest.mark.parametrize("steps,reason", [
+    ([], "at least one valid"),
+    ([(torch.tensor([[[0]]]), 0)], "at least one valid"),
+    ([(torch.tensor([[[0]]]), -1)], "row count"),
+    ([(torch.tensor([[[0]]]), True)], "row count"),
+    ([(torch.tensor([[[0]]]), 2)], "row count"),
+    ([(torch.tensor([[[4]]]), 1)], "out-of-range"),
+    ([(torch.tensor([[[-1]]]), 1)], "out-of-range"),
+    ([(torch.tensor([[[0.0]]]), 1)], "int32 or int64"),
+    ([(torch.tensor([[0]]), 1)], "shaped"),
+    ([(torch.empty((1, 1, 0), dtype=torch.long), 1)], "shaped"),
+    ([(torch.tensor([[[0]]]), 1), (torch.tensor([[[0]], [[0]]]), 1)], "layer count"),
+])
+def test_invalid_recording(steps, reason):
+    with pytest.raises(ValueError, match=reason):
+        usage_profile_json(steps, num_experts=4)
+
+
+@pytest.mark.parametrize("experts", [0, -1, True, 4.0])
+def test_invalid_expert_count(experts):
+    with pytest.raises(ValueError, match="num_experts"):
+        usage_profile_json(_recording(), num_experts=experts)
 
 
 def test_placement_requires_an_offload_export(tmp_path):

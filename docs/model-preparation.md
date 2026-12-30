@@ -226,13 +226,32 @@ to use demand-only transfers after startup, run
   --offload-predictor none --offload-placement-profile usage.json
 ```
 
-Build `usage.json` from routed expert IDs in the model's packed layer order.
-For each step and layer, increment each distinct expert's count once across
-all valid rows. Omit padding and shared experts. A two-layer model with four
-routed experts per layer could use
+Build `usage.json` offline from a representative recording of routed expert
+IDs in the model's packed layer order. For each step, supply a CPU `int32` or
+`int64` tensor shaped `[layers, rows, top_k]` and the number of valid rows at
+the start of that tensor. Exclude shared experts. The helper accepts an
+iterator so the recording can be larger than memory. It counts a routed
+expert once per step and layer even if several rows use it.
+
+For example, these two steps have four routed experts per layer. The first
+step includes an unused third row in each layer.
+
+```python
+from pathlib import Path
+import torch
+from hyperflare_recipes.components.offload_placement import usage_profile_json
+
+steps = [
+    (torch.tensor([[[1, 2], [1, 2], [-1, -1]], [[0, 2], [3, 1], [-1, -1]]]), 2),
+    (torch.tensor([[[2, 3], [2, 3]], [[0, 2], [3, 1]]]), 2),
+]
+Path("usage.json").write_text(usage_profile_json(steps, num_experts=4))
+```
+
+The file contains just the aggregate counts and format identifier.
 
 ```json
-{"format":"tiered-moe-usage-v1","counts":[[0,1,2,1],[6,0,1,1]]}
+{"format":"tiered-moe-usage-v1","counts":[[0,1,2,1],[2,2,2,2]]}
 ```
 
 Each row needs a nonnegative integer for every expert and a positive sum.
