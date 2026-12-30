@@ -493,17 +493,26 @@ def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
 
 @pytest.mark.parametrize("n64_repack", [False, True])
 def test_split_projection_matches_logical_weights_before_route_reduction(tmp_path: Path, n64_repack):
-    """Each atom needs the same channels of both input projections and the down projection."""
+    """Each atom needs matching weight channels and scale blocks across all three matrices."""
+    from flashinfer.experimental.b12x.moe.fused_moe._impl import _e8m0_scale_to_w4a8_sfb_inplace
     from qualify.expert_split import compare_split
 
     hidden, width, experts = 512, 256, 2
     gen = torch.Generator().manual_seed(107)
     up, gate = torch.randint(256, (2, experts, width, hidden // 2), generator=gen, dtype=torch.uint8)
     down = torch.randint(256, (experts, hidden, width // 2), generator=gen, dtype=torch.uint8)
+    scales13 = torch.randint(119, 125, (experts, 2 * width, hidden // 32), generator=gen, dtype=torch.uint8)
+    scales2 = torch.randint(119, 125, (experts, hidden, width // 32), generator=gen, dtype=torch.uint8)
+
+    def pack_scales(scales):
+        _, rows, groups = scales.shape
+        if n64_repack:
+            # The N64 converter runs on CUDA. These complete tiles have 128 rows and four K32 groups.
+            return scales.view(experts, rows // 128, 128, groups // 4, 4).transpose(2, 3).contiguous().view(torch.int32)
+        return _e8m0_scale_to_w4a8_sfb_inplace(scales.clone(), weight_E=experts, rows=rows, k_dim=groups * 32)
+
     prepared = _make_fake_w4a8_prepared(
-        w3_u8=up, w1_u8=gate, w2_u8=down,
-        w13_sfb=torch.full((experts, 2 * width, hidden // 32), 123, dtype=torch.uint8),
-        w2_sfb=torch.full((experts, hidden, width // 32), 123, dtype=torch.uint8),
+        w3_u8=up, w1_u8=gate, w2_u8=down, w13_sfb=pack_scales(scales13), w2_sfb=pack_scales(scales2),
         hidden_size=hidden, intermediate_size=width, n64_repack=n64_repack,
     )
     cfg = TieredMoeConfig(
@@ -517,11 +526,23 @@ def test_split_projection_matches_logical_weights_before_route_reduction(tmp_pat
     assert layout.atoms_per_expert == 2
     inputs = torch.randn(hidden, dtype=torch.bfloat16, generator=gen).double()
 
-    def unpack(x):
-        # E2M1 weights with uniform E8M0 scale 2**(123 - 127).
+    def record(expert, index):
+        sid, _, offset, nbytes = extents[expert * 3 + index]
+        with segments[sid].open("rb") as f:
+            f.seek(offset)
+            return torch.frombuffer(bytearray(f.read(nbytes)), dtype=torch.uint8)
+
+    def logical_scales(raw, rows, groups):
+        tile = 128 if n64_repack else 256
+        r, g = torch.arange(rows)[:, None], torch.arange(groups)
+        start = (r // tile) * tile * groups + (g // 4) * tile * 4
+        return raw[start + (r % tile) * 4 + g % 4]
+
+    def unpack(x, scales):
         codes = torch.stack((x & 15, x >> 4), dim=-1).flatten(-2)
         magnitudes = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
-        return magnitudes[(codes & 7).long()] * torch.where(codes < 8, 1, -1) / 16
+        values = magnitudes[(codes & 7).long()] * torch.where(codes < 8, 1, -1)
+        return values * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=1)
 
     def project(u, g, d):
         intermediate = torch.nn.functional.silu(g @ inputs) * (u @ inputs)
@@ -529,29 +550,43 @@ def test_split_projection_matches_logical_weights_before_route_reduction(tmp_pat
 
     atoms = torch.empty((2, 1, experts, hidden), dtype=torch.float16)
     reference = torch.empty_like(atoms)
+    swapped = torch.empty_like(atoms)
     for route, expert in enumerate((1, 0)):
+        sf = record(expert, 2)
+        up_sf, gate_sf = logical_scales(sf[:layout.b_w1s], 2 * width, hidden // 32).chunk(2)
+        down_sf = logical_scales(sf[layout.b_w1s:], hidden, width // 32)
         for part in range(2):
-            sid, _, offset, nbytes = extents[expert * 3 + part]
-            with segments[sid].open("rb") as f:
-                f.seek(offset)
-                record = torch.frombuffer(bytearray(f.read(nbytes)), dtype=torch.uint8)
-            u, g, d = record.chunk(3)
-            atoms[part, 0, route] = project(
-                unpack(u.view(-1, hidden // 2)), unpack(g.view(-1, hidden // 2)), unpack(d.view(hidden, -1)),
-            )
+            u, g, d = record(expert, part).chunk(3)
             channels = slice(part * layout.i_atom, (part + 1) * layout.i_atom)
+            a = unpack(u.view(-1, hidden // 2), up_sf[channels])
+            b = unpack(g.view(-1, hidden // 2), gate_sf[channels])
+            d = d.view(hidden, -1)
+            groups = down_sf.chunk(2, dim=1)
+            atoms[part, 0, route] = project(a, b, unpack(d, groups[part]))
+            swapped[part, 0, route] = project(a, b, unpack(d, groups[1 - part]))
             reference[part, 0, route] = project(
-                unpack(up[expert])[channels], unpack(gate[expert])[channels], unpack(down[expert])[:, channels],
+                unpack(up[expert], scales13[expert, :width])[channels],
+                unpack(gate[expert], scales13[expert, width:])[channels],
+                unpack(down[expert], scales2[expert])[:, channels],
             )
 
     jobs = torch.tensor([[4, 0, 1, 0, 0, 1], [4, 0, 1, 0, 1, 0]])
-    result = compare_split(
-        ids=torch.tensor([[1, 0]]), valid_rows=1, experts=experts, generation=4, layer=0,
-        dispatched=jobs, completed=jobs.flip(0), reference=reference, merged=atoms,
-        worker=atoms[1, 0].flip(0), replay=reference[1, 0], matched_input=reference[1, 0],
-    )
+
+    def check(merged):
+        return compare_split(
+            ids=torch.tensor([[1, 0]]), valid_rows=1, experts=experts, generation=4, layer=0,
+            dispatched=jobs, completed=jobs.flip(0), reference=reference, merged=merged,
+            worker=merged[1, 0].flip(0), replay=reference[1, 0], matched_input=reference[1, 0],
+        )
+
+    result = check(atoms)
     assert result["other_words_changed"] == 0
     assert result["merged_vs_reference"]["changed_words"] == result["worker_vs_replay"]["changed_words"] == 0
+    # A worker and merge can agree on a part computed with the other part's scales.
+    atoms[1].copy_(swapped[1])
+    result = check(atoms)
+    assert result["merged_vs_worker"]["changed_words"] == 0
+    assert result["worker_vs_replay"]["changed_words"] == result["merged_vs_reference"]["changed_words"] > 0
 
 
 def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
