@@ -491,6 +491,69 @@ def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
     assert torch.equal(down, w2)
 
 
+@pytest.mark.parametrize("n64_repack", [False, True])
+def test_split_projection_matches_logical_weights_before_route_reduction(tmp_path: Path, n64_repack):
+    """Each atom needs the same channels of both input projections and the down projection."""
+    from qualify.expert_split import compare_split
+
+    hidden, width, experts = 512, 256, 2
+    gen = torch.Generator().manual_seed(107)
+    up, gate = torch.randint(256, (2, experts, width, hidden // 2), generator=gen, dtype=torch.uint8)
+    down = torch.randint(256, (experts, hidden, width // 2), generator=gen, dtype=torch.uint8)
+    prepared = _make_fake_w4a8_prepared(
+        w3_u8=up, w1_u8=gate, w2_u8=down,
+        w13_sfb=torch.full((experts, 2 * width, hidden // 32), 123, dtype=torch.uint8),
+        w2_sfb=torch.full((experts, hidden, width // 32), 123, dtype=torch.uint8),
+        hidden_size=hidden, intermediate_size=width, n64_repack=n64_repack,
+    )
+    cfg = TieredMoeConfig(
+        num_layers=1, num_experts=experts, hidden_size=hidden, intermediate_size=width,
+        top_k=2, extents_dir=tmp_path / "tp1", shared_base_dir=tmp_path, lcm_shards=2,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    packer.ingest_layer(0, prepared, device=torch.device("cpu"))
+    directory, segments, layout = packer.finalize()
+    extents = list(struct.iter_unpack("<IIQQ", directory.read_bytes()))
+    assert layout.atoms_per_expert == 2
+    inputs = torch.randn(hidden, dtype=torch.bfloat16, generator=gen).double()
+
+    def unpack(x):
+        # E2M1 weights with uniform E8M0 scale 2**(123 - 127).
+        codes = torch.stack((x & 15, x >> 4), dim=-1).flatten(-2)
+        magnitudes = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
+        return magnitudes[(codes & 7).long()] * torch.where(codes < 8, 1, -1) / 16
+
+    def project(u, g, d):
+        intermediate = torch.nn.functional.silu(g @ inputs) * (u @ inputs)
+        return (d @ intermediate).half()
+
+    atoms = torch.empty((2, 1, experts, hidden), dtype=torch.float16)
+    reference = torch.empty_like(atoms)
+    for route, expert in enumerate((1, 0)):
+        for part in range(2):
+            sid, _, offset, nbytes = extents[expert * 3 + part]
+            with segments[sid].open("rb") as f:
+                f.seek(offset)
+                record = torch.frombuffer(bytearray(f.read(nbytes)), dtype=torch.uint8)
+            u, g, d = record.chunk(3)
+            atoms[part, 0, route] = project(
+                unpack(u.view(-1, hidden // 2)), unpack(g.view(-1, hidden // 2)), unpack(d.view(hidden, -1)),
+            )
+            channels = slice(part * layout.i_atom, (part + 1) * layout.i_atom)
+            reference[part, 0, route] = project(
+                unpack(up[expert])[channels], unpack(gate[expert])[channels], unpack(down[expert])[:, channels],
+            )
+
+    jobs = torch.tensor([[4, 0, 1, 0, 0, 1], [4, 0, 1, 0, 1, 0]])
+    result = compare_split(
+        ids=torch.tensor([[1, 0]]), valid_rows=1, experts=experts, generation=4, layer=0,
+        dispatched=jobs, completed=jobs.flip(0), reference=reference, merged=atoms,
+        worker=atoms[1, 0].flip(0), replay=reference[1, 0], matched_input=reference[1, 0],
+    )
+    assert result["other_words_changed"] == 0
+    assert result["merged_vs_reference"]["changed_words"] == result["worker_vs_replay"]["changed_words"] == 0
+
+
 def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
     L, E = 3, 4
     H, I_full, M = 256, 512, 4

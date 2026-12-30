@@ -270,3 +270,34 @@ through `flare run` (never `ignition debug-serve`). Within this repository, use:
   `qualify/host_cache_isolation.py`, `qualify/inkling2_mini_{reference,vision_reference,logits}.py`,
   `qualify/muse_spark_{logits,reference_layers}.py`, `tools/kimi31_draft_probe.py`,
   `tests/components/test_ple_delivery_cuda.py`, and `tests/recipes/test_qwen38_ple.py`.
+
+### Check split expert projections
+
+Run `python -m qualify.expert_split CAPTURE.pt` to check one layer and step
+before route weighting. The input is a `torch.save` dictionary of tensors and
+integers from a diagnostic run. Take independent snapshots before any route
+storage is reused. The tool reads the capture on the CPU. It does not run a
+model or change the serving path.
+
+| Field | Contents |
+| --- | --- |
+| `generation`, `layer`, `experts`, `valid_rows` | Step generation, zero-based layer, expert count and number of live rows |
+| `ids` | Int32 or int64 expert IDs in original route order, shaped `[rows, top_k]` |
+| `reference`, `merged` | Independent full execution and actual result after writing worker outputs, shaped `[parts, rows, top_k, hidden]` |
+| `dispatched`, `completed` | Int64 job tables in dispatch and completion order. Each row holds generation, layer, part, row, route within row and expert ID. |
+| `worker` | Received output in completion order, shaped `[jobs, hidden]` |
+| `replay`, `matched_input` | Independent worker replay on the original input and on the reference down-projection input, both in dispatch order, shaped `[jobs, hidden]` |
+
+Use the same FP16, BF16 or FP32 storage type for all five output tensors.
+Each part covers an independent range of intermediate channels. Record
+its output at the same rounding boundary in both executions. Initialize
+unused positions identically. The check compares their bits too.
+
+The command rejects missing, repeated or stale jobs and nonfinite live
+outputs. It exits with status 1 for a changed result word, a worker replay
+mismatch or an unexpected write to any other position. The JSON report
+separates the effect of changing the down-projection input from differences
+at fixed input. All relative errors use the norm of the selected reference
+outputs. A nonzero error against a zero reference has a null relative error.
+An exact match covers only the captured positions. It cannot establish
+independent provenance, correct upstream routing or final model quality.
