@@ -820,7 +820,7 @@ def resolve_predictor_weights(
       demand-only (``none``) multi-GPU runs retain knapsack hot-expert placement without
       loading ShadowRecur predictor tensors onto the GPU.
     - When ``predictor_weights`` is omitted, ``include_default_knapsack`` is false, and
-      ``predictor_mode`` is ``"direct"`` or ``"none"``, returns ``None`` without network access.
+      ``predictor_mode`` is ``"direct"``, ``"direct-one"`` or ``"none"``, returns ``None`` without network access.
     """
     if predictor_weights is not None:
         spec_str = str(predictor_weights)
@@ -1105,7 +1105,7 @@ class TieredMoeConfig:
     intermediate_size: int
     top_k: int
     extents_dir: Path
-    predictor_mode: str = "none"  # "learned", "direct", or "none"
+    predictor_mode: str = "none"
     predictor_weights_path: Path | None = None
     s_active_decode: int = 96
     s_active_prefill: int = 128
@@ -1128,8 +1128,10 @@ class TieredMoeConfig:
     include_mtp: bool = False
 
     def __post_init__(self) -> None:
-        if self.predictor_mode not in ("learned", "direct", "none"):
+        if self.predictor_mode not in ("learned", "direct", "direct-one", "none"):
             raise ValueError(f"unsupported predictor_mode {self.predictor_mode!r}")
+        if self.predictor_mode == "direct-one" and not 0 < self.top_k < self.num_experts:
+            raise ValueError("direct-one requires a top-k boundary inside the expert set")
         if self.predictor_mode == "learned" and self.predictor_weights_path is None:
             raise ValueError("predictor_mode='learned' requires predictor_weights_path")
         if self.router_score_mode is None:

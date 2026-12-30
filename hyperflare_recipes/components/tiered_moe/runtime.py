@@ -421,7 +421,7 @@ class TieredMoeRuntime:
         )
         self.pred_hidden = pred_hidden
         use_int8_router = (
-            config.predictor_mode in ("learned", "direct")
+            config.predictor_mode in ("learned", "direct", "direct-one")
             and pred_hidden >= 64
             and (pred_hidden % 32) == 0
             and all(w.ndim == 2 and w.dtype == torch.bfloat16 for w in self.router_weights)
@@ -679,8 +679,9 @@ class TieredMoeRuntime:
             )
             self.shadow_state = persistent_zeros((8, d_model), dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((L + 1, 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device)
-        elif config.predictor_mode == "direct":
+        elif config.predictor_mode in ("direct", "direct-one"):
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
+            # Two eight-row horizons, or one sixteen-row horizon for direct-one.
             self.logits_scratch = persistent_zeros((2 * 8 * E,), dtype=torch.float32, device=self.device)
             self.shadow_state = persistent_zeros((1,), dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((1,), dtype=torch.float32, device=self.device)
@@ -1386,6 +1387,9 @@ class TieredMoeRuntime:
 
     def horizons_for_layer(self, layer: int) -> tuple[int, int]:
         L = self.config.num_layers
+        if self.config.predictor_mode == "direct-one":
+            # A placement checkpoint may also carry longer learned horizons.
+            return (layer + 1 if layer + 1 < L else -1), -1
         tl_dma = (layer + self.k_dma) if (layer + self.k_dma < L) else ((layer + 1) if (layer + 1 < L) else -1)
         tl_nvme = (layer + self.k_nvme) if (layer + self.k_nvme < L) else -1
         return tl_dma, tl_nvme
@@ -1808,6 +1812,9 @@ class TieredMoeAttachment:
             else Path(kernel_cache) / "tiered-moe-extents" / default_subdir
         )
         extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
+        if mode == "direct-one":
+            # The single horizon can score both halves of the prepared scratch.
+            max_decode_tokens = 16
         cfg = TieredMoeConfig(
             num_layers=num_layers,
             num_experts=num_experts,

@@ -165,7 +165,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   deployment and rejects `--offload-max-concurrency`). Add `--offload-only` to
   omit the resident deployment (clamping omitted defaults to concurrency `4`,
   `5` draft tokens, and `8` target rows). Configure lookahead with
-  `--offload-predictor auto|learned|direct|none`, `--offload-predictor-weights
+  `--offload-predictor auto|learned|direct|direct-one|none`, `--offload-predictor-weights
   PATH|hf://...` (defaulting to pinned
   `local-inference-lab/hyperflare-offload-predictors` when available; on
   `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
@@ -173,7 +173,25 @@ alongside universal `ignition` flags (`--max-concurrency`,
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
   performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
   `--offload-extents-dir DIR`. Incompatible with `--mixed-prefill` and
-  `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
+  `--row-shard-prefill`.
+
+  `--offload-predictor direct-one` projects up to 16 live decode rows
+  onto the following layer's router while the current demand transfers
+  finish. It uses the two eight-row score buffers for a single layer.
+  Batches that exceed 16 rows or the recipe's staging capacity use tiled
+  execution. The option leaves request concurrency and graph selection
+  limits unchanged.
+
+  For each row, the predictor measures the margin above the midpoint
+  between the last selected and first unselected sigmoid scores. It
+  combines the row estimates into a score for each expert. If the whole
+  target layer fits in host memory, the highest scoring absent expert
+  with a score of at least 0.85 can use a spare temporary device slot.
+  The predictor never evicts a persistent expert or requests a disk read.
+  A wrong guess can waste one host-to-device transfer. Demand routing,
+  weights and the selected experts are independent of the prediction.
+
+  On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
   VRAM while offloading 2-tensor FP4 expert slabs (using zero-copy direct-pool

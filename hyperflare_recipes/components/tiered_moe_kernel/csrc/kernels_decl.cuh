@@ -422,7 +422,8 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    c10::optional<torch::Tensor> tok_surv = c10::nullopt
+    c10::optional<torch::Tensor> tok_surv = c10::nullopt,
+    int one_expert_top_k = 0
 );
 
 void tiered_moe_set_tok_surv(

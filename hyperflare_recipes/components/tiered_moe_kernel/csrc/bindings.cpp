@@ -155,7 +155,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("tok_surv") = c10::nullopt);
+        py::arg("tok_surv") = c10::nullopt,
+        py::arg("one_expert_top_k") = 0);
 
     m.def(
         "tiered_moe_set_tok_surv", &tiered_moe::tiered_moe_set_tok_surv,

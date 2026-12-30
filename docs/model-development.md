@@ -54,6 +54,7 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   - `DraftQuantizationParameters` (`--draft-head-quantization`,
     `--draft-body-quantization`, `--markov-head-quantization`)
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
+    `--offload-predictor direct-one` for a single host copy or
     `--offload-predictor auto|learned|direct|none`,
     `--offload-predictor-weights`, `--offload-extents-dir`,
     `--offload-max-concurrency`): on SM120/SM121 packed FP4 MoE recipes,
