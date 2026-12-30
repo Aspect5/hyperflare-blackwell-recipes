@@ -4592,6 +4592,7 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
         disk_extents=disk_extents,
         host_pool_bytes=total_model_bytes,
     )
+    compute_stream.wait_stream(torch.cuda.current_stream())
     worker.start()
     try:
         with torch.cuda.stream(compute_stream):
@@ -4621,19 +4622,28 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
         wave_ids = torch.full_like(r_ids, -1)
         wave_wts = torch.zeros_like(r_wts)
 
-        with torch.cuda.stream(compute_stream):
-            mod.tiered_moe_trellis_tiled_plan(
-                *state,
-                r_ids, r_wts, None,
-                pass0_ids, pass0_wts,
-                cold_experts, cold_count,
-                wave_slots, wave_comp, wave_cookies, wave_rslots,
-                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
-                layer_w13_base, layer_w2_base,
-                0, E, wave_cap,
-                *canon_meta, wave_n_cmds, C,
-            )
-        compute_stream.synchronize()
+        def plan():
+            compute_stream.wait_stream(torch.cuda.current_stream())
+            worker.wait_idle()
+            before = len(worker.commands_seen)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_trellis_tiled_plan(
+                    *state,
+                    r_ids, r_wts, None,
+                    pass0_ids, pass0_wts,
+                    cold_experts, cold_count,
+                    wave_slots, wave_comp, wave_cookies, wave_rslots,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                    layer_w13_base, layer_w2_base,
+                    0, E, wave_cap,
+                    *canon_meta, wave_n_cmds, C,
+                )
+            compute_stream.synchronize()
+            worker.wait_idle()
+            return len(worker.commands_seen) - before
+
+        assert plan() == 2
+        assert wave_slots[:2].tolist() == [2, 3]
 
         # Pass 0 must contain ONLY resident hits (0, 4) with bit-exact bound pointers!
         assert int(cold_count.item()) == 5
@@ -4649,7 +4659,8 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
         seen_mask = (pass0_ids >= 0).clone()
         acc_bf16 = torch.ones((4, 37), dtype=torch.bfloat16, device=device)
         expected_waves = [[1, 2], [5, 6], [7], []]
-        for w_idx, exp_list in enumerate(expected_waves):
+
+        def prepare_wave(w_idx):
             with torch.cuda.stream(compute_stream):
                 mod.tiered_moe_trellis_tiled_wave_prepare(
                     state[0], state[1], state[2],
@@ -4672,12 +4683,16 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
                     C, H, 1 if C > 1 else 0,
                 )
             compute_stream.synchronize()
+
+        for w_idx, exp_list in enumerate(expected_waves):
+            prepare_wave(w_idx)
             if not exp_list:
                 assert int(active_flag.item()) == 0
                 assert int(active[0].item()) == 0
                 assert (wave_ids == -1).all().item()
                 before = acc_bf16.clone()
                 poison = torch.full_like(acc_bf16, 99.0)
+                compute_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(compute_stream):
                     mod.tiered_moe_add_bf16_if_active(acc_bf16, poison, active_flag)
                 compute_stream.synchronize()
@@ -4695,12 +4710,129 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
                     assert torch.equal(device_pool[g_off : g_off + nb].cpu(), canonical_expected[e])
                 delta = torch.full_like(acc_bf16, 2.0)
                 before = acc_bf16.clone()
+                compute_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(compute_stream):
                     mod.tiered_moe_add_bf16_if_active(acc_bf16, delta, active_flag)
                 compute_stream.synchronize()
                 assert torch.equal(acc_bf16, (before.float() + 2.0).to(torch.bfloat16))
         assert seen_mask.all().item()
         assert torch.all(acc_bf16 == 7.0).item()
+
+        # Repeat with a ready copy in the other buffer or in a peer's destination.
+        e = 1 if double_buffered else 2
+        slot = 5 if double_buffered else 2
+        ticket, cookie = state[1].numel() - 1, int(state[2][9].item()) + 1
+        start = int(vram_slot_byte_off[slot].item())
+        device_pool[start:start + canonical_expected[e].numel()].copy_(canonical_expected[e])
+        state[1][ticket] = cookie
+        state[5][e], state[6][e], state[7][e], state[8][e] = slot, 1, ticket, cookie
+        state[13][slot], state[16][slot], state[17][slot] = e, ticket, cookie
+        canon_meta[0][slot], canon_meta[2][e], canon_meta[5][slot] = 1, 1, 0
+        before = state[2][13:16].clone()
+        assert plan() == 1
+        assert wave_slots[:2].tolist() == ([5, 3] if double_buffered else [3, 2])
+        assert pass0_ids.tolist() == p0_list
+        assert cold_experts[:cold_count.item()].tolist() == [1, 2, 5, 6, 7]
+        for w_idx, experts in enumerate(expected_waves):
+            prepare_wave(w_idx)
+            mask = torch.isin(r_ids, r_ids.new_tensor(experts))
+            assert torch.equal(wave_ids, torch.where(mask, r_ids, -1))
+            assert torch.equal(wave_wts, torch.where(mask, r_wts, 0))
+            for expert in experts:
+                start = int(layer_w13_base[2 * expert].item()) * 4
+                expected = canonical_expected[expert]
+                assert torch.equal(device_pool[start:start + expected.numel()].cpu(), expected)
+        worker.wait_idle()
+        assert (state[2][13:16] - before).tolist() == [3, 4, 0]
+    finally:
+        worker.stop()
+        control.close()
+
+
+@pytest.mark.parametrize("device_completions", [False, True])
+@pytest.mark.parametrize("offset, forecast, n_cold, stale, saved", [
+    (0, 3, 5, False, 1),  # Swap the first two physical destinations.
+    (1, 3, 5, False, 1),  # Forecast is already in its planned slot.
+    (2, 3, 5, False, 1),  # Wave 1 must use expert 3's original destination.
+    (3, 2, 9, False, 1),  # Carry the exchanged destinations across five waves.
+    (3, 3, 3, False, 1),  # A partial second wave never touches the last slot.
+    (0, 6, 5, False, 0),  # The expert belongs to a later wave.
+    (0, 3, 5, True, 0),   # A different slot ticket invalidates the forecast.
+    (3, 3, 3, True, 0),   # A newer assignment outside both waves must survive.
+])
+def test_first_wave_uses_completed_bypass_copy(kernel_mod, device_completions, offset, forecast, n_cold, stale, saved):
+    """Exercise the ordinary prefetch, plan and wait calls over the same transfer ring."""
+    device = torch.device("cuda:0")
+    stream = torch.cuda.Stream(device=device)
+    experts, slab, width = 16, 4096, 2
+    control, pool, status, shares, priority, state, _ = _alloc_harness(
+        device=device, L=1, E=experts, slab_bytes=slab, vram_slots=6, s_active=4,
+    )
+    data = torch.arange(experts, dtype=torch.uint8)[:, None].expand(experts, slab).contiguous()
+    worker = _HostTransferWorker(
+        control=control, device_pool=pool, device_completions=state[1], disk_slabs=data,
+        host_pool_bytes=experts * slab, ring_capacity=64, completion_slots=256,
+        use_device_completions=device_completions,
+    )
+    ids = torch.tensor([[forecast]], device=device, dtype=torch.int32)
+    misses = list(range(2, 2 + n_cold))
+    tiles = torch.zeros(experts + 1, dtype=torch.int32, device=device)
+    tiles[1] = 1  # One resident, and one tile per cold expert.
+    tiles[3:3 + n_cold] = 1
+    bases = tiles.cumsum(0, dtype=torch.int32)
+    buffers = [
+        torch.full((n,), -1, dtype=dtype, device=device)
+        for n, dtype in (
+            (experts, torch.int32), (1, torch.int32), (experts, torch.int32), (1, torch.int32),
+            (4, torch.int32), (4, torch.int32), (4, torch.int64), (4, torch.int32),
+        )
+    ]
+    mapping, flag, cold, count = buffers[:4]
+    stream.wait_stream(torch.cuda.current_stream())
+    worker.start()
+    try:
+        with torch.cuda.stream(stream):
+            kernel_mod.tiered_moe_init(
+                *state[:3], shares, priority, *state[3:], status, 1, experts, slab, experts, experts, 4, 4,
+            )
+            state[2][8] = offset
+            kernel_mod.tiered_moe_prefill_prefetch_tile(*state[:12], *state[13:], ids, None, 0, experts, 2, experts)
+        stream.synchronize()
+        worker.wait_idle()
+        assert status.item() == 0 and state[2][5:7].tolist() == [2, 4]
+        slot = 2 + offset
+        assert state[5][forecast].item() == slot and torch.equal(pool[slot].cpu(), data[forecast])
+        before = len(worker.commands_seen)
+        stats = state[2][13:16].clone()
+        ticket = state[16][slot].item()
+        with torch.cuda.stream(stream):
+            if stale:
+                state[8][forecast] -= 1
+                pool[slot].fill_(255)
+            kernel_mod.tiered_moe_prefill_plan(*state[:12], *state[13:], bases, *buffers, 0, experts, width)
+        stream.synchronize()
+        assert flag.item() == 1
+        assert mapping.tolist() == [0] + [-1] * (experts - 1)
+        assert count.item() == n_cold and cold[:n_cold].tolist() == misses
+        for start in range(0, n_cold, width):
+            with torch.cuda.stream(stream):
+                kernel_mod.tiered_moe_prefill_wave_prepare(
+                    *state[:3], *state[4:7], *state[13:18], *state[19:22], *buffers,
+                    0, experts, start // width, width,
+                )
+            stream.synchronize()
+            wave = misses[start:start + width]
+            assert [e for e, s in enumerate(mapping.tolist()) if s >= 0] == wave
+            for e in wave:
+                assert torch.equal(pool[mapping[e].item()].cpu(), data[e])
+        worker.wait_idle()
+        assert len(worker.commands_seen) - before == n_cold - saved
+        assert (state[2][13:16] - stats).tolist() == [1 + saved, n_cold - saved, 0]
+        if stale and offset >= n_cold:
+            assert state[16][slot].item() == ticket >= 0
+            assert state[13][slot].item() == forecast
+        assert state[5][forecast].item() == -1
+        assert state[3].tolist() == [0, 1] + [-1] * (experts - 2)
     finally:
         worker.stop()
         control.close()
