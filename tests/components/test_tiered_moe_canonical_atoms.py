@@ -495,7 +495,7 @@ def test_w4a8_down_projection_has_one_padded_row_group(group_rows):
 def test_split_projection_matches_logical_weights_before_route_reduction(tmp_path: Path, n64_repack):
     """Each atom needs matching weight channels and scale blocks across all three matrices."""
     from flashinfer.experimental.b12x.moe.fused_moe._impl import _e8m0_scale_to_w4a8_sfb_inplace
-    from qualify.expert_split import compare_split
+    from qualify.expert_split import compare_split, plan_split
 
     hidden, width, experts = 512, 256, 2
     gen = torch.Generator().manual_seed(107)
@@ -551,12 +551,16 @@ def test_split_projection_matches_logical_weights_before_route_reduction(tmp_pat
     atoms = torch.empty((2, 1, experts, hidden), dtype=torch.float16)
     reference = torch.empty_like(atoms)
     swapped = torch.empty_like(atoms)
+    transfers = []
     for route, expert in enumerate((1, 0)):
         sf = record(expert, 2)
         up_sf, gate_sf = logical_scales(sf[:layout.b_w1s], 2 * width, hidden // 32).chunk(2)
         down_sf = logical_scales(sf[layout.b_w1s:], hidden, width // 32)
         for part in range(2):
-            u, g, d = record(expert, part).chunk(3)
+            payload = record(expert, part)
+            if part == 0:
+                transfers.append((4, 0, expert, part, payload.numel()))
+            u, g, d = payload.chunk(3)
             channels = slice(part * layout.i_atom, (part + 1) * layout.i_atom)
             a = unpack(u.view(-1, hidden // 2), up_sf[channels])
             b = unpack(g.view(-1, hidden // 2), gate_sf[channels])
@@ -570,16 +574,25 @@ def test_split_projection_matches_logical_weights_before_route_reduction(tmp_pat
                 unpack(down[expert], scales2[expert])[:, channels],
             )
 
-    jobs = torch.tensor([[4, 0, 1, 0, 0, 1], [4, 0, 1, 0, 1, 0]])
+    # The third extent holds shared scale blocks. Compare only independently transferable weights.
+    plan = dict(
+        ids=torch.tensor([[1, 0]]), valid_rows=1, experts=experts, generation=4, layer=0,
+        missed=torch.tensor([0, 1]), device_parts=1,
+        part_bytes=torch.tensor([[extents[3 * e + p][3] for p in range(2)] for e in range(experts)]),
+    )
+    jobs, _ = plan_split(**plan)
+    assert jobs.tolist() == [[4, 0, 1, 0, 0, 1], [4, 0, 1, 0, 1, 0]]
 
     def check(merged):
         return compare_split(
-            ids=torch.tensor([[1, 0]]), valid_rows=1, experts=experts, generation=4, layer=0,
+            **plan, transfers=torch.tensor(transfers),
             dispatched=jobs, completed=jobs.flip(0), reference=reference, merged=merged,
             worker=merged[1, 0].flip(0), replay=reference[1, 0], matched_input=reference[1, 0],
         )
 
     result = check(atoms)
+    assert result["partition"]["transferred_part_bytes"] == 2 * layout.atom_bytes
+    assert result["partition"]["full_part_bytes"] == 4 * layout.atom_bytes
     assert result["other_words_changed"] == 0
     assert result["merged_vs_reference"]["changed_words"] == result["worker_vs_replay"]["changed_words"] == 0
     # A worker and merge can agree on a part computed with the other part's scales.

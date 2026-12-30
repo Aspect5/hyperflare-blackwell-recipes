@@ -44,23 +44,93 @@ def _difference(actual, expected, denominator):
     }
 
 
-def compare_split(*, ids, valid_rows, experts, generation, layer, dispatched, completed,
-                  reference, merged, worker, replay, matched_input):
-    """Measure one capture. Worker rows follow completion order, replay rows follow dispatch order."""
-    ids = _tensor(ids, "ids", (torch.int32, torch.int64))
-    reference = _tensor(reference, "reference", (torch.float16, torch.bfloat16, torch.float32))
-    if ids.ndim != 2 or reference.ndim != 4 or reference.shape[1:3] != ids.shape:
-        raise ValueError("expected ids [rows, top_k] and reference [parts, rows, top_k, hidden]")
-    parts, rows, top_k, hidden = reference.shape
+def _check_routes(ids, valid_rows, experts, generation, layer, parts):
+    _tensor(ids, "ids", (torch.int32, torch.int64))
+    if ids.ndim != 2:
+        raise ValueError("expected ids [rows, top_k]")
     if any(type(x) is not int for x in (generation, layer, valid_rows, experts)) or (
-        generation < 0 or layer < 0 or experts <= 0 or not 0 < valid_rows <= rows or parts < 2
+        not 0 <= generation < 2**63 or not 0 <= layer < 2**63 or experts <= 0
+        or not 0 < valid_rows <= ids.shape[0] or parts < 2
     ):
         raise ValueError("invalid generation, layer, expert count, live rows or part count")
+
+
+def plan_split(*, ids, valid_rows, experts, generation, layer, missed, part_bytes, device_parts):
+    """Plan a device prefix and worker suffix for every missing expert.
+
+    Return worker jobs in route order and weight transfers in miss order.
+    A repeated expert shares the same weights but has distinct input rows.
+    """
+    _tensor(missed, "missed", (torch.int32, torch.int64))
+    _tensor(part_bytes, "part_bytes", (torch.int64,))
+    if missed.ndim != 1 or part_bytes.ndim != 2 or part_bytes.shape[0] != missed.numel():
+        raise ValueError("expected missed [misses] and part_bytes [misses, parts]")
+    parts = part_bytes.shape[1]
+    _check_routes(ids, valid_rows, experts, generation, layer, parts)
+    if type(device_parts) is not int or not 0 < device_parts < parts or (part_bytes <= 0).any():
+        raise ValueError("expected a nonempty device prefix and worker suffix with positive part sizes")
+    missing = set(missed.tolist())
+    if len(missing) != missed.numel() or min(missing) < 0 or max(missing) >= experts:
+        raise ValueError("missing expert IDs must be unique and in range")
+
+    jobs = []
+    routed = set()
+    for row, routes in enumerate(ids[:valid_rows].tolist()):
+        for route, expert in enumerate(routes):
+            if expert in missing:
+                routed.add(expert)
+                for part in range(device_parts, parts):
+                    jobs.append((generation, layer, part, row, route, expert))
+    if routed != missing:
+        raise ValueError("each missing expert must occur on a live route")
+    transfers = [
+        (generation, layer, expert, part, size)
+        for expert, sizes in zip(missed.tolist(), part_bytes.tolist(), strict=True)
+        for part, size in enumerate(sizes[:device_parts])
+    ]
+    return torch.tensor(jobs, dtype=torch.int64, device="cpu"), torch.tensor(transfers, dtype=torch.int64, device="cpu")
+
+
+def _check_partition(ids, valid_rows, experts, generation, layer, parts, dispatched,
+                     missed, part_bytes, device_parts, transfers):
+    jobs, copies = plan_split(
+        ids=ids, valid_rows=valid_rows, experts=experts, generation=generation, layer=layer,
+        missed=missed, part_bytes=part_bytes, device_parts=device_parts,
+    )
+    if part_bytes.shape[1] != parts or sorted(dispatched.tolist()) != sorted(jobs.tolist()):
+        raise ValueError("dispatches must cover every worker part of every missing route exactly once")
+    _tensor(transfers, "transfers", (torch.int64,), copies.shape)
+    if sorted(transfers.tolist()) != sorted(copies.tolist()):
+        raise ValueError("transfers must cover each missing expert's device parts exactly once")
+    return {
+        "misses": missed.numel(),
+        "transfers": copies.shape[0],
+        "transferred_part_bytes": sum(copies[:, 4].tolist()),
+        "full_part_bytes": sum(part_bytes.flatten().tolist()),
+    }
+
+
+def compare_split(*, ids, valid_rows, experts, generation, layer, dispatched, completed,
+                  reference, merged, worker, replay, matched_input,
+                  missed=None, part_bytes=None, device_parts=None, transfers=None):
+    """Measure one capture. Worker rows follow completion order, replay rows follow dispatch order."""
+    reference = _tensor(reference, "reference", (torch.float16, torch.bfloat16, torch.float32))
+    if reference.ndim != 4:
+        raise ValueError("expected reference [parts, rows, top_k, hidden]")
+    parts, rows, top_k, hidden = reference.shape
+    _check_routes(ids, valid_rows, experts, generation, layer, parts)
+    if ids.shape != (rows, top_k):
+        raise ValueError("ids and reference must have the same route shape")
     _tensor(merged, "merged", (reference.dtype,), reference.shape)
     _tensor(dispatched, "dispatched", (torch.int64,))
     if dispatched.ndim != 2 or dispatched.shape[1] != 6:
         raise ValueError("expected jobs [generation, layer, part, row, route, expert]")
     _tensor(completed, "completed", (torch.int64,), dispatched.shape)
+    partition = None
+    if any(x is not None for x in (missed, part_bytes, device_parts, transfers)):
+        partition = _check_partition(
+            ids, valid_rows, experts, generation, layer, parts, dispatched, missed, part_bytes, device_parts, transfers,
+        )
     jobs = dispatched.shape[0]
     positions = {}
     for i, job in enumerate(dispatched.tolist()):
@@ -103,6 +173,7 @@ def compare_split(*, ids, valid_rows, experts, generation, layer, dispatched, co
         i, channel = different.nonzero()[0].tolist()
         first = {"completion": completed[i].tolist(), "channel": channel}
     return {
+        "partition": partition,
         "first_merged_difference": first,
         "reference_l2": denominator,
         "jobs": jobs,

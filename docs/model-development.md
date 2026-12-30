@@ -301,3 +301,30 @@ at fixed input. All relative errors use the norm of the selected reference
 outputs. A nonzero error against a zero reference has a null relative error.
 An exact match covers only the captured positions. It cannot establish
 independent provenance, correct upstream routing or final model quality.
+
+#### Check every missing expert
+
+A dispatch log cannot show a job that never entered the queue. For a
+split at a common part boundary, also capture these four fields. Omit all
+four to check only the recorded jobs. The report then has a null
+`partition` field.
+
+| Field | Contents |
+| --- | --- |
+| `missed` | Distinct int32 or int64 expert IDs in the demand miss list before assignment, shaped `[misses]` |
+| `part_bytes` | Positive int64 weight sizes from the extent directory, shaped `[misses, parts]` in miss order |
+| `device_parts` | Number of leading parts sent to the device, from 1 through `parts - 1` |
+| `transfers` | Int64 records of completed logical copies, shaped `[copies, 5]`. Each record holds generation, layer, expert ID, part and bytes. |
+
+`qualify.expert_split.plan_split` takes the route IDs, live row count,
+expert count, generation, layer and first three fields above. It returns
+worker jobs in route order and planned copies in miss order. Compare the
+plan to independently recorded dispatches and transfers. For two rows
+using the same missing expert with three parts and `device_parts=1`,
+the plan has one transfer of part 0 and four worker jobs, one per row
+for each of parts 1 and 2. Resident experts and padded rows add no work.
+
+The command checks both tables regardless of order. It reports the
+transferred and full weight bytes for the declared parts of each unique
+miss. Exclude shared scale records, worker outputs and protocol overhead
+from both totals. Neither total measures traffic on the physical link.

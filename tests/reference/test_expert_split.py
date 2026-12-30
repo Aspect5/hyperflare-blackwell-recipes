@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 
-from qualify.expert_split import compare_split, main
+from qualify.expert_split import compare_split, main, plan_split
 
 
 def _capture(dtype=torch.float16):
@@ -146,3 +146,94 @@ def test_rejects_missing_planes_and_partial_outputs():
         compare_split(**{**data, "worker": data["worker"][:, :-1]})
     with pytest.raises(ValueError, match="expected jobs"):
         compare_split(**{**data, "dispatched": data["dispatched"][:, :-1]})
+
+
+def _partition():
+    # Expert 2 occurs in two live rows. Expert 0 occurs once. The third row is padding.
+    ids = torch.tensor([[2, 3, -1], [0, 2, 1], [2, 0, 0]], dtype=torch.int32)
+    return dict(
+        ids=ids, valid_rows=2, experts=4, generation=7, layer=3,
+        missed=torch.tensor([0, 2]), device_parts=1,
+        part_bytes=torch.tensor([[8192, 4096, 4096], [4096, 8192, 8192]]),
+    )
+
+
+def _partition_capture():
+    inputs = _partition()
+    jobs, copies = plan_split(**inputs)
+    reference = torch.arange(108, dtype=torch.float16).reshape(3, 3, 3, 4)
+    jobs = jobs.roll(1, 0)
+    done = jobs.flip(0)
+    replay = reference[tuple(jobs[:, 2:5].T)]
+    return dict(
+        **inputs, reference=reference, merged=reference.clone(), dispatched=jobs, completed=done,
+        worker=reference[tuple(done[:, 2:5].T)], replay=replay, matched_input=replay.clone(), transfers=copies.flip(0),
+    )
+
+
+def test_each_miss_sends_weights_once_and_dispatches_each_live_route():
+    jobs, transfers = plan_split(**_partition())
+    assert jobs.tolist() == [
+        [7, 3, 1, 0, 0, 2], [7, 3, 2, 0, 0, 2],
+        [7, 3, 1, 1, 0, 0], [7, 3, 2, 1, 0, 0],
+        [7, 3, 1, 1, 1, 2], [7, 3, 2, 1, 1, 2],
+    ]
+    assert transfers.tolist() == [[7, 3, 0, 0, 8192], [7, 3, 2, 0, 4096]]
+    report = compare_split(**_partition_capture())
+    assert report["jobs"] == 6 and report["words"] == 24
+    assert report["partition"] == {
+        "misses": 2, "transfers": 2, "transferred_part_bytes": 12288, "full_part_bytes": 36864,
+    }
+    jobs, transfers = plan_split(**{**_partition(), "device_parts": 2})
+    assert jobs[:, 2:].tolist() == [[2, 0, 0, 2], [2, 1, 0, 0], [2, 1, 1, 2]]
+    assert transfers[:, 2:].tolist() == [[0, 0, 8192], [0, 1, 4096], [2, 0, 4096], [2, 1, 8192]]
+    assert compare_split(**_capture())["partition"] is None
+
+
+def test_omitted_route_before_dispatch_needs_an_independent_miss_list():
+    data = _partition_capture()
+    for key in ("dispatched", "replay", "matched_input"):
+        data[key] = data[key][1:]
+    for key in ("completed", "worker"):
+        data[key] = data[key][:-1]
+    captured = {k: v for k, v in data.items() if k not in ("missed", "part_bytes", "device_parts", "transfers")}
+    assert compare_split(**captured)["merged_vs_reference"]["changed_words"] == 0
+    with pytest.raises(ValueError, match="dispatches must cover"):
+        compare_split(**data)
+
+
+@pytest.mark.parametrize("field", range(5))
+def test_transfer_matches_generation_layer_expert_part_and_length(field):
+    data = _partition_capture()
+    data["transfers"][0, field] += 1
+    with pytest.raises(ValueError, match="transfers"):
+        compare_split(**data)
+
+
+@pytest.mark.parametrize("field", ["missed", "part_bytes", "device_parts", "transfers"])
+def test_partial_partition_metadata_is_rejected(field):
+    data = _partition_capture()
+    del data[field]
+    with pytest.raises(ValueError):
+        compare_split(**data)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("device_parts", 0), ("device_parts", 3), ("device_parts", True),
+    ("part_bytes", torch.ones((2, 3))), ("part_bytes", torch.ones((1, 3), dtype=torch.int64)),
+    ("part_bytes", torch.tensor([[1, 1], [1, 1]])), ("part_bytes", torch.tensor([[1, 0, 2], [3, 4, 5]])),
+    ("missed", torch.tensor([0, 0])), ("missed", torch.tensor([0, -1])),
+    ("missed", torch.tensor([4, 2])), ("missed", torch.tensor([1, 2])),
+    ("transfers", torch.tensor([[7, 3, 0, 0, 8192]])),
+    ("transfers", torch.tensor([[7, 3, 0, 0, 8192], [7, 3, 0, 0, 8192]])),
+])
+def test_partition_rejects_invalid_or_incomplete_work(field, value):
+    with pytest.raises(ValueError):
+        compare_split(**{**_partition_capture(), field: value})
+
+
+def test_only_padded_occurrences_cannot_justify_a_missing_expert():
+    plan = _partition()
+    plan["ids"][1, 0] = -1
+    with pytest.raises(ValueError, match="live route"):
+        plan_split(**plan)
