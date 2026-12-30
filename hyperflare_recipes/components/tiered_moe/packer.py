@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar
 import uuid
 
 import torch
@@ -1297,6 +1297,27 @@ class TrellisSlabLayout(SizeClassLayout):
         self._validate_parts()
 
 
+def bvt33_host_pool_bytes(total_bytes: int, limit: int = 0) -> int:
+    """Helios rounds the channel cap down to whole 2 MiB host pages."""
+    required = _round_up(total_bytes, 2 << 20)
+    if limit and required > limit:
+        raise ValueError(f"PAIR8K extents require {required} host pool bytes, exceeding the limit of {limit}")
+    return required
+
+
+@dataclass(frozen=True)
+class Bvt33SlabLayout(SizeClassLayout):
+    """Whole PAIR8K experts: W1 for each source rank, then W2 for each source rank."""
+
+    format_id: str = field(default="bvt33_pair8k", init=False)
+    store_sha256: str = field(kw_only=True)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if len(self.part_offsets) not in (2, 4):
+            raise ValueError("PAIR8K stores W1 and W2 for one or two source ranks")
+
+
 _P8_RUNTIME_PERSISTENT_ATTRS = (
     "scale_component_packed",
     "ones",
@@ -1348,6 +1369,7 @@ def persist_p8_runtime_fields(
     *,
     include_streams: bool = False,
     return_storage_map: bool = False,
+    retained_fields: tuple[str, ...] = (),
 ) -> dict[int, torch.Tensor] | None:
     """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata.
 
@@ -1357,6 +1379,7 @@ def persist_p8_runtime_fields(
     ``include_streams`` is True, persists ``w13_stream``/``w2_stream`` and rebinds
     ``w13_dummy``/``w2_dummy`` directly onto the persisted storage (or copies unaliased
     dummy descriptors) so no runtime allocation remains pinned in a transient pool.
+    ``retained_fields`` names BVT tensors whose storage the caller already owns.
     """
     import dataclasses
 
@@ -1393,6 +1416,8 @@ def persist_p8_runtime_fields(
 
     if bool(getattr(p8_rt, "is_v9_e2m1", False)):
         for attr in p8_rt.persistent_tensors:
+            if attr in retained_fields:
+                continue
             old = getattr(p8_rt, attr)
             if isinstance(old, torch.Tensor) and old.is_cuda:
                 pt = _move(old)
@@ -1634,6 +1659,64 @@ def _validated_nvfp4_csf_destination(impl: Any, *, owner: str) -> int:
     return d1
 
 
+@weight_container(("part_offsets", "rate_ids", "row_scale_fp16"))
+@dataclass(frozen=True)
+class OffloadedBvt33Layer:
+    """Resident PAIR8K metadata and mutable byte addresses for the active slots."""
+
+    _is_offloaded_layer_scales: ClassVar[bool] = True
+
+    layer: int
+    part_offsets: torch.Tensor
+    rate_ids: torch.Tensor
+    row_scale_fp16: tuple[torch.Tensor, ...]
+    slot_words: torch.Tensor
+    bound_offsets: torch.Tensor
+    metadata: tuple[dict[str, str], ...]
+    ranks: tuple[int, ...]
+    world_size: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    swiglu_limit: float
+
+    @property
+    def runtime(self) -> TieredMoeRuntime | None:
+        return getattr(self, "_runtime", None)
+
+    def bind_runtime(self, runtime: TieredMoeRuntime) -> None:
+        object.__setattr__(self, "_runtime", runtime)
+
+    def prepare_pool(self, device_pool: torch.Tensor) -> tuple[fused_moe.PreparedExperts, ...]:
+        """Attach one native projection pair per source rank to the same live slots."""
+        from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
+        from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
+
+        pool = device_pool.view(-1)
+        attached = []
+        for half, rank in enumerate(self.ranks):
+            tensors = {}
+            for i, name in enumerate(("w1", "w2")):
+                part = i * len(self.ranks) + half
+                tensors[f"{name}_codes"] = pool
+                tensors[f"{name}_expert_offsets"] = self.bound_offsets[part]
+                tensors[f"{name}_expert_rates"] = self.rate_ids[part]
+                tensors[f"{name}_row_scales"] = self.row_scale_fp16[part]
+            meta = self.metadata[half]
+            with retained_storage_context():
+                runtime = Bvt33Pair8kNativeTPMoE(
+                    tensors, meta, layer=self.layer, tp_rank=rank, world_size=self.world_size,
+                    device=pool.device, topk=self.top_k, hidden=self.hidden_size,
+                    intermediate=self.intermediate_size, swiglu_limit=self.swiglu_limit,
+                )
+                persist_p8_runtime_fields(runtime, retained_fields=tuple(tensors))
+                attached.append(prepare_trellismx_bvt32_experts(
+                    runtime, meta, top_k=self.top_k,
+                    global_intermediate_size=self.intermediate_size * self.world_size,
+                ))
+        return tuple(attached)
+
+
 class TieredExpertExtentPacker:
     """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
 
@@ -1675,6 +1758,11 @@ class TieredExpertExtentPacker:
 
         self.layout: ExpertSlabLayout | None = None
         self.trellis_layout: TrellisSlabLayout | None = None
+        self.bvt33_layout: Bvt33SlabLayout | None = None
+        self.bvt33_layers: list[OffloadedBvt33Layer] = []
+        self._bvt33_publish_dir: Path | None = None
+        self._bvt33_stage_dir: Path | None = None
+        self._bvt33_gen_id: str | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
         self._gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         self.trellis_layers: list[OffloadedTrellisLayer] = []
@@ -2530,6 +2618,68 @@ class TieredExpertExtentPacker:
         self._seg_paths.append(seg_path)
         self._cur_seg_file = seg_path.open("wb")
         self._cur_seg_offset = 0
+
+    def _abort_bvt33_staging(self) -> None:
+        if self._cur_seg_file is not None:
+            try:
+                self._cur_seg_file.close()
+            finally:
+                self._cur_seg_file = None
+        if self._bvt33_stage_dir is not None and self._bvt33_stage_dir.exists():
+            shutil.rmtree(self._bvt33_stage_dir, ignore_errors=True)
+
+    def ingest_bvt33_layer(
+        self,
+        layer_idx: int,
+        layout: Bvt33SlabLayout,
+        write_layer: Callable[[BinaryIO], tuple[OffloadedBvt33Layer, tuple[int, ...]]],
+    ) -> OffloadedBvt33Layer:
+        """Bind one ordered PAIR8K layer to a staged generation directory."""
+        if self._finalized or layer_idx != len(self.bvt33_layers) or layer_idx >= self.config.num_layers:
+            raise ValueError(f"unexpected PAIR8K layer {layer_idx}")
+        if self.bvt33_layout is not None and self.bvt33_layout != layout:
+            raise ValueError("PAIR8K store identity or size classes changed between layers")
+        if self.layout is not None or self.trellis_layers:
+            raise ValueError("cannot mix PAIR8K with another expert format")
+        if layer_idx == 0:
+            self._bvt33_publish_dir = (
+                self.extents_dir
+                / f"bvt33-{layout.store_sha256}"
+                / f"tp{self.config.world_size}"
+                / f"rank-{self.config.rank}"
+            )
+            self._bvt33_gen_id = f"gen-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+            self._bvt33_stage_dir = (
+                self._bvt33_publish_dir / "generations" / f".staging-{self._bvt33_gen_id}"
+            )
+            self._bvt33_stage_dir.mkdir(parents=True, exist_ok=True)
+            self.extents_dir = self._bvt33_stage_dir
+            self._dir_path = self._bvt33_stage_dir / "directory.bin"
+            self._manifest_path = self._bvt33_publish_dir / "extents_manifest.json"
+        try:
+            if self._cur_seg_file is None or self._cur_seg_offset >= SEGMENT_TARGET_BYTES:
+                self._open_next_segment()
+                self._seg_names.append(
+                    f"bvt33-{layout.store_sha256}/tp{self.config.world_size}/rank-{self.config.rank}/extents-{self._cur_seg_idx:03d}"
+                )
+            assert self._cur_seg_file is not None
+            layer, classes = write_layer(self._cur_seg_file)
+            start = layer_idx * self.config.num_experts
+            planned = layout.class_ids[start:start + self.config.num_experts]
+            if layer.layer != layer_idx or tuple(classes) != planned:
+                raise ValueError("PAIR8K layer does not match the planned size classes")
+            for class_id in classes:
+                size = layout.rate_bytes[class_id]
+                self._dir_entries.append((self._cur_seg_idx, self._cur_seg_offset, size))
+                self._cur_seg_offset += size
+            if self._cur_seg_file.tell() != self._cur_seg_offset:
+                raise ValueError("PAIR8K stream length differs from its directory")
+        except Exception:
+            self._abort_bvt33_staging()
+            raise
+        self.bvt33_layout = layout
+        self.bvt33_layers.append(layer)
+        return layer
 
     def ingest_layer(
         self,
@@ -4417,7 +4567,7 @@ class TieredExpertExtentPacker:
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.trellis_layout
 
-    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
+    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | SizeClassLayout]:
         """Flush segment files and write the packed 24-byte little-endian directory.
 
         Returns ``(dir_path, seg_paths, layout)``. For canonical resident MXFP4 CSF
@@ -4426,7 +4576,7 @@ class TieredExpertExtentPacker:
         omitted, so ``dir_path`` is ``None``.
         """
         if self._finalized:
-            layout = self.trellis_layout if self.trellis_layout is not None else self.layout
+            layout = self.bvt33_layout or self.trellis_layout or self.layout
             assert layout is not None
             dir_path = (
                 None
@@ -4434,6 +4584,62 @@ class TieredExpertExtentPacker:
                 else self._dir_path
             )
             return dir_path, tuple(self._seg_paths), layout
+        if self.bvt33_layout is not None:
+            layout = self.bvt33_layout
+            assert (
+                self._bvt33_publish_dir is not None
+                and self._bvt33_stage_dir is not None
+                and self._bvt33_gen_id is not None
+            )
+            if (
+                len(self.bvt33_layers) != self.config.num_layers
+                or len(layout.class_ids) != self.config.num_layers * self.config.num_experts
+                or sum(size for _, _, size in self._dir_entries) != layout.total_model_bytes
+            ):
+                self._abort_bvt33_staging()
+                raise ValueError("incomplete PAIR8K extent store")
+            assert self._cur_seg_file is not None
+            try:
+                self._cur_seg_file.flush()
+                os.fsync(self._cur_seg_file.fileno())
+                self._cur_seg_file.close()
+                self._cur_seg_file = None
+                _write_bytes_atomic(
+                    self._bvt33_stage_dir / "directory.bin",
+                    b"".join(
+                        struct.pack("<IIQQ", seg, 0, offset, size)
+                        for seg, offset, size in self._dir_entries
+                    ),
+                )
+                gen_dir = self._bvt33_publish_dir / "generations" / self._bvt33_gen_id
+                manifest_payload = {
+                    "format": "bvt33_pair8k",
+                    "generation": self._bvt33_gen_id,
+                    "store_sha256": layout.store_sha256,
+                    "class_bytes": layout.rate_bytes,
+                    "total_model_bytes": layout.total_model_bytes,
+                    "directory": f"generations/{self._bvt33_gen_id}/directory.bin",
+                    "segment_names": self._seg_names,
+                    "segments": [
+                        f"generations/{self._bvt33_gen_id}/{p.name}"
+                        for p in self._seg_paths
+                    ],
+                }
+                _write_json_atomic(
+                    self._bvt33_stage_dir / "extents_manifest.json",
+                    manifest_payload,
+                )
+                os.rename(self._bvt33_stage_dir, gen_dir)
+                self.extents_dir = self._bvt33_publish_dir
+                self._dir_path = gen_dir / "directory.bin"
+                self._seg_paths = [gen_dir / p.name for p in self._seg_paths]
+                self._manifest_path = self._bvt33_publish_dir / "extents_manifest.json"
+                _write_json_atomic(self._manifest_path, manifest_payload)
+            except Exception:
+                self._abort_bvt33_staging()
+                raise
+            self._finalized = True
+            return self._dir_path, tuple(self._seg_paths), layout
         trellis_attached = max(len(self.trellis_layers), len(self._resident_trellis_layers))
         if trellis_attached > 0:
             if trellis_attached != self.config.num_layers:

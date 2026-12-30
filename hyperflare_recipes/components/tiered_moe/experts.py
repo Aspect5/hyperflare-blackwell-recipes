@@ -38,6 +38,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     validate_and_slice_resident_csf,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
+    OffloadedBvt33Layer,
     OffloadedLayerScales,
     OffloadedTrellisLayer,
 )
@@ -84,12 +85,14 @@ class PreparedTieredRoutedExperts:
     _use_direct_pool_w4a8_decode: bool = False
     accepts_draft_ctx: ClassVar[bool] = True
     _is_functional: bool = True
+    _part_offsets: torch.Tensor | None = None
+    _other_half: PreparedRoutedExperts | None = None
 
     @classmethod
     def from_offloaded_scales(
         cls,
         source: torch.Tensor,
-        experts: OffloadedLayerScales | OffloadedTrellisLayer,
+        experts: OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer,
         ids: torch.Tensor,
         weights: torch.Tensor,
         output: torch.Tensor,
@@ -195,9 +198,10 @@ class PreparedTieredRoutedExperts:
         self.layer = layer
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
-        self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
         self._has_size_classes = bool(getattr(runtime, "has_size_classes", False))
-        if self._has_size_classes and not self._is_trellis_p8:
+        if self._has_size_classes and not isinstance(
+            runtime.layer_scales[layer], (OffloadedTrellisLayer, OffloadedBvt33Layer),
+        ):
             raise ValueError(f"no tiered expert binding for format {runtime.layout.format_id!r}")
         if self._has_size_classes:
             self._slab_bytes = 0
@@ -250,9 +254,13 @@ class PreparedTieredRoutedExperts:
 
         # Snapshot immutable tensor lists for clean AOT compilation.
         lay = runtime.layer_scales[layer]
-        if self._is_trellis_p8:
-            assert isinstance(lay, OffloadedTrellisLayer)
+        if isinstance(lay, OffloadedBvt33Layer):
             self._layer_scales_list: list[torch.Tensor] = []
+            self._layer_w13_base_upload = lay.slot_words
+            self._layer_w2_base = lay.bound_offsets
+            self._part_offsets = lay.part_offsets
+        elif isinstance(lay, OffloadedTrellisLayer):
+            self._layer_scales_list = []
             self._layer_w13_base_upload: torch.Tensor | None = lay.p8_runtime.w13_expert_base_upload
             self._layer_w2_base: torch.Tensor | None = lay.p8_runtime.w2_expert_base
         else:
@@ -317,13 +325,13 @@ class PreparedTieredRoutedExperts:
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
         swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
         swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
-        w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
-        w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
+        w1_csf = None if self._has_size_classes else getattr(lay, "w1_csf", None)
+        w2_csf = None if self._has_size_classes else getattr(lay, "w2_csf", None)
         self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
         if (w1_csf is None) != (w2_csf is None):
             raise ValueError(f"layer {layer}: w1_csf and w2_csf must both be set or both None")
         layout_csf_resident = bool(getattr(runtime.layout, "csf_resident_scales", False))
-        if not self._is_trellis_p8 and self._csf_resident != layout_csf_resident:
+        if not self._has_size_classes and self._csf_resident != layout_csf_resident:
             raise ValueError(
                 f"layer {layer}: resident CSF scales ({self._csf_resident}) "
                 f"disagree with layout.csf_resident_scales ({layout_csf_resident})"
@@ -347,7 +355,7 @@ class PreparedTieredRoutedExperts:
 
         allow_direct_pool = bool(getattr(runtime, "direct_pool_nvfp4", False))
         base_direct_pool_ok = (
-            not self._is_trellis_p8
+            not self._has_size_classes
             and not a4_prefill
             and self._csf_destination == 0
             and source.dtype == torch.bfloat16
@@ -416,7 +424,7 @@ class PreparedTieredRoutedExperts:
         self._use_direct_pool_w4a8_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool_w4a8
-            and not self._is_trellis_p8
+            and not self._has_size_classes
             and not self._use_direct_pool_decode
             and not self._csf_resident
             and source.dtype == torch.bfloat16
@@ -745,7 +753,18 @@ class PreparedTieredRoutedExperts:
                 self._example_local_weights = torch.full(
                     (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device,
                 )
-            if self._is_trellis_p8:
+            if isinstance(lay, OffloadedBvt33Layer):
+                halves = runtime.bvt33_layer_experts[layer]
+                staged_weights = halves[0]
+                if len(halves) == 2:
+                    self._other_half = PreparedRoutedExperts(
+                        source, halves[1], self._example_local_ids, self._example_local_weights,
+                        torch.empty_like(output), session=session, name=f"{name}.rank1",
+                        workspace=workspace, router_plan=None, a4_prefill=False,
+                        a4_prefill_terms=None, reserve_sms=reserve_sms,
+                        exact_reserve_sms=exact_reserve_sms, prequant_mxfp8=False,
+                    )
+            elif self._has_size_classes:
                 staged_weights = runtime.trellis_layer_experts[layer]
             else:
                 staged_weights = (
@@ -763,13 +782,13 @@ class PreparedTieredRoutedExperts:
                 name=name,
                 workspace=workspace,
                 router_plan=None,  # ids/weights are rewritten by tiered_moe_demand_and_remap before b12x runs.
-                a4_prefill=False if self._is_trellis_p8 else a4_prefill,
-                a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
+                a4_prefill=False if self._has_size_classes else a4_prefill,
+                a4_prefill_terms=None if self._has_size_classes else a4_prefill_terms,
                 reserve_sms=reserve_sms,
                 exact_reserve_sms=exact_reserve_sms,
-                prequant_mxfp8=False if self._is_trellis_p8 else prequant_mxfp8,
+                prequant_mxfp8=False if self._has_size_classes else prequant_mxfp8,
             )
-            if not self._is_trellis_p8:
+            if not self._has_size_classes:
                 stg_w1 = getattr(runtime, "stg_w1", None)
                 if stg_w1 is not None and self.s_active > stg_w1.shape[0]:
                     raise RuntimeError(
@@ -788,8 +807,17 @@ class PreparedTieredRoutedExperts:
                     csf_destination=self._csf_destination,
                 )
 
+    def _run_p8(self, source, ids, weights, **kwargs):
+        # TP2 halves have independent W2 row gains. Combine their projected outputs.
+        out = self.staged(source, ids, weights, **kwargs)
+        if self._other_half is not None:
+            out.add_(self._other_half(source, ids, weights, **kwargs))
+        return out
+
     @property
     def binding(self):
+        if self._other_half is not None:
+            return None
         return getattr(self.staged, "binding", None)
 
     @property
@@ -804,6 +832,8 @@ class PreparedTieredRoutedExperts:
         self._bound_output = None
         if self.staged is not None:
             self.staged.functional(session=session)
+            if self._other_half is not None:
+                self._other_half.functional(session=session)
         elif self._use_direct_pool_decode or self._use_direct_pool_w4a8_decode or self._use_direct_pool_prefill:
             register_finalizer(
                 session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
@@ -817,7 +847,7 @@ class PreparedTieredRoutedExperts:
         """True when single-pass demand-fetch can launch before input projection (``predictor_mode='none'``)."""
         return (
             (self.staged is not None or self._use_direct_pool_w4a8_decode)
-            and not self._is_trellis_p8
+            and not self._has_size_classes
             and not self._use_direct_pool_decode
             and not self._use_direct_pool_prefill
             and not self.is_tiled_prefill
@@ -1019,6 +1049,8 @@ class PreparedTieredRoutedExperts:
         if a_scales is not None:
             raise ValueError("tiered MoE offloading does not support prequantized a_scales inputs")
         if not self._is_functional:
+            if self._part_offsets is not None:
+                raise ValueError("PAIR8K offload requires functional experts to consume the active route IDs")
             source = self._bound_source if source is None else source
             ids = self._bound_ids if ids is None else ids
             weights = self._bound_weights if weights is None else weights
@@ -1054,7 +1086,7 @@ class PreparedTieredRoutedExperts:
             p8_unpack_args = ()
 
         if not self.is_tiled_prefill:
-            if not self._is_functional and (self.staged is not None or self._use_direct_pool_w4a8_decode) and not self._is_trellis_p8:
+            if not self._is_functional and (self.staged is not None or self._use_direct_pool_w4a8_decode) and not self._has_size_classes:
                 assert self._example_local_ids is not None and self._example_local_weights is not None
                 local_ids = self._example_local_ids
                 local_weights = self._example_local_weights
@@ -1128,7 +1160,7 @@ class PreparedTieredRoutedExperts:
                     if self._use_direct_pool_w4a8_decode:
                         _sync_eager_cuda_stream(source)
                     out = _run_direct_pool()
-                elif self._is_trellis_p8:
+                elif self._has_size_classes:
                     assert self.staged is not None
                     assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
                     assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
@@ -1140,6 +1172,7 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         *demand_extra,
                     )
+                    part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
                     _op_wait_and_bind_p8(
                         rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                         rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
@@ -1147,8 +1180,9 @@ class PreparedTieredRoutedExperts:
                         local_ids, rt.feat_scratch,
                         self._layer_handle, E, rt.cache_dir,
                         *p8_unpack_args,
+                        **part_kw,
                     )
-                    out = self.staged(
+                    out = self._run_p8(
                         source,
                         local_ids,
                         local_weights,
@@ -1249,7 +1283,7 @@ class PreparedTieredRoutedExperts:
                     _sync_eager_cuda_stream(source)
                 # 4. Run zero-copy direct-pool decode MoE directly over device_pool.
                 out = _run_direct_pool()
-            elif self._is_trellis_p8:
+            elif self._has_size_classes:
                 assert self.staged is not None
                 assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
                 assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
@@ -1269,6 +1303,7 @@ class PreparedTieredRoutedExperts:
                     )
                 else:
                     overlapped_p8_unpack_args = p8_unpack_args
+                part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
                 _op_wait_and_bind_p8(
                     rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                     rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
@@ -1276,9 +1311,9 @@ class PreparedTieredRoutedExperts:
                     local_ids, rt.feat_scratch,
                     self._layer_handle, E, rt.cache_dir,
                     *overlapped_p8_unpack_args,
+                    **part_kw,
                 )
-                # 4. Run unmodified b12x TrellisMX P8 Routed Experts directly over device_pool.
-                out = self.staged(
+                out = self._run_p8(
                     source,
                     local_ids,
                     local_weights,
@@ -1423,7 +1458,7 @@ class PreparedTieredRoutedExperts:
                 )
             return (out, None) if defer_join else out
 
-        if self._is_trellis_p8:
+        if self._has_size_classes:
             # Resident-first zero-stall Pass 0 + overlapped Cold Waves over DEVICE_POOL.
             # Pass 0 computes all VRAM-resident experts while Cold Wave 0 transfers asynchronously
             # over PCIe into bypass_ring; empty waves exit in ~0.5 us with zero GDDR7 accumulation.
@@ -1447,6 +1482,7 @@ class PreparedTieredRoutedExperts:
             wave_ids = torch.empty_like(ids)
             wave_weights = torch.empty_like(weights)
             wave_n_cmds = getattr(rt, "prefill_wave_n_cmds", None)
+            part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
             _op_trellis_tiled_plan(
                 rt.dir_meta,
                 rt._state_reads,
@@ -1473,8 +1509,9 @@ class PreparedTieredRoutedExperts:
                 rt.cache_dir,
                 wave_n_cmds,
                 self._atoms_per_expert,
+                **part_kw,
             )
-            out = self.staged(
+            out = self._run_p8(
                 source,
                 pass0_ids,
                 pass0_weights,
@@ -1520,8 +1557,9 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert,
                     self._hidden_size,
                     wave_writeback,
+                    **part_kw,
                 )
-                part = self.staged(
+                part = self._run_p8(
                     source,
                     wave_ids,
                     wave_weights,

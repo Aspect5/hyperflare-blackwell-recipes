@@ -1088,15 +1088,23 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     release_trellismx_layer_page_cache,
                 )
 
-                experts = self.tiered_packer.ingest_trellismx_layer(
-                    layer,
-                    partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
-                    global_intermediate_size=text["moe_intermediate_size"],
-                    swiglu_limit=text["swiglu_limit"],
-                    device=self.device,
-                    manifest_sha256=self.trellismx_source.manifest_sha256,
-                    options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
-                )
+                if getattr(self.trellismx_source, "is_bvt33", False):
+                    from .bvt33_offload import ingest_bvt33_layer
+
+                    experts = ingest_bvt33_layer(
+                        self.tiered_packer, self.trellismx_source, layer,
+                        swiglu_limit=text["swiglu_limit"], device=self.device,
+                    )
+                else:
+                    experts = self.tiered_packer.ingest_trellismx_layer(
+                        layer,
+                        partial(load_trellismx_layer_payload, self.trellismx_source, rank=shard.rank),
+                        global_intermediate_size=text["moe_intermediate_size"],
+                        swiglu_limit=text["swiglu_limit"],
+                        device=self.device,
+                        manifest_sha256=self.trellismx_source.manifest_sha256,
+                        options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
+                    )
                 # Reclaim cyclic references to anonymous CPU buffers and drop pages cached by buffered fallback or manifest hashing.
                 release_trellismx_layer_page_cache(
                     self.trellismx_source,
@@ -1400,6 +1408,8 @@ def annotate_deepseek41_weights(
     """Attach generic LCM shard partition descriptors to every declared weight tensor."""
     if lcm_shards is None or lcm_shards <= 1 or lcm_shards % weights.shard.world_size != 0:
         return
+    from hyperflare_recipes.components.tiered_moe import OffloadedBvt33Layer
+
     shard = weights.shard
     text = weights.config.text
     atoms_per_rank = lcm_shards // shard.world_size
@@ -1517,6 +1527,8 @@ def annotate_deepseek41_weights(
                 local_intermediate=local_intermediate,
                 unpadded_intermediate=unpadded_intermediate,
             )
+        elif isinstance(exp.experts, OffloadedBvt33Layer):
+            _annotate_tree(exp.experts, opaque)
         elif getattr(exp.experts, "_is_offloaded_layer_scales", False):
             _annotate_tree(exp.experts, replicated)
         else:

@@ -116,6 +116,9 @@ class TrellisMxSource:
     num_layers: int = DS41_NUM_LAYERS
     is_bvt32: bool = False
     is_bvt33: bool = False
+    bvt33_rates: bytes = b""
+    bvt33_shard_sha256s: tuple[tuple[str, str], ...] = ()
+    bvt33_has_index: bool = False
 
     @property
     def needs_tp2_to_tp1_merge(self) -> bool:
@@ -131,7 +134,28 @@ class TrellisMxSource:
 
     @property
     def predictor_model_tag(self) -> str:
+        if self.is_bvt33:
+            return "deepseek41-bvt33-pair8k"
         return TRELLISMX_PREDICTOR_MODEL_TAG
+
+
+def offload_source(source: TrellisMxSource | None) -> TrellisMxSource | None:
+    """Bind the rate table and shard digests that PAIR8K offload checks. Return other sources unchanged."""
+    if not getattr(source, "is_bvt33", False) or source.bvt33_rates:
+        return source
+    from .bvt33_offload import plan_store
+
+    return plan_store(source)
+
+
+def sidecar_offload_parameters(source: TrellisMxSource, params):
+    """PAIR8K has no published predictor. Keep explicit predictor settings."""
+    pair8k = getattr(source, "is_bvt33", False)
+    return dataclasses.replace(
+        params,
+        default_predictor_model=None if pair8k else source.predictor_model_tag,
+        default_multi_gpu_predictor=None if pair8k else "none",
+    )
 
 
 def trellismx_predictor_model_tag(source: TrellisMxSource | None) -> str:
@@ -212,6 +236,8 @@ def resolve_trellismx_source(
             (f"trellismx_tp{world_size}", world_size),
             ("trellismx_tp2", 2),
         )
+        if world_size == 1:
+            candidates += (("trellismx_bvt33_pair8k_tp2", 2), ("trellismx_bvt33_pair8k_260bpw_tp2", 2))
 
     for name, expected_src_tp in candidates:
         cand = base / name
@@ -1001,6 +1027,8 @@ def load_trellismx_layer_payload(
     When ``load_streams=False``, skips reading and resharding ``w13_trellis_*`` / ``w2_trellis_*``
     stream banks so extent reuse on layers ``1..L-1`` reads only rates, scales, and metadata.
     """
+    if getattr(source, "is_bvt33", False):
+        raise ValueError("PAIR8K sidecars require the PAIR8K layer loader")
     if source.needs_tp2_reshard:
         assert source.target_world_size is not None
         target_world = source.target_world_size
