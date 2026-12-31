@@ -198,7 +198,8 @@ class PreparedTieredRoutedExperts:
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
         self._has_size_classes = bool(getattr(runtime, "has_size_classes", self._is_trellis_p8))
         if self._has_size_classes and not self._is_trellis_p8:
-            raise ValueError(f"no tiered expert binding for format {runtime.layout.format_id!r}")
+            format_id = getattr(runtime.layout, "format_id", type(runtime.layout).__name__)
+            raise ValueError(f"no tiered expert binding for format {format_id!r}")
         if self._has_size_classes:
             self._slab_bytes = 0
             self._b_w1 = 0

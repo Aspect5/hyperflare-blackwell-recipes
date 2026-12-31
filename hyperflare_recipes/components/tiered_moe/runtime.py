@@ -1366,7 +1366,7 @@ class TieredMoeRuntime:
                 self.rate_bytes,
                 self.num_classes,
             )
-            if getattr(self, "has_size_classes", False)
+            if getattr(self, "has_size_classes", getattr(self, "is_trellis_p8", False))
             else ()
         )
         for el in sorted(self.embed_pred_weights):
