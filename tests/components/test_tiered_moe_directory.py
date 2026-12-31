@@ -18,8 +18,13 @@ def test_saturated_layer_returns_spare_slots_to_other_layers(tmp_path):
     abi = (csrc / "abi_ring.cuh").read_text()
     init = (csrc / "directory_init.cu").read_text()
 
-    # Include the production index helpers, clean-ring sizes and both partitioners.
-    # Stop before the first operation on the live host transfer ring.
+    # Include the production constants, index helpers, clean-ring sizes and both partitioners.
+    # Stop before the first operation on the live host transfer ring. The strings below locate
+    # those blocks: if a comment or declaration is reworded there, update it here too.
+    constants = "\n".join(
+        next(line for line in abi.splitlines() if line.startswith(f"constexpr int {name} ="))
+        for name in ("META_HEADER", "MAX_RATES")
+    )
     bases = abi[abi.index("__device__ __forceinline__ int64_t& m_vram_base"):abi.index(
         "__device__ __forceinline__ uint64_t slot_byte_off")]
     rings = abi[abi.index("__device__ __forceinline__ int64_t excl_clean_ring"):abi.index(
@@ -36,8 +41,7 @@ using std::min;
 using std::max;
 #define __device__
 #define __forceinline__ inline
-constexpr int META_HEADER = 16, MAX_RATES = 8;
-""" + bases + rings + r"""
+""" + constants + "\n" + bases + rings + r"""
 int main() {
     constexpr int L = 2, E = 32, num_rates = 2, total_exp = L * E;
     int64_t dir_meta[META_HEADER + 4 * L * (1 + num_rates)]{};
