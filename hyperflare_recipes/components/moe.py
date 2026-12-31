@@ -584,9 +584,12 @@ class PreparedRoutedExperts:
         # Unpickling, as compiler workers do with a forward's metadata, creates the
         # instance without arguments.
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
+        from hyperflare_recipes.components.split_experts import PreparedSplitRoutedExperts, SplitExperts
 
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
+        if isinstance(experts, SplitExperts):
+            return PreparedSplitRoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
