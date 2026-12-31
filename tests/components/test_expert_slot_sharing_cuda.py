@@ -29,8 +29,8 @@ from tests.components.test_tiered_moe_offload_cuda import (
 
 LAYERS, EXPERTS, ACTIVE, WAVE = 3, 16, 8, 4
 RATE_BYTES = [12288, 24576]
-RATES = [e % 2 for e in range(EXPERTS)]
 SLOTS = 6  # persistent slots of each size
+EPOCH, SCALE, UNSEEN = 1 << 20, 256, -(1 << 31)  # score constants of csrc/expert_pool.cuh
 
 
 @pytest.fixture(scope="module")
@@ -97,14 +97,16 @@ class _SlowWorker(_VarRateHostTransferWorker):
 class _Harness:
     def __init__(self, mod, share: bool, layers: int = LAYERS, early_slots: int = 0):
         self.mod, self.share, self.device = mod, share, torch.device("cuda:0")
-        self.layers, rates, temporary = layers, RATES * layers, ACTIVE + early_slots
+        self.layers, temporary = layers, ACTIVE + early_slots
         self.stream = torch.cuda.Stream(device=self.device)
         gen = torch.Generator().manual_seed(20261229)
+        rates = [e % len(RATE_BYTES) for e in range(EXPERTS)] * layers
         self.weights = [torch.randint(1, 255, (RATE_BYTES[r],), dtype=torch.uint8, generator=gen) for r in rates]
         pool_bytes = temporary * max(RATE_BYTES) + SLOTS * sum(RATE_BYTES)
         (self.control, self.pool, status, layer_weights, order, self.vram_off, self.ram_off,
          self.state, self.canon, self.active) = _alloc_varrate_harness(
-            device=self.device, L=layers, E=EXPERTS, num_rates=2, device_pool_bytes=pool_bytes, s_active=ACTIVE)
+            device=self.device, L=layers, E=EXPERTS, num_rates=len(RATE_BYTES),
+            device_pool_bytes=pool_bytes, s_active=ACTIVE)
         self.rates = torch.tensor(rates, dtype=torch.int32, device=self.device)
         self.rate_bytes = torch.tensor(RATE_BYTES, dtype=torch.int64, device=self.device)
         self.expected = torch.zeros((512,), dtype=torch.int64, device=self.device)
@@ -122,7 +124,8 @@ class _Harness:
         with torch.cuda.stream(self.stream):
             mod.tiered_moe_init_varrate(
                 *self.state[:3], layer_weights, order, self.rates, self.rate_bytes, self.vram_off, self.ram_off,
-                *self.state[3:], status, layers, EXPERTS, 2, layers * EXPERTS, layers * EXPERTS, temporary, temporary,
+                *self.state[3:], status, layers, EXPERTS, len(RATE_BYTES),
+                layers * EXPERTS, layers * EXPERTS, temporary, temporary,
                 *self.canon, comp_slot_expected=self.expected, share_expert_slots=int(share))
         self.stream.synchronize()
         self.worker.wait_idle()
@@ -209,7 +212,8 @@ class _Harness:
         with torch.cuda.stream(self.stream):
             self.mod.tiered_moe_demand_and_remap(
                 *s, ids, weights, None, out_ids, out_weights, *a[:5], layer, EXPERTS, ACTIVE, -1, 0,
-                *c, a[5], 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes, 2, 1)
+                *c, a[5], 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes,
+                len(RATE_BYTES), 1)
             self._bind(layer, tables)
             view = self._snapshot(tables)
         self.stream.synchronize()
@@ -351,5 +355,87 @@ def test_large_prompt_round_leaves_residency_unchanged(kernel_mod):
         assert h.check_directory() == before
         _traffic(h, 20)
         h.check_directory()
+    finally:
+        h.close()
+
+
+def _near_epoch_end(h: _Harness, rounds: int):
+    """Move the clock to ``rounds`` rounds before the scores are rebased, with every score keeping its age."""
+    clock, scores = h.state[2], h.state[12]
+    skipped = EPOCH - rounds - int(clock[7]) // LAYERS
+    assert skipped > 0
+    clock[7] += skipped * LAYERS
+    scores[scores != UNSEEN] += skipped * SCALE
+
+
+@pytest.mark.parametrize("kind", ["tiled", "direct", "prompt"])
+def test_score_rebase_keeps_every_age_and_expert(kernel_mod, kind):
+    h = _Harness(kernel_mod, share=True)
+    rng = random.Random(11)
+    clock, scores = h.state[2], h.state[12]
+    boundary = LAYERS * EPOCH + 1
+    try:
+        _traffic(h, 40)
+        _near_epoch_end(h, 30)
+        rebased = moved = 0
+        for r in range(60):
+            for layer in range(LAYERS):
+                experts = list(range(3, 14)) if layer == r // 20 else [(layer + k) % EXPERTS for k in (0, 5, 10)]
+                step, before = int(clock[7]) + 1, scores.cpu().tolist()
+                at_boundary = step == boundary
+                if kind == "prompt" and at_boundary:
+                    rows, run = _rows(rng, 80, experts), h.tiled
+                elif kind == "direct":
+                    rows, run = _rows(rng, 2, experts), h.direct
+                else:
+                    rows, run = _rows(rng, 16, experts), h.tiled
+                residents = h.resident()
+                run(layer, rows)
+                moved += step >= boundary and h.resident() != residents
+                assert int(clock[7]) == step
+                used = {layer * EXPERTS + e for row in rows for e in row} if len(rows) <= 64 else set()
+                shift = EPOCH * SCALE if at_boundary else 0
+                for i, (old, new) in enumerate(zip(before, scores.cpu().tolist())):
+                    if i not in used:
+                        assert new == (old if old == UNSEEN else old - shift), (step, i)
+                    else:
+                        assert new >= (step - 1) // LAYERS % EPOCH * SCALE, (step, i)
+                rebased += at_boundary
+            if r % 10 == 9:
+                h.check_directory()
+        assert rebased == 1 and moved > 0
+    finally:
+        h.close()
+
+
+def test_all_eight_expert_sizes_move_between_layers(kernel_mod, monkeypatch):
+    """Use the maximum rate count with both direct decode and tiled consumers."""
+    # Each layer starts with two of its four experts of each size on the card.
+    # The directory needs at least one temporary slot per size plus its header.
+    monkeypatch.setitem(globals(), "EXPERTS", 32)
+    monkeypatch.setitem(globals(), "ACTIVE", 12)
+    monkeypatch.setitem(globals(), "RATE_BYTES", [12288 * n for n in range(1, 9)])
+    h = _Harness(kernel_mod, share=True)
+    try:
+        rates = h.rates.tolist()
+        owners = {slot: i for i, slot in h.check_directory().items()}
+        assert len(owners) == SLOTS * len(RATE_BYTES)
+        moved = set()
+        # The direct call requests all eight sizes. The tiled call uses all
+        # 32 experts, pinning the hits while it borrows slots from other layers.
+        direct = [list(range(16, 20)), list(range(20, 24))]
+        tiled = [[(row + 11 * k) % EXPERTS for k in range(3)] for row in range(16)]
+        for layer in range(LAYERS):
+            for consume, rows in ((h.direct, direct), (h.tiled, tiled)):
+                consume(layer, rows)
+                current = {slot: i for i, slot in h.check_directory().items()}
+                assert current.keys() == owners.keys()
+                for slot, new in current.items():
+                    old = owners[slot]
+                    assert rates[new] == rates[old]
+                    if new // EXPERTS != old // EXPERTS:
+                        moved.add(rates[new])
+                owners = current
+        assert moved == set(range(len(RATE_BYTES)))
     finally:
         h.close()
