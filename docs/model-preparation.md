@@ -220,69 +220,42 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
 
-### Initial expert placement
+### Offload placement from recorded routes
 
-Use `--offload-placement-profile PATH` with `--enable-offload` to seed the
-expert directory from a representative workload. For example, to export
-both deployments and use demand-only transfers after startup, run
-
-```sh
-.venv/bin/ignition export MODEL --gpus 0 --enable-offload \
-  --offload-predictor none --offload-placement-profile usage.json
-```
-
-Only the offload deployment uses the table. Both deployments record the
-same profile digest so the exporter can combine them and detect a changed
-profile during weight reuse. When exporting the resident deployment
-separately with `--offload-extents-dir`, supply the same profile if you
-plan to combine it with an offload deployment. To omit the resident
-deployment, add `--offload-only`.
-
-Build `usage.json` offline from a representative recording of routed expert
-IDs in the model's packed layer order. For each step, supply a CPU `int32` or
-`int64` tensor shaped `[layers, rows, top_k]` and the number of valid rows at
-the start of that tensor. Exclude shared experts. The helper accepts an
-iterator so the recording can be larger than memory. It counts a routed
-expert once per step and layer even if several rows use it.
-
-For example, these two steps have four routed experts per layer. The first
-step includes an unused third row in each layer.
+An offload deployment starts with the experts that its placement table ranks
+first. Without a table, every layer gets an equal share of the pool and lower
+expert IDs load first. To rank experts by a representative workload instead,
+record the routed expert IDs of each step and write a table offline:
 
 ```python
-from pathlib import Path
 import torch
-from hyperflare_recipes.components.offload_placement import usage_profile_json
+from hyperflare_recipes.components.expert_placement import count_expert_steps, write_offload_placement
 
+# Each step holds CPU IDs shaped [layers, rows, top_k] and its number of valid rows.
+# Row 3 of the first step is padding.
 steps = [
     (torch.tensor([[[1, 2], [1, 2], [-1, -1]], [[0, 2], [3, 1], [-1, -1]]]), 2),
     (torch.tensor([[[2, 3], [2, 3]], [[0, 2], [3, 1]]]), 2),
 ]
-Path("usage.json").write_text(usage_profile_json(steps, num_experts=4))
+write_offload_placement("placement.safetensors", count_expert_steps(steps, num_experts=4))
 ```
 
-The file contains just the aggregate counts and format identifier.
-
-```json
-{"format":"tiered-moe-usage-v1","counts":[[0,1,2,1],[2,2,2,2]]}
+```sh
+.venv/bin/ignition export MODEL --gpus 0 --enable-offload \
+  --offload-predictor none --offload-predictor-weights placement.safetensors
 ```
 
-Each row needs a nonnegative integer for every expert and a positive sum.
-The row sums give the layers their relative shares of the pool. The first
-layer in the example gets a third of the budget and ranks experts 2, 1, 3,
-then 0. Ties favor the lower ID. The directory still accounts for slab sizes,
-bypass space and the available host and device memory.
+List layers in the model's packed order and exclude shared experts. `steps` can
+be an iterator, so the recording need not fit in memory. The counts here are
+`[[0, 1, 2, 1], [2, 2, 2, 2]]`. The first layer gets a third of the pool and
+ranks experts 2, 1, 3, then 0. Every layer needs at least one request.
 
-An export can also read a `trellismx-placement-v1` JSON object with
-`layer_weights` (one positive weight per layer), `priority_order` (one
-permutation per layer) and `rate_sha256`. This digest is the lowercase SHA-256
-of the compact JSON encoding of `[full_expert_bytes_by_rate, rate_ids_by_layer]`
-with no whitespace. The exporter checks it against the packed sizes and rate
-indices on each rank.
-
-The profile takes precedence over predictor placement data. Lookahead still
-uses the selected predictor. Keep the profile for re-export. Its path and
-content digest enter the preparation manifest, and serving uses the exported
-tensors. Omitting the flag preserves the recipe's default placement.
+A table without predictor tensors works with `--offload-predictor none` or
+`direct`. To keep a learned predictor, pass its checkpoint as `predictor=...`;
+the output then holds that checkpoint with its placement replaced. The table
+sets only the initial contents, and later replacement follows demand. It
+applies to any mix of expert sizes and to every rank. Exports record the table
+by path, so `write_offload_placement` refuses to overwrite a file.
 
 ## Official recipe catalog
 

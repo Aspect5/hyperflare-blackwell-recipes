@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import struct
 import threading
@@ -356,22 +355,14 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(
         device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
     )
     if use_profile:
-        from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, _placement_tensors
-        from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+        from safetensors.torch import load_file
+        from hyperflare_recipes.components.expert_placement import write_offload_placement
 
-        path = tmp_path / "placement.json"
-        counts = [[2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 2]]
-        path.write_text(json.dumps({"format": "tiered-moe-usage-v1", "counts": counts}))
-        params = TieredMoeOffloadParameters(
-            enabled=True, offload_only=True, predictor_mode="none", placement_profile=str(path),
-        )
-        attachment = TieredMoeAttachment.configure(
-            params, model_tag="fixture", num_layers=L, num_experts=E, top_k=2, hidden_size=256,
-            intermediate_size=256, kernel_cache=tmp_path, external_experts=True, world_size=1, rank=0,
-        )
-        weights, order = _placement_tensors(attachment.config, attachment.packer)
-        layer_weights.copy_(weights)
-        priority_order.copy_(order)
+        path = tmp_path / "placement.safetensors"
+        write_offload_placement(path, torch.tensor([[2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 2]]))
+        table = load_file(path)
+        layer_weights.copy_(table["knapsack.layer_weights"])
+        priority_order.copy_(table["knapsack.priority_order"])
     staging = [
         torch.zeros((s_active, b_w1), dtype=torch.uint8, device=device),
         torch.zeros((s_active, b_w2), dtype=torch.uint8, device=device),
@@ -492,7 +483,7 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(
         assert state[3][:E].cpu().tolist() == vram_before
         assert state[4][:E].cpu().tolist() == ram_before
 
-        # Both placements must gather the same slabs and scales. The profile has
+        # Both placements must gather the same slabs and scales. The usage table has
         # already loaded the second layer's two requested experts in reverse order.
         cmds_before = len(worker.commands_seen)
         out_ids, out_wts, u, e_ids = run_step(1, [[6, 7], [0, 1]], valid_tokens=1)

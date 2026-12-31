@@ -674,21 +674,6 @@ class TieredMoeOffloadParameters(ParameterGroup):
              "knapsack priorities; omitted learned exports fetch the pinned checkpoint from "
              "local-inference-lab/hyperflare-offload-predictors",
     )
-    placement_profile: str | None = param(
-        None,
-        flag="--offload-placement-profile",
-        metavar="PATH",
-        value_type=str,
-        manifest_key="offload_placement_profile",
-        dict_key="offload_placement_profile",
-        scope=ParameterScope.DEPLOYMENT,
-        help="seed the offload deployment from a JSON usage profile during export. "
-             "A resident deployment with shared extents records only the profile identity",
-    )
-    placement_sha256: str | None = param(
-        None, cli=False, value_type=str, in_dict=False,
-        manifest_key="offload_placement_sha256", scope=ParameterScope.TARGET_WEIGHT,
-    )
     extents_dir: str | None = param(
         None,
         flag="--offload-extents-dir",
@@ -764,27 +749,6 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
                 f"got {self.default_multi_gpu_predictor!r}"
             )
-
-        if self.placement_profile is not None and self.placement_sha256 is None:
-            from hyperflare_recipes.components.offload_placement import PlacementProfile
-
-            try:
-                profile = PlacementProfile.read(self.placement_profile)
-            except (OSError, ValueError) as exc:
-                raise UsageError(f"--offload-placement-profile: {exc}") from exc
-            object.__setattr__(self, "placement_sha256", profile.sha256)
-
-    def from_manifest(self, values):
-        path = values.get("offload_placement_profile")
-        digest = values.get("offload_placement_sha256")
-        if path is None and digest is None:
-            return super().from_manifest(values)
-        import re
-
-        if not isinstance(path, str) or not path or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise UsageError("placement profile requires a path and SHA-256 in the preparation manifest")
-        group = super().from_manifest(values)
-        return replace(group, offload_only=group.enabled)
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -918,16 +882,10 @@ class TieredMoeOffloadParameters(ParameterGroup):
             and world_size is not None
             and world_size > 1
             and self.default_multi_gpu_predictor == "none"
-            and self.placement_profile is None
         )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.placement_profile is not None:
-            if context.command not in (None, "export"):
-                raise UsageError("--offload-placement-profile is supported by ignition export only")
-            if not self.uses_shared_extents:
-                raise UsageError("--offload-placement-profile requires --enable-offload or --offload-extents-dir")
         if self.offload_only and not self.enabled:
             raise UsageError("--offload-only requires --enable-offload")
         if self.offload_only and context.command is not None and context.command != "export":
@@ -1056,8 +1014,6 @@ class TieredMoeOffloadParameters(ParameterGroup):
             and context.root.vision.image_concurrency is not None
             and context.root.vision.image_concurrency > planned_offload_mc
         )
-        # Both children need the same target-weight digest for core combination.
-        # The resident child packs shared extents without using the placement table.
         resident = replace(
             self,
             enabled=False,
@@ -1138,19 +1094,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            if not self._has_user_extents_dir:
-                return []
-            args = ["--offload-extents-dir", self.extents_dir]
-            if self.placement_profile is not None:
-                args.extend(["--offload-placement-profile", self.placement_profile])
-            return args
+            return ["--offload-extents-dir", self.extents_dir] if self._has_user_extents_dir else []
         args = ["--enable-offload"]
         if self.offload_only:
             args.append("--offload-only")
         if self.predictor_mode != "auto":
             args.extend(["--offload-predictor", self.predictor_mode])
-        if self.placement_profile is not None:
-            args.extend(["--offload-placement-profile", self.placement_profile])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
         if (
