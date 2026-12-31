@@ -1,0 +1,182 @@
+family,kernel,launches_a_round,kernel_ms_a_round
+waiting kernels,few_wait,40.0,8.3249
+expert math,few_up,80.0,4.3574
+early weight reads,warm_dq,39.0,3.9462
+expert math,few_down,80.0,2.7813
+MXFP8 matrix-vector,kernel_cutlass_kernel_b12xgemmblockscaled_mxfp8_tc_gemvMXFP8MultiRowTCGemvKernel_object_at__tensorptrbf16gmemalign16oi64,101.0,2.5197
+early weight reads,warm_ab,39.0,1.4765
+BF16 matrix-vector (heads),kernel_cutlass_kernel_b12xgemmbf16_gemv_kernelSmallNGemvKernel_object_at__tensorptrbf16gmemoi641_tensorptrbf16gmemoi641_,42.0,1.0091
+output A,x_woas8,39.0,0.9524
+early copies: choose and start,early_issue,39.0,0.7421
+early copies: choose and start,_ZN10tiered_moe26score_horizons_dual_kernelIa13__nv_bfloat16Li8EEEvPKhPKlPKS1_PKaPKfS7_S7_S9_SB_S9_SB_PKiPKT_SB_PKT0_S7_,39.0,0.7224
+expert request,few_demand,40.0,0.7119
+everything else,x_os8,40.0,0.4806
+query,x_gemm_q,40.0,0.4539
+early copies: choose and start,one_pick,39.0,0.384
+"other expert layers (drafter, dense, router)",kernel_cutlass_kernel_b12xmoe_sharedkernelssiluMoEDynamicKernelSilu_object_at__tensorptrbf16gmemalign16o512051201_tensor,3.0,0.3573
+everything else,_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_nocastINS0_15CUDAFunctor_addIlEEEEvRNS_18TensorIterat,40.0,0.3535
+attention,kernel_cutlass_kernel_mapped_extra_pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel_object_at__tensorptrbf16gmema,38.0,0.3142
+norms and residuals,kernel_cutlass_kernel_b12xnormmhc_fused_tf32_FusedFinalize_object_at__tensorptrbf16gmemalign4o451202048051201_tensorptrf,86.0,0.3046
+norms and residuals,kernel_cutlass_kernel_b12xnormmhc_fused_tf32_FusedPartial_object_at__tensorptrbf16gmemalign4o512051201_tensorptrbf16gmem,82.0,0.2841
+early copies: choose and start,early_move,39.0,0.2695
+"other expert layers (drafter, dense, router)",kernel_cutlass_kernel_b12xmoe_sharedp8bvt32kernels_decodeBvt32PrepAMxfp8Kernel_object_at__ptri8gmem_ptri8gmem_ptri8gmem_,40.0,0.231
+everything else,kernel_cutlass_kernel_kwarp_b12xgemmblockscaled_nvfp4_tc_gemvNVFP4MultiRowTCGemvKernel_object_at__tensorptrbf16gmemalign,1.0,0.2296
+early copies: choose and start,nf_tap,40.0,0.1953
+attention,kernel_cutlass_snapshot_append_b12xattention_sharedmlakv_cacheSnapshotAndCacheDsv41SwaKernel_object_at__tensorptrbf16gme,43.0,0.1439
+attention,kernel_cutlass_kernel_reg_direct_c1_fast_b12xattention_sharedmlamergeSparseMLASplitDecodeSinkMergeKernel_object_at__tens,43.0,0.1367
+"other expert layers (drafter, dense, router)",_route_topk_triton_kernel,43.0,0.118
+output A,x_gemm_a,40.0,0.115
+norms and residuals,reduce_norm_mxfp8_kernel,43.0,0.1063
+"other expert layers (drafter, dense, router)",kernel_cutlass_kernel_b12x_libdense_gemmkernelDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc1204801_TVLayoutDst,3.0,0.0947
+output A,kernel_cutlass_kernel_b12xgemmwo_projection_tc_gemvGroupedWoaTCGemvKernel_object_at__ptrbf16gmemalign16_tensorptri64gmem,4.0,0.0922
+"other expert layers (drafter, dense, router)",kernel_cutlass_kernel_b12xmoe_sharedp8bvt32kernels_decodeBvt32ReduceTopkKernel_object_at__ptri8gmem_ptri8gmem_ptri8gmem_,80.0,0.0909
+attention,kernel_cutlass_kernel_b12xattentiondsa_indexerfused_indexerDSAFusedIndexerKernel_object_at__tensorptri8gmemoi64i641_tens,7.0,0.087
+attention,kernel_cutlass_kernel_pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel_object_at__tensorptrbf16gmemalign16oi64i64,3.0,0.0833
+norms and residuals,kernel_cutlass_kernel_b12xnormhyperconnection_cute_Pointwise_object_at__ptrbf16gmem_ptrbf16gmem_ptrbf16gmem__0,43.0,0.0804
+early copies: choose and start,early_finish,39.0,0.0678
+BF16 matrix-vector (heads),kernel_cutlass_kernel_b12xgemmbf16_gemv_tensor_coreTensorCoreGemvKernel_object_at__tensorptrbf16gmemalign16oi641_tensorp,9.0,0.0506
+BF16 matrix-vector (heads),kernel_cutlass_kernel_b12xgemmbf16_gemv_dual_tcDualBf16TCGemvKernel_object_at__tensorptrbf16gmemalign16oi641_tensorptrbf,3.0,0.048
+sampling and checks,_markov_step,3.0,0.0466
+everything else,kernel_cutlass_kernel_b12x_libquantmxfp8_rows_MXFP8RowsQuantLaunch_object_at__tensorptrbf16gmemalign16o1_tensorptri32gme,43.0,0.0427
+expert math,few_restore,40.0,0.0386
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_addIN3c108BFloat16EEESt5arrayIPcLm3EELb0EEEviT0_T1_,40.0,0.0351
+everything else,triton_poi_fused_add_18,40.0,0.0341
+"other expert layers (drafter, dense, router)",kernel_cutlass_kernel_b12x_libdense_gemmkernelDenseGemmKernel_object_at__CopyAtom_ThrID10_TVLayoutSrc1409601_TVLayoutDst,3.0,0.0241
+attention,kernel_cutlass_local_kernel_b12xattentiondsa_indexerhierarchical_fusedMultiQueryHierarchicalMXFP4_object_at__tensorptri8,1.0,0.0232
+attention,kernel_cutlass_merge_expand_kernel_b12xattentiondsa_indexerhierarchical_fusedMultiQueryHierarchicalMXFP4_object_at__tens,1.0,0.0224
+sampling and checks,_ZN10flashinfer8sampling24ChainSpeculativeSamplingILj1024ELN3cub17_V_300600_SM_120018BlockScanAlgorithmE2ELNS3_20BlockRe,1.0,0.019
+early copies: choose and start,nf_issue,1.0,0.0156
+sampling and checks,_ZN10flashinfer8sampling25OnlineSoftmaxReduceKernelILj1024ELj4EfEEvPT1_S3_S3_S3_fjj,1.0,0.0155
+everything else,_gather_rows_three,3.0,0.0147
+norms and residuals,kernel_cutlass_kernel_b12xnormhyperconnection_cute_EngramMix_object_at__ptrbf16gmem_ptrbf16gmem_ptrf32gmem_ptri1gmem_ptr,2.0,0.0143
+norms and residuals,kernel_cutlass_kernel_b12xnormmhc_fused_tf32_FusedPartial_object_at__tensorptrbf16gmemalign4o451202048051201_tensorptrbf,4.0,0.0139
+everything else,_timestamp,6.0,0.0137
+attention,kernel_cutlass_kernel_pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel_object_at__tensorptrbf16gmemalign16oi64i64,2.0,0.0129
+BF16 matrix-vector (heads),kernel_cutlass_kernel_b12xgemmbf16_gemv_tensor_coreTensorCoreGemvKernel_object_at__tensorptrbf16gmemalign16oi641_tensorp,3.0,0.0102
+attention,kernel_cutlass_kernel_b12xattentiondsa_indexermxfp4_Quantize_object_at__tensorptrbf16gmemalign1oi641_tensorptri8gmemoi64,8.0,0.0098
+early copies: choose and start,nf_plan_moves,1.0,0.009
+BF16 matrix-vector (heads),kernel_cutlass_kernel_b12xgemmbf16_gemv_kernelSmallNGemvKernel_object_at__tensorptrbf16gmemoi641_tensorptrbf16gmemoi641_,4.0,0.0088
+attention,kernel_cutlass_kernel_b12xattentionmla_compress_cute_CompressNoCommit_object_at__ptrf32gmem_ptrf32gmem_ptrf32gmem_ptri32,3.0,0.0087
+early copies: choose and start,nf_complete,1.0,0.0085
+everything else,_lookup,2.0,0.008
+everything else,_gather_host_rows,2.0,0.0073
+early copies: choose and start,nf_score,1.0,0.0064
+everything else,_collapse_rmsnorm_kernel,2.0,0.0064
+everything else,_index_norm_rotate_quant_cache_kernel,4.0,0.0061
+sampling and checks,_validate_probabilities_blocks,2.0,0.006
+sampling and checks,_target_scores_finish,1.0,0.0058
+attention,kernel_cutlass_kernel_b12xattentiondsa_indexermxfp4_FusedStateReset_object_at__tensorptri32gmemalign16o1___0,7.0,0.0057
+norms and residuals,kernel_cutlass_kernel_b12xnormmhc_kernelsMHCPostPrePartialKernel_object_at__tensorptrbf16gmemalign16oi641_tensorptrbf16g,4.0,0.0047
+everything else,_decode_prologue_fused_all_kernel,2.0,0.0044
+sampling and checks,_target_scores_kernel,1.0,0.0044
+attention,kernel_cutlass_kernel_b12xattentionmla_compress_cute_Compress_object_at__ptrbf16gmem_ptrf32gmem_ptrf32gmem_ptri32gmem_pt,1.0,0.0041
+sampling and checks,_fused_speculative_commit_kernel,1.0,0.004
+sampling and checks,_ZN10flashinfer8sampling9air_top_p22AirTopPRenormSumKernelIfEEvPKT_PNS1_7CounterIS3_EEPfii,1.0,0.004
+everything else,_engram_hash_copy_kernel,1.0,0.0033
+everything else,_publish_mailboxes_kernel,1.0,0.0033
+everything else,_resolve_prev_kernel,2.0,0.0032
+norms and residuals,kernel_cutlass_kernel_b12xnormhyperconnection_cute_GroupedRmsNorm_object_at__ptrbf16gmem_ptrbf16gmem_ptrbf16gmem___0,1.0,0.0032
+everything else,_apply,1.0,0.003
+sampling and checks,_ZN10flashinfer8sampling9air_top_p24AirTopPRenormRadixKernelILb1EfEEvPNS1_7CounterIT0_EEPNSt11conditionalIXT_ENS7_IL_ZSt,3.0,0.0028
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13BinaryFunctorIbbbNS0_17BitwiseAndFunctorIbEEEESt5arrayIPcLm3EELb0,3.0,0.0028
+everything else,triton_red_fused__to_copy_add_all_arange_bitwise_and_bitwise_not_bitwise_or_clamp_clamp_min_eq_floor_divide_ge_gt_index_,1.0,0.0028
+sampling and checks,_ZN10flashinfer8sampling22OnlineSoftmaxMapKernelILj1024ELj4EfEEvPT1_S3_S3_fjj,1.0,0.0027
+everything else,triton_poi_fused_add_7,3.0,0.0027
+sampling and checks,_ZN10flashinfer8sampling34RadixTopKMaskLogitsKernel_MultiCTAILj1024ELj4ELb0EfiEEvPT2_S3_PT3_jjjPNS0_13RadixRowStateEjj,1.0,0.0025
+sampling and checks,_draft_kv_commit_3l_kernel,1.0,0.0024
+everything else,_copy_grammar_lanes,1.0,0.0023
+sampling and checks,_commit_hidden_and_engram_history_kernel,1.0,0.0022
+everything else,triton_poi_fused_snapshot_4,2.0,0.0021
+everything else,triton_poi_fused_bitwise_and_ge_lt_19,2.0,0.002
+everything else,_release_grammar_mailbox,1.0,0.0019
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIiEESt5arrayIPcLm1EELb0EEEviT0_T1_,2.0,0.0019
+everything else,_reduce_lse_kernel,1.0,0.0018
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13BinaryFunctorIbbbZZZNS0_23logical_and_kernel_cudaERNS_14TensorIte,1.0,0.0018
+sampling and checks,_ZN10flashinfer8sampling9air_top_p24AirTopPRenormApplyKernelIfEEvPKT_PS3_PNS1_7CounterIS3_EEi,1.0,0.0017
+sampling and checks,_validate_probabilities_finish,2.0,0.0016
+everything else,triton_poi_fused_copy_full_37,1.0,0.0016
+everything else,triton_poi_fused_full_35,1.0,0.0015
+sampling and checks,_ZN10flashinfer8sampling9air_top_p23AirTopPRenormInitKernelIfmEEvPNS1_7CounterIT_EEiPKS4_PffPT0_Pi,1.0,0.0015
+sampling and checks,_mask_invalid_probabilities,2.0,0.0015
+everything else,_filter,1.0,0.0014
+sampling and checks,_commit,1.0,0.0014
+everything else,_normalize_fast,1.0,0.0014
+everything else,triton_poi_fused__to_copy_arange_eq_30,1.0,0.0013
+sampling and checks,_record_grammar_commit,1.0,0.0013
+everything else,_pack_engram_metadata_kernel,1.0,0.0013
+everything else,triton_poi_fused__to_copy_all_arange_bitwise_and_bitwise_not_bitwise_or_clamp_eq_gt_index_lt_slice_sub_sum_unsqueeze_26,1.0,0.0013
+sampling and checks,_ZN10flashinfer8sampling9air_top_p23AirTopPRenormNormKernelIfEEvPKfiPNS1_7CounterIT_EE,1.0,0.0012
+everything else,triton_poi_fused__to_copy_bitwise_and_clamp_eq_ge_index_lt_scalar_tensor_slice_where_24,1.0,0.0012
+everything else,triton_poi_fused__to_copy_clamp_div_gather_gt_mul_scalar_tensor_select_slice_squeeze_stack_unsqueeze_where_41,1.0,0.0012
+everything else,_statistics,1.0,0.0012
+everything else,_gather,1.0,0.0012
+everything else,_metadata_pack_pages_kernel,1.0,0.0012
+everything else,_verify_metadata_pack_kernel,1.0,0.0012
+everything else,_paged_batch_begin_decode_meta_kernel,1.0,0.0011
+everything else,_candidates,1.0,0.0011
+everything else,_draft_propose_prologue_kernel,1.0,0.0011
+sampling and checks,_commit_draft_rng_kernel,1.0,0.0011
+everything else,triton_poi_fused__to_copy_clamp_div_gather_gt_mul_select_slice_squeeze_unsqueeze_where_40,1.0,0.0011
+everything else,triton_poi_fused_copy_slice_10,1.0,0.0011
+everything else,triton_poi_fused__to_copy_add_cat_mul_select_20,1.0,0.0011
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_19sigmoid_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE0_clEvENKU,1.0,0.0011
+everything else,_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE1_clEvENKUlv,1.0,0.0011
+everything else,_gather_rows,1.0,0.001
+everything else,_metadata_pack_kernel,1.0,0.001
+everything else,_allocate,1.0,0.001
+sampling and checks,_commit_compressor_pending_3l,1.0,0.001
+everything else,triton_poi_fused__to_copy_bitwise_xor_clamp_index_slice_view_32,1.0,0.001
+everything else,kernel_cutlass_kernel_b12xsequenceembedding_kernel_Embedding_object_at__ptrbf16gmem_ptri64gmem_ptrbf16gmem_ptri32gmem___,1.0,0.001
+everything else,_mask_and_publish_confidence_kernel,1.0,0.001
+everything else,triton_poi_fused_zeros_21,1.0,0.001
+everything else,_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_nocastIZZZNS0_44_GLOBAL__N__b23ef953_11_Indexing_cu_8,1.0,0.001
+everything else,triton_poi_fused__to_copy_clamp_index_slice_view_23,1.0,0.001
+everything else,triton_poi_fused_abs_all_bitwise_and_eq_ge_le_mul_ne_13,1.0,0.001
+everything else,triton_poi_fused_bitwise_not_unsqueeze_38,1.0,0.0009
+everything else,_mask_invalid_scores,1.0,0.0009
+everything else,triton_poi_fused_arange_bitwise_and_ge_le_lt_select_25,1.0,0.0009
+everything else,triton_poi_fused__to_copy_any_arange_bitwise_and_eq_slice_unsqueeze_2,1.0,0.0009
+everything else,triton_poi_fused_clone_expand_snapshot_unsqueeze_6,1.0,0.0009
+everything else,triton_poi_fused_arange_lt_scalar_tensor_slice_sub_unsqueeze_where_31,1.0,0.0009
+everything else,_apply_validation_agreement_kernel,1.0,0.0009
+everything else,_normalization,1.0,0.0009
+everything else,triton_poi_fused__to_copy_any_arange_bitwise_and_bitwise_not_eq_slice_unsqueeze_1,1.0,0.0009
+everything else,triton_poi_fused_add_clamp_minimum_scalar_tensor_slice_sub_where_33,1.0,0.0009
+everything else,_finish,1.0,0.0009
+everything else,triton_poi_fused_clone_expand_snapshot_unsqueeze_16,1.0,0.0009
+everything else,_maxima,1.0,0.0009
+everything else,triton_poi_fused_scalar_tensor_where_36,1.0,0.0009
+everything else,triton_poi_fused_all_arange_bitwise_and_bitwise_not_bitwise_or_ge_lt_slice_sub_unsqueeze_27,1.0,0.0009
+everything else,triton_poi_fused_bitwise_and_ge_le_slice_28,1.0,0.0009
+everything else,_packed_round_prologue_kernel,1.0,0.0008
+everything else,_totals,1.0,0.0008
+everything else,triton_poi_fused_cat_slice_view_12,1.0,0.0008
+everything else,triton_poi_fused_full_34,1.0,0.0008
+everything else,triton_poi_fused_bitwise_and_14,1.0,0.0008
+everything else,triton_poi_fused_full_29,1.0,0.0007
+everything else,triton_poi_fused_cat_scalar_tensor_slice_unsqueeze_view_where_11,1.0,0.0007
+everything else,triton_poi_fused__to_copy_arange_clone_eq_expand_17,1.0,0.0007
+everything else,triton_poi_fused_full_39,1.0,0.0007
+everything else,_paged_batch_update_status_kernel,1.0,0.0007
+everything else,triton_poi_fused_snapshot_22,1.0,0.0007
+everything else,triton_poi_fused_snapshot_15,1.0,0.0007
+everything else,triton_poi_fused_snapshot_5,1.0,0.0007
+everything else,_build_validation_buf_kernel,1.0,0.0007
+everything else,triton_poi_fused__to_copy_unsqueeze_3,1.0,0.0007
+everything else,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEESt5arrayIPcLm1EELb0EEEviT0_T1_,1.0,0.0007
+everything else,triton_poi_fused_9,1.0,0.0006
+everything else,triton_poi_fused_8,1.0,0.0006
+waiting kernels,"ALL OF THE FAMILY, only thing running",,5.4047
+expert math,"ALL OF THE FAMILY, only thing running",,5.1749
+early weight reads,"ALL OF THE FAMILY, only thing running",,0.3025
+MXFP8 matrix-vector,"ALL OF THE FAMILY, only thing running",,0.3616
+early copies: choose and start,"ALL OF THE FAMILY, only thing running",,0.2947
+everything else,"ALL OF THE FAMILY, only thing running",,0.9048
+output A,"ALL OF THE FAMILY, only thing running",,1.1294
+BF16 matrix-vector (heads),"ALL OF THE FAMILY, only thing running",,1.0465
+"other expert layers (drafter, dense, router)","ALL OF THE FAMILY, only thing running",,0.4412
+attention,"ALL OF THE FAMILY, only thing running",,0.5987
+norms and residuals,"ALL OF THE FAMILY, only thing running",,0.6184
+expert request,"ALL OF THE FAMILY, only thing running",,0.3678
+query,"ALL OF THE FAMILY, only thing running",,0.2209
+sampling and checks,"ALL OF THE FAMILY, only thing running",,0.1197
