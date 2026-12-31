@@ -253,6 +253,16 @@ def _mask_and_publish_confidence_kernel(
         tl.store(ValidOut + row, ok, mask=in_b)
 
 
+def withhold_drafts(proposal, prefix_limits: torch.Tensor) -> None:
+    """Limit every row to its pending token when the drafter could not run.
+
+    The limits are an input of this launch, so later launches are unaffected.
+    """
+    held = (getattr(proposal, "features", None) or {}).get("drafts_held")
+    if held is not None:
+        prefix_limits.copy_(torch.where(held, prefix_limits.clamp(max=1), prefix_limits))
+
+
 class PreparedPackedSpeculativeRound:
     """Compose proposal and target tensors within one captured round."""
 
@@ -531,6 +541,7 @@ class PreparedPackedSpeculativeRound:
             proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
         else:
             proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        withhold_drafts(proposal, prefix_lim)
         s.commit_draft_rng(proposal=proposal)
         tokens_hook = getattr(self, "on_tokens_ready", None) if on_tokens_ready is None else on_tokens_ready
         if tokens_hook is not None:

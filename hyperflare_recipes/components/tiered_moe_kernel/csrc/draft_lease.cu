@@ -116,7 +116,7 @@ __global__ void draft_lease_enter(Pool p, State* state, Step step) {
     const int old = state->streak;
     const int action = next(old, step);
     if (action == invalid) __trap();
-    if (action == open && old != open) {
+    if (action == open && old < open) {
         if (!state->enabled || !expert_pool::lend(p.meta, p.directory, p.owners, p.offsets,
                                                  p.capacity, p.sizes, p.rates, p.bytes)) {
             state->streak = disabled;

@@ -13,6 +13,7 @@ import torch
 
 CHUNK_BYTES = 4 << 20
 PAGE_BYTES = 16 << 10
+LEASE_OPEN = 32  # draft_lease.cuh: first state in which target experts use the prefix
 
 
 def page_checks(data: memoryview) -> np.ndarray:

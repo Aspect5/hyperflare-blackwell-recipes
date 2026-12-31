@@ -12,9 +12,11 @@ namespace tiered_moe::draft_lease {
 #define LEASE_INLINE inline
 #endif
 
-// Nonnegative states count consecutive eligible graphs. A return remains
-// pending until the last transfer and the destination checks have finished.
+// States below open count consecutive eligible graphs. States from open count
+// consecutive drafted graphs that ran without the drafter's experts. A return
+// remains pending until the last transfer and the destination checks finish.
 constexpr int open = 32;
+constexpr int stray = 8;
 constexpr int disabled = -1;
 constexpr int restoring = -2;
 constexpr int invalid = -3;
@@ -24,8 +26,12 @@ enum class Step : int { other, wide, reader };
 
 LEASE_INLINE int next(int state, Step step) {
     if (state == disabled) return disabled;
-    if (state < 0 || state > open) return invalid;
-    if (state == open) return step == Step::reader ? restoring : open;
+    if (state < 0 || state >= open + stray) return invalid;
+    if (state >= open) {
+        if (step == Step::other) return state;
+        if (step == Step::wide) return open;
+        return state + 1 < open + stray ? state + 1 : restoring;
+    }
     return step == Step::wide ? state + 1 : 0;
 }
 

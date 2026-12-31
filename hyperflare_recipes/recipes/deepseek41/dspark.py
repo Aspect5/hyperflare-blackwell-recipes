@@ -246,8 +246,9 @@ class PreparedDraft:
         self.scratch = self.metadata = self.head_hidden = None
 
     def __call__(self, metadata):
+        held = None
         if getattr(self, "_lease_runtime", None) is not None:
-            ids = self._lease_runtime.enter_draft_lease(metadata.token_ids, reader=True)
+            ids, held = self._lease_runtime.enter_draft_lease(metadata.token_ids, reader=True)
             metadata = dataclasses.replace(metadata, token_ids=ids)
         if self.glue_pass2:
             metadata = dataclasses.replace(metadata, state_rows=torch.ops.flare.snapshot(metadata.state_rows))
@@ -309,4 +310,9 @@ class PreparedDraft:
                 device=logits.device,
             )
             logits = full.index_copy(1, self.draft_columns, logits)
+        if held is not None:
+            # The layers above read target expert bytes while the memory is lent.
+            # Replace their output with finite values. The round offers no drafts.
+            features = {"head_hidden": features["head_hidden"].masked_fill(held, 0), "drafts_held": held}
+            logits = logits.masked_fill(held, 0)
         return logits, None, features

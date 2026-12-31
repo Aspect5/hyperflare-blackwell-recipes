@@ -29,6 +29,7 @@ _TARGET = 64 * max(_SIZES)
 _SIGNALS = 512
 _OPEN = 32
 _OTHER, _WIDE, _READER = range(3)
+_STRAY = 8  # consecutive drafted graphs that end a loan
 
 
 @pytest.fixture(autouse=True)
@@ -136,6 +137,10 @@ class _Lease(_Harness):
                 assert slots[owner] == s
         return slots
 
+    def end_loan(self):
+        for _ in range(_STRAY):
+            self.launch(_READER)
+
     def wide(self, n=_OPEN):
         for _ in range(n):
             self.launch(_WIDE)
@@ -164,7 +169,7 @@ def test_closed_capacity_matches_original_and_declined_loan_stays_closed(kernels
             h.wide()
             # Two MiB cannot hold both the slots and the two directory words per rate.
             assert int(h.lease[0]) == (-1 if mib == 2 else _OPEN)
-            h.launch(_READER)
+            h.end_loan()
             h.sync()
             h.check_prefix()
         finally:
@@ -185,13 +190,41 @@ def test_direct_tiled_and_prompt_use_exact_bytes_through_return(kernels):
         rng = random.Random(234)
         h.tiled(11, [rng.sample(range(EXPERTS), 3) for _ in range(96)])
         assert h.check_all() == before
-        h.launch(_READER)
+        h.end_loan()
         h.sync()
         h.check_prefix()
         assert h.check_all() == {i: s for i, s in before.items() if s < h.start}
         h.direct(0, [[0, 1], [4, 5], [8, 9], [11, 12]])
         h.check_prefix()
         h.check_all()
+    finally:
+        h.close()
+
+
+def test_stray_drafted_rounds_leave_borrowed_slots_and_copies_alone(kernels):
+    h = _Lease(kernels, 8)
+    try:
+        h.wide()
+        for layer in range(8):
+            h.direct(layer, [[x, x + 1] for x in range(0, 8, 2)])
+            h.direct(layer, [[x, x + 1] for x in range(8, 16, 2)])
+        before = h.check_all()
+        assert any(s >= h.start for s in before.values())
+        h.worker.device_copies = 0
+        for _ in range(3):
+            for _ in range(_STRAY - 1):
+                h.launch(_READER)
+                h.launch(_OTHER)
+            h.sync()
+            assert int(h.lease[0]) == _OPEN + _STRAY - 1
+            h.launch(_WIDE)
+        assert h.check_all() == before
+        assert int(h.lease[0]) == _OPEN and h.worker.device_copies == 0
+        h.end_loan()
+        h.sync()
+        assert int(h.lease[0]) == 0 and h.worker.device_copies == 2
+        h.check_prefix()
+        assert h.check_all() == {i: s for i, s in before.items() if s < h.start}
     finally:
         h.close()
 
@@ -205,6 +238,8 @@ def test_first_reader_waits_past_ring_wrap_and_reinitialization(kernels):
         with torch.cuda.stream(h.stream):
             h.pool[:h.draft.numel()].zero_()
             seen = torch.empty_like(h.pool[:h.draft.numel()])
+        for _ in range(_STRAY - 1):
+            h.launch(_READER)
         h.sync()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=h.stream):

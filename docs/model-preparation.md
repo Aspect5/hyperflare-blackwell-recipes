@@ -179,7 +179,8 @@ alongside universal `ignition` flags (`--max-concurrency`,
   every expert or when there are fewer temporary slots than experts one step
   can use; startup prints the reason. With a DSpark drafter, its experts share the
   pool: after 32 decode rounds too wide to draft, their memory holds target
-  experts until the next drafted round. Incompatible with `--mixed-prefill` and
+  experts until eight drafted rounds pass without a wide one. The first seven
+  offer no drafts. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in

@@ -76,8 +76,8 @@ def test_transition_precedes_first_consumer(monkeypatch, mode, rows, step):
     calls = []
 
     def transition(*args):
-        calls.append(args[-4])
-        args[-1].copy_(args[-2])
+        calls.append(args[8])
+        args[11].copy_(args[10])
 
     def consume(token_ids, **kwargs):
         assert calls == ([] if step is None else [step])
@@ -101,3 +101,44 @@ def test_transition_precedes_first_consumer(monkeypatch, mode, rows, step):
     with pytest.raises(_FirstConsumer):
         prepared(metadata)
     assert metadata.token_ids is ids
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_held_drafter_returns_finite_values_and_the_round_offers_no_drafts(monkeypatch, held):
+    """Whatever the borrowed bytes produce, the target must see one pending token per row."""
+    from hyperflare_recipes.components.packed_speculation import withhold_drafts
+    from hyperflare_recipes.recipes.deepseek41 import dspark
+
+    rows, depth, hidden = 2, 5, 8
+    garbage = torch.full((rows * depth, hidden), torch.nan, dtype=torch.bfloat16)
+    prepared = PreparedDraft.__new__(PreparedDraft)
+    prepared._lease_runtime = SimpleNamespace(
+        enter_draft_lease=lambda ids, *, reader: (ids.clone(), torch.tensor([held])))
+    prepared.weights = SimpleNamespace(draft=SimpleNamespace(norm=None),
+                                       config=SimpleNamespace(text={"rms_norm_eps": 1e-6}))
+    prepared.host_rows = lambda ids, live: torch.zeros(rows * depth, hidden)
+    prepared.glue_pass2 = False
+    prepared.window_metadata = lambda metadata: None
+    prepared._mma_pads = prepared.draft_columns = None
+    prepared.mma_pad_layouts = ()
+    prepared.head = lambda x: x
+    monkeypatch.setattr(dspark, "initial_mix", lambda *a, **k: None)
+    monkeypatch.setattr(dspark, "allocate_mma_pads", lambda *a: None)
+    monkeypatch.setattr(dspark, "collapse_rmsnorm", lambda *a, **k: (garbage, garbage))
+    prepared.layers = (lambda incoming, *a, **k: (incoming[:1], None, None, None),)
+
+    @dataclass
+    class Meta(_Metadata):
+        starts: torch.Tensor = None
+        sample_indices: torch.Tensor = None
+
+    meta = Meta(torch.arange(rows * depth), torch.tensor([rows]), torch.zeros(rows), torch.arange(rows * depth))
+    logits, _, features = prepared(meta)
+    limits = torch.tensor([6, 0], dtype=torch.int32)
+    withhold_drafts(SimpleNamespace(features=features), limits)
+    if held:
+        assert not logits.any() and not features["head_hidden"].any()
+        assert limits.tolist() == [1, 0]
+    else:
+        assert logits.isnan().all() and features["head_hidden"].isnan().all()
+        assert limits.tolist() == [6, 0]

@@ -1225,15 +1225,21 @@ class TieredMoeRuntime:
             0,
         )
 
-    def enter_draft_lease(self, tokens: torch.Tensor, *, reader: bool) -> torch.Tensor:
-        """Make a draft reader or width-one decoder depend on the directory transition."""
+    def enter_draft_lease(self, tokens: torch.Tensor, *, reader: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        """Make a draft reader or width-one decoder depend on the directory transition.
+
+        ``held`` is set while target experts occupy the drafter's memory. A
+        reader that sees it set must discard its proposal.
+        """
         step = 2 if reader else int(tokens.numel() > self.draft_lease.max_users)
         out_tokens = torch.empty_like(tokens)
+        held = torch.empty((1,), dtype=torch.bool, device=tokens.device)
         _op_draft_lease(
             self.dir_meta, self._state_reads, self.draft_state, self.device_pool, self.vram_slot_byte_off,
             self.rate_bytes, self.draft_checks, self.draft_lease.target_bytes, step, self.cache_dir, tokens, out_tokens,
+            held,
         )
-        return out_tokens
+        return out_tokens, held
 
     def prepare_step_context(
         self,

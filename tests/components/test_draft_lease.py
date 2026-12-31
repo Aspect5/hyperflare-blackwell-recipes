@@ -5,13 +5,15 @@
 
 from pathlib import Path
 import pickle
+import shutil
 import struct
+import subprocess
 
 import pytest
 import torch
 
 from hyperflare_recipes.components.tiered_moe.draft_lease import (
-    CHUNK_BYTES, PAGE_BYTES, append_draft_extents, page_checks,
+    CHUNK_BYTES, LEASE_OPEN, PAGE_BYTES, append_draft_extents, page_checks,
 )
 
 
@@ -113,7 +115,8 @@ def test_compiled_lease_preserves_token_dependency(monkeypatch):
 
     def run(meta, lease, ids):
         out = torch.empty_like(ids)
-        ops._op_draft_lease(meta, [], lease, empty, empty, empty, empty, 4096, 2, "", ids, out)
+        held = torch.empty(1, dtype=torch.bool)
+        ops._op_draft_lease(meta, [], lease, empty, empty, empty, empty, 4096, 2, "", ids, out, held)
         return out + lease[0] + meta[0]
 
     compiled = torch.compile(run, fullgraph=True, backend="aot_eager")
@@ -150,8 +153,8 @@ class _LeaseEntry:
         return self.runtime.enter_draft_lease(self.ids, reader=self.reader)
 
 
-@pytest.mark.parametrize("batch,reader,step", [(6, False, 0), (16, False, 1), (1, True, 2)])
-def test_exporter_lowers_lease_to_storage_call(monkeypatch, tmp_path, batch, reader, step):
+@pytest.mark.parametrize("batch,reader,state", [(6, False, 0), (16, False, 1), (1, True, 2), (1, True, 33)])
+def test_exporter_lowers_lease_to_storage_call(monkeypatch, tmp_path, batch, reader, state):
     """Compile the worker's serialized entry and call it with the original runtime."""
     from types import SimpleNamespace
 
@@ -161,7 +164,8 @@ def test_exporter_lowers_lease_to_storage_call(monkeypatch, tmp_path, batch, rea
     def transition(meta, reads, lease, pool, offsets, sizes, checks, target_bytes, action, status):
         assert status is None and target_bytes == 4096
         meta[0] += 1
-        lease[0] = action
+        assert action == min(state, 2)
+        lease[0] = state
 
     monkeypatch.setattr(ops, "_kernel_mod", lambda _: SimpleNamespace(tiered_moe_draft_lease=transition))
     entry = _LeaseEntry(batch, reader)
@@ -170,11 +174,12 @@ def test_exporter_lowers_lease_to_storage_call(monkeypatch, tmp_path, batch, rea
     compiled = aot_forward(worker, options={"compile_threads": 1})
     compiled.save_compiled_function(str(tmp_path / "entry.bin"))
     for call in (worker, entry, _LeaseEntry(batch, reader)):
-        ids = compiled(call)
+        ids, held = compiled(call)
+        assert held.tolist() == [state == 33]
         assert torch.equal(ids, call.ids)
         assert ids.data_ptr() != call.ids.data_ptr()
         assert call.runtime.dir_meta[0].item() == 1
-        assert call.runtime.draft_state[0].item() == step
+        assert call.runtime.draft_state[0].item() == state
 
 
 def test_mxfp4_reader_fills_only_the_two_fixed_matrices(monkeypatch):
@@ -232,3 +237,45 @@ def test_mxfp4_reader_fills_only_the_two_fixed_matrices(monkeypatch):
             prefixes, hidden_size=size, intermediate_size=size, projection_names=("w3", "w1", "w2"),
             scale_name="scale", scale_scratch={}, matrix_allocator=lease.matrix,
         )
+
+
+def test_stray_drafted_rounds_keep_the_loan_and_a_real_drop_ends_it(tmp_path):
+    """Replay graph sequences through the state rule shared with the kernel."""
+    import hyperflare_recipes.components.tiered_moe_kernel as kernel
+
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("requires a host C++ compiler")
+    (tmp_path / "main.cpp").write_text("""
+#include <iostream>
+#include <string>
+#include "draft_lease.cuh"
+using namespace tiered_moe::draft_lease;
+int main() {
+    std::string steps; std::cin >> steps;
+    int state = 0;
+    for (char c : steps) {
+        state = next(state, Step(c - '0'));
+        std::cout << state << ' ';
+        if (state == restoring) state = 0;
+    }
+}""")
+    source = Path(kernel.__file__).parent / "csrc"
+    subprocess.run([compiler, "-std=c++17", f"-I{source}", "-o", tmp_path / "rule", tmp_path / "main.cpp"], check=True)
+
+    def run(steps):
+        out = subprocess.run([tmp_path / "rule"], input=steps, capture_output=True, text=True, check=True)
+        return [int(v) for v in out.stdout.split()]
+
+    other, wide, reader = "012"
+    loan = wide * LEASE_OPEN
+    # The four stray patterns recorded at 16 users, none of which should end the loan.
+    for stray in (reader, reader * 2, (reader + wide * 2) * 6, (reader + other) * 7 + wide):
+        states = run(loan + (stray + wide * 40) * 3)
+        assert min(states[LEASE_OPEN - 1:]) >= LEASE_OPEN and states[-1] == LEASE_OPEN
+    # A plain decode of the same few users neither ends the loan nor resets the count.
+    assert run(loan + (reader + other) * 8)[-2:] == [-2, 0]
+    assert run(loan + reader * 8)[LEASE_OPEN - 1:] == [*range(LEASE_OPEN, LEASE_OPEN + 8), -2]
+    # A reader before the loan opens never sees held memory.
+    for step in (reader, other):
+        assert run(wide * (LEASE_OPEN - 1) + step + wide)[-2:] == [0, 1]
