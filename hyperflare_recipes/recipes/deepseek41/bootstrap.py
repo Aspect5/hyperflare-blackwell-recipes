@@ -3439,7 +3439,6 @@ def _prepare_rank_impl(
         )
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
-    policy = config.policy
     if config._auto_policy and config.lcm_shards is None:
         policy = config.resolve_policy_for(lcm_shards=lcm_shards)
         if policy != config.policy:

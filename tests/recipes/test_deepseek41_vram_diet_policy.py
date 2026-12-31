@@ -290,7 +290,8 @@ def test_trellismx_host_staging_policies_and_tp1_admission_histogram(
     ("shards", "duo_layout"),
     [(None, None), (1, None), (2, None), (6, None), (None, "local512"), (1, "local512")],
 )
-def test_trellismx_markov_placement_matches_plan_and_manifest(shards, duo_layout):
+def test_trellismx_markov_placement_matches_plan_and_manifest(monkeypatch, shards, duo_layout):
+    monkeypatch.setattr(bootstrap, "_devices_are_discrete_sm120", lambda _devices: True)
     base = RECIPE.checkpoints[1]
     sidecar = 151_200_000_000
     size = base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes + sidecar
