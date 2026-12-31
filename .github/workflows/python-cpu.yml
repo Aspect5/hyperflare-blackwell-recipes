@@ -169,11 +169,14 @@ jobs:
             tests/components/test_megamoe_csf_packing.py \
             tests/recipes/test_minimax_m3_nvfp4.py \
             tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_sm103_expert_mover_contracts.py \
+            tests/components/test_sm103_nvfp4_csf_moe.py \
             tests/components/test_active_sm_awareness.py \
             tests/components/test_gdn_functional.py \
             tests/components/test_cooperative_sm_contract.py \
             tests/components/test_fp8_indexer.py \
             tests/components/test_collective_plan_choice.py \
+            tests/components/test_shared_pages.py \
             tests/components/test_roce_reduce_scatter_addend.py \
             tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
@@ -187,6 +190,7 @@ jobs:
             tests/components/test_shortlist_topk.py \
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
+            tests/components/test_row_shard_megamoe_topk_device_scope.py \
             tests/components/test_linear.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
@@ -203,6 +207,7 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_column_pair_gather.py \
             tests/components/test_side_streams.py \
+            tests/components/test_functional_tensor_unwrap.py \
             tests/components/test_window_attention_ptx.py \
             tests/components/test_window_staging.py \
             tests/components/test_ring_commit.py \
@@ -211,6 +216,7 @@ jobs:
             tests/components/test_swa_and_gated_compression_host_contracts.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_compile_job_device_ordinal.py \
             tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
@@ -231,6 +237,7 @@ jobs:
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_ergo_qk_norm_rope_ptx.py \
             tests/components/test_ergo_residual_norm_evict_first.py \
+            tests/components/test_multi_ordinal_triton_scope.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \
             tests/components/test_qsa_output_gate.py \
             tests/components/test_hyperconnection_tuning_contracts.py \
@@ -321,9 +328,11 @@ jobs:
             tests/recipes/test_ergo_steering_sidecar.py \
             tests/recipes/test_ergo_shared_expert_schedule.py \
             tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_kimi31_duo_steering.py \
             tests/recipes/test_muse_glimmer_steering.py \
             tests/recipes/test_muse_glimmer_mixed_precision.py \
             tests/recipes/test_muse_glimmer_fusions.py \
+            tests/recipes/test_muse_glimmer_lcm_partitions.py \
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_inkling2_weights_batch.py \
             tests/recipes/test_vision_weights_batch.py \
@@ -359,6 +368,7 @@ jobs:
             tests/recipes/test_deepseek41_steering_scale_views.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
             tests/recipes/test_deepseek41_main_export_fixes.py \
+            tests/recipes/test_deepseek41_reference_cache.py \
             tests/recipes/test_deepseek41_vram_diet_policy.py \
             tests/recipes/test_deepseek41_prefill_scratch_diet.py \
             tests/recipes/test_deepseek41_engram_nvfp4.py \
@@ -372,7 +382,10 @@ jobs:
             tests/recipes/test_qwen38_shared_expert_schedule.py \
             tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_weights.py \
+            tests/recipes/test_qwen38_qsa_tuning.py \
+            tests/recipes/test_qwen38_staged.py \
             tests/recipes/test_qwen38_state.py \
+            tests/recipes/test_qwen38_vision_state.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_step5.py \
             tests/recipes/test_step5_minimax_muse_weights_batch.py \
@@ -400,6 +413,7 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_gemma4.py \
             tests/recipes/test_gemma4_audio.py \
+            tests/recipes/test_voxtral.py \
             tests/recipes/test_gemma4_functional.py \
             tests/recipes/test_gemma4_vision.py \
             tests/frontend/test_gemma4_images.py \
