@@ -149,6 +149,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+    Each prompt step copies the missing experts of a layer once, so a larger
+    `--prefill-chunk-size` (for example 16384 or 32768) moves fewer bytes per
+    prompt token. On TrellisMX, steps above 8192 tokens run each P8 pass in
+    launches of at most 8192 rows, which bounds its scratch memory. Larger steps
+    still use more GPU memory for other prompt state and lengthen each step.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1

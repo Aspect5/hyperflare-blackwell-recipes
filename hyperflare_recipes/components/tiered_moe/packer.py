@@ -1095,6 +1095,10 @@ def validate_offload_checkpoint(
     return {"d_model": d_model, "e_dim": e_dim, "d_attn": SHADOW_ATTN_DIM, "max_embed_r": max_embed_r}
 
 
+# Rows per P8 launch when an offloaded prompt step is larger than this.
+TRELLIS_PREFILL_LAUNCH_TOKENS = 8192
+
+
 @dataclass(frozen=True)
 class TieredMoeConfig:
     """Model-agnostic geometry and predictor configuration for 3-tier MoE offload."""
@@ -1126,6 +1130,7 @@ class TieredMoeConfig:
     model_tag: str = ""
     checkpoint_key: str | None = None
     include_mtp: bool = False
+    max_prefill_tokens: int = 0  # largest prompt step; 0 when the recipe does not say
 
     def __post_init__(self) -> None:
         if self.predictor_mode not in ("learned", "direct", "none"):
@@ -1155,6 +1160,13 @@ class TieredMoeConfig:
             raise ValueError("staging capacity must not exceed 256")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
+        if self.max_prefill_tokens < 0:
+            raise ValueError("max_prefill_tokens must not be negative")
+
+    @property
+    def trellis_prefill_launch_tokens(self) -> int:
+        """Row bound for each P8 launch, or 0 when a whole prompt step fits one launch."""
+        return TRELLIS_PREFILL_LAUNCH_TOKENS if self.max_prefill_tokens > TRELLIS_PREFILL_LAUNCH_TOKENS else 0
 
     @property
     def router_score_code(self) -> int:
@@ -3112,6 +3124,11 @@ class TieredExpertExtentPacker:
                 csf_inline_scales=False,
                 small_m_scheduler=False,
             )
+        launch_tokens = self.config.trellis_prefill_launch_tokens
+        if eff_options is not None and launch_tokens and not eff_options.prefill_chunk_tokens:
+            # One plan and one set of transfers still cover the whole prompt step.
+            # Each P8 pass splits its rows into launches that reuse one scratch arena.
+            eff_options = replace(eff_options, prefill_chunk_tokens=launch_tokens)
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(
                 P8TensorSource(scale_tensors, metadata),

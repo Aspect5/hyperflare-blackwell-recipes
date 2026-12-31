@@ -1726,6 +1726,7 @@ class TieredMoeAttachment:
         world_size: int = 1,
         lcm_shards: int | None = None,
         include_mtp: bool = False,
+        max_prefill_tokens: int = 0,
     ) -> TieredMoeAttachment:
         use_rank_subdir = world_size > 1 or (lcm_shards is not None and lcm_shards > 1)
         needs_extents = params is not None and (
@@ -1831,6 +1832,7 @@ class TieredMoeAttachment:
             model_tag=effective_tag,
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
+            max_prefill_tokens=max_prefill_tokens,
         )
         return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
 
@@ -1894,6 +1896,8 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+                if self.config is not None and self.config.trellis_prefill_launch_tokens:
+                    fields["tiered_moe_prefill_launch_tokens"] = str(self.config.trellis_prefill_launch_tokens)
         active_layout = layout or (None if self.packer is None else getattr(self.packer, "layout", None))
         if active_layout is not None:
             from hyperflare_recipes.components.weights import (

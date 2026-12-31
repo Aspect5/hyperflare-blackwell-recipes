@@ -3604,6 +3604,7 @@ def _prepare_rank_impl(
             rank=shard.rank,
             world_size=shard.world_size,
             lcm_shards=lcm_shards,
+            max_prefill_tokens=max(config.prefill_chunk_size, config.packed_prefill_max_tokens),
         )
         if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
             progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")

@@ -1356,7 +1356,8 @@ def test_trellismx_inter576_disables_inline_csf_and_small_m_scheduler_in_loader_
 
     # 3. TieredExpertExtentPacker.ingest_trellismx_layer disables csf_inline_scales & small_m_scheduler
     #    for non-128-aligned local intermediate (576 = 2304 / 4), while preserving them for 768 (= 2304 / 3).
-    seen_p8_options: list[tuple[int, bool, bool]] = []
+    #    A prompt step above 8192 tokens also bounds each P8 launch.
+    seen_p8_options: list[tuple[int, bool, bool, int]] = []
 
     @_dataclass(frozen=True)
     class _StubCsfPayload:
@@ -1365,7 +1366,12 @@ def test_trellismx_inter576_disables_inline_csf_and_small_m_scheduler_in_loader_
     class _StubP8NativeTPMoE:
         def __init__(self, source, *, layer, tp_rank, world_size, device, topk, hidden, intermediate, swiglu_limit, options, external_stream_pool=None):
             seen_p8_options.append(
-                (int(intermediate), bool(options.csf_inline_scales), bool(options.small_m_scheduler))
+                (
+                    int(intermediate),
+                    bool(options.csf_inline_scales),
+                    bool(options.small_m_scheduler),
+                    int(options.prefill_chunk_tokens),
+                )
             )
             e = int(source.metadata["num_experts"])
             self.experts = e
@@ -1399,7 +1405,7 @@ def test_trellismx_inter576_disables_inline_csf_and_small_m_scheduler_in_loader_
     )
 
     hidden, experts = 512, 4
-    for world_size, local_inter in ((4, 576), (3, 768)):
+    for world_size, local_inter, prefill_tokens in ((4, 576, 0), (3, 768, 8192), (3, 768, 32768), (4, 576, 16384)):
         h_tiles, i_tiles = hidden // 16, local_inter // 16
         cfg = TieredMoeConfig(
             num_layers=1,
@@ -1407,10 +1413,11 @@ def test_trellismx_inter576_disables_inline_csf_and_small_m_scheduler_in_loader_
             hidden_size=hidden,
             intermediate_size=local_inter,
             top_k=2,
-            extents_dir=tmp_path / f"ext_tp{world_size}",
+            extents_dir=tmp_path / f"ext_tp{world_size}_{prefill_tokens}",
             predictor_mode="none",
             rank=0,
             world_size=world_size,
+            max_prefill_tokens=prefill_tokens,
         )
         packer = TieredExpertExtentPacker(cfg)
 
@@ -1443,7 +1450,51 @@ def test_trellismx_inter576_disables_inline_csf_and_small_m_scheduler_in_loader_
         )
         assert isinstance(lay, OffloadedTrellisLayer)
 
-    assert seen_p8_options == [(576, False, False), (768, True, True)]
+    assert seen_p8_options == [
+        (576, False, False, 0),
+        (768, True, True, 0),
+        (768, True, True, 8192),
+        (576, False, False, 8192),
+    ]
+
+
+def test_offload_prefill_launch_bound_enters_the_trellis_identity(tmp_path):
+    from hyperflare_recipes.components.tiered_moe.packer import TieredExpertExtentPacker, TrellisSlabLayout
+    from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+
+    layout = TrellisSlabLayout(rate_bytes=(64,), max_slab_bytes=64, total_model_bytes=256)
+    params = TieredMoeOffloadParameters(enabled=True, predictor_mode="none", extents_dir=str(tmp_path / "ext"))
+    fields = {}
+    for tokens in (0, 4096, 8192, 8256, 32768):
+        attachment = TieredMoeAttachment.configure(
+            params, model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=512,
+            intermediate_size=2304, top_k=2, kernel_cache=tmp_path / "k", max_prefill_tokens=tokens,
+        )
+        assert isinstance(attachment.packer, TieredExpertExtentPacker)
+        attachment.packer.layout = SimpleNamespace(trellis_layout=None, csf_resident_scales=False)
+        attachment.packer.trellis_layout = layout
+        fields[tokens] = attachment.identity_fields()
+    # Steps that fit one launch keep the identity they had before the bound existed.
+    assert fields[0] == fields[4096] == fields[8192]
+    assert "tiered_moe_prefill_launch_tokens" not in fields[0]
+    assert fields[8256] == fields[32768] == {**fields[0], "tiered_moe_prefill_launch_tokens": "8192"}
+
+
+def test_offload_prefill_launch_bound_caps_the_declared_p8_scratch():
+    from b12x.moe._shared.p8.plan import P8ProgramSpec, p8_capacity_scratch_nbytes
+    from hyperflare_recipes.components.tiered_moe.packer import TRELLIS_PREFILL_LAUNCH_TOKENS
+
+    def _nbytes(tokens, bound):
+        options = replace(ds41_inline_csf_options(local_intermediate=2304), prefill_chunk_tokens=bound)
+        spec = P8ProgramSpec.from_options(
+            options, rate_set=("k2", "k3", "k4"), experts=384, hidden=5120, intermediate=2304, topk=6,
+        )
+        return p8_capacity_scratch_nbytes(spec, tokens)
+
+    one_launch = _nbytes(TRELLIS_PREFILL_LAUNCH_TOKENS, 0)
+    assert _nbytes(32768, TRELLIS_PREFILL_LAUNCH_TOKENS) == one_launch
+    assert _nbytes(32768, 0) > 3 * one_launch
 
 
 # ---------------------------------------------------------------------------
