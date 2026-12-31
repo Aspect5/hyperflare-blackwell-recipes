@@ -706,7 +706,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         default_label="disabled",
         help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
              "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
-             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies; "
+             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies except "
+             "those of --offload-predictor direct-one; "
              "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
              "fewer than the experts one step can use",
     )

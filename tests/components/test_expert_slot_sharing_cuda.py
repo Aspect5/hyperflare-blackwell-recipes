@@ -29,7 +29,7 @@ from tests.components.test_tiered_moe_offload_cuda import (
 
 LAYERS, EXPERTS, ACTIVE, WAVE = 3, 16, 8, 4
 RATE_BYTES = [12288, 24576]
-RATES = [e % 2 for e in range(EXPERTS)] * LAYERS
+RATES = [e % 2 for e in range(EXPERTS)]
 SLOTS = 6  # persistent slots of each size
 
 
@@ -95,21 +95,22 @@ class _SlowWorker(_VarRateHostTransferWorker):
 
 
 class _Harness:
-    def __init__(self, mod, share: bool):
+    def __init__(self, mod, share: bool, layers: int = LAYERS, early_slots: int = 0):
         self.mod, self.share, self.device = mod, share, torch.device("cuda:0")
+        self.layers, rates, temporary = layers, RATES * layers, ACTIVE + early_slots
         self.stream = torch.cuda.Stream(device=self.device)
         gen = torch.Generator().manual_seed(20261229)
-        self.weights = [torch.randint(1, 255, (RATE_BYTES[r],), dtype=torch.uint8, generator=gen) for r in RATES]
-        pool_bytes = ACTIVE * max(RATE_BYTES) + SLOTS * sum(RATE_BYTES)
+        self.weights = [torch.randint(1, 255, (RATE_BYTES[r],), dtype=torch.uint8, generator=gen) for r in rates]
+        pool_bytes = temporary * max(RATE_BYTES) + SLOTS * sum(RATE_BYTES)
         (self.control, self.pool, status, layer_weights, order, self.vram_off, self.ram_off,
          self.state, self.canon, self.active) = _alloc_varrate_harness(
-            device=self.device, L=LAYERS, E=EXPERTS, num_rates=2, device_pool_bytes=pool_bytes, s_active=ACTIVE)
-        self.rates = torch.tensor(RATES, dtype=torch.int32, device=self.device)
+            device=self.device, L=layers, E=EXPERTS, num_rates=2, device_pool_bytes=pool_bytes, s_active=ACTIVE)
+        self.rates = torch.tensor(rates, dtype=torch.int32, device=self.device)
         self.rate_bytes = torch.tensor(RATE_BYTES, dtype=torch.int64, device=self.device)
         self.expected = torch.zeros((512,), dtype=torch.int64, device=self.device)
         self.worker = _SlowWorker(
             control=self.control, device_pool=self.pool, device_completions=self.state[1],
-            disk_extents=self.weights, host_pool_bytes=sum(RATE_BYTES[r] for r in RATES))
+            disk_extents=self.weights, host_pool_bytes=sum(RATE_BYTES[r] for r in rates))
         # With sharing on, the demand kernel waits on the device for its copies. Load the bind
         # kernel first: loading it behind that wait would hold the GIL the worker thread needs.
         bound = [torch.ones((n,), dtype=torch.int64, device=self.device) for n in (2 * EXPERTS, EXPERTS)]
@@ -121,7 +122,7 @@ class _Harness:
         with torch.cuda.stream(self.stream):
             mod.tiered_moe_init_varrate(
                 *self.state[:3], layer_weights, order, self.rates, self.rate_bytes, self.vram_off, self.ram_off,
-                *self.state[3:], status, LAYERS, EXPERTS, 2, LAYERS * EXPERTS, LAYERS * EXPERTS, ACTIVE, ACTIVE,
+                *self.state[3:], status, layers, EXPERTS, 2, layers * EXPERTS, layers * EXPERTS, temporary, temporary,
                 *self.canon, comp_slot_expected=self.expected, share_expert_slots=int(share))
         self.stream.synchronize()
         self.worker.wait_idle()
@@ -139,7 +140,7 @@ class _Harness:
         return {i: s for i, s in enumerate(self.state[3].cpu().tolist()) if s >= 0}
 
     def layer_counts(self) -> list[int]:
-        return [sum(i // EXPERTS == layer for i in self.resident()) for layer in range(LAYERS)]
+        return [sum(i // EXPERTS == layer for i in self.resident()) for layer in range(self.layers)]
 
     def _bind(self, layer: int, tables):
         s, a = self.state, self.active

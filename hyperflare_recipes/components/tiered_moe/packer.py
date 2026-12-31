@@ -1156,6 +1156,11 @@ class TieredMoeConfig:
             raise ValueError("staging capacities must be positive")
         if self.s_active_max > 256:
             raise ValueError("staging capacity must not exceed 256")
+        if self.s_active_max + self.early_slots > 256:
+            raise ValueError("early copies with shared slots need a staging capacity of at most 254")
+        if self.early_slots and self.include_mtp:
+            # Every round has to pass the last layer, where outstanding early copies are drained.
+            raise ValueError("early copies with shared slots do not support an offloaded draft layer")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
 
@@ -1167,6 +1172,20 @@ class TieredMoeConfig:
     @property
     def s_active_max(self) -> int:
         return max(self.s_active_decode, self.s_active_prefill)
+
+    @property
+    def early_slots(self) -> int:
+        """Temporary slots kept free for early copies: one for the running layer, one for the next."""
+        return 2 if self.share_expert_slots and self.predictor_mode == "direct-one" else 0
+
+    @property
+    def startup_slots(self) -> tuple[int, int]:
+        """Temporary slots to ask for at startup, and the fewest with which resident slots may be shared.
+
+        Early copies use the last temporary slots. They count towards both numbers, so a pool that cannot
+        hold a full step and the early copies keeps per-layer slots.
+        """
+        return max(self.s_active_max, self.top_k * 8) + self.early_slots, self.s_active_max + self.early_slots
 
 
 @dataclass(frozen=True)

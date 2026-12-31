@@ -385,6 +385,11 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
                 yield child
 
 
+# int64 words in one early-copy record: phase, step, cookie, expert index, early slot, host slot, ticket,
+# reserved resident slot, bytes. The rest are spare and stay zero.
+EARLY_STATE_WORDS = 16
+
+
 class TieredMoeRuntime:
     """Owns Helios AsyncTransfer pools, 3-tier GPU directory, predictors, and optional staging."""
 
@@ -471,7 +476,7 @@ class TieredMoeRuntime:
             max_units = (self.layout.total_model_bytes + unit_bytes - 1) // unit_bytes
             prep_bytes = min(
                 self.layout.total_model_bytes,
-                max(config.s_active_max, 64) * self.layout.max_slab_bytes,
+                max(config.startup_slots[1], 64) * self.layout.max_slab_bytes,
             )
             min_dummy_bytes = trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
             prep_units = min(
@@ -612,7 +617,13 @@ class TieredMoeRuntime:
         self._state_reads: list[torch.Tensor] = [
             t for i, t in enumerate(self.state_tensors) if i != 2
         ]
-        for t in self.state_tensors[1:]:
+        # One record per early slot. All zero means that no early copy is outstanding.
+        self.early_state: torch.Tensor | None = (
+            persistent_zeros((config.early_slots, EARLY_STATE_WORDS), dtype=torch.int64, device=self.device)
+            if config.early_slots
+            else None
+        )
+        for t in (*self.state_tensors[1:], *(() if self.early_state is None else (self.early_state,))):
             record_numeric_tensor(t)
 
         # Validate and load optional knapsack priorities and ShadowRecurDepthAttn / Embed-Reshaper weights
@@ -1087,7 +1098,7 @@ class TieredMoeRuntime:
     ) -> tuple[dict[str, TuningGraph], dict[str, tuple[TunedBinding, ...]]]:
         """Capture tiered_moe_init into a startup TuningGraph executed after Helios maps pools."""
         L, E = self.config.num_layers, self.config.num_experts
-        min_bypass = max(self.config.s_active_max, self.config.top_k * 8)
+        min_bypass, s_active_max = self.config.startup_slots
         atoms_per_expert = self.atoms_per_expert
         atom_bytes = self.atom_bytes
         sfb_bytes = self.sfb_bytes
@@ -1112,7 +1123,7 @@ class TieredMoeRuntime:
                     self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
                     self.init_status,
                     L, E, self.num_rates, self.max_vram_slots, self.max_ram_slots,
-                    min_bypass, self.config.s_active_max,
+                    min_bypass, s_active_max,
                     self.vram_slot_n_cmds, self.ram_slot_n_cmds,
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,
@@ -1134,7 +1145,7 @@ class TieredMoeRuntime:
                     self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
                     self.init_status,
                     L, E, self.layout.slab_bytes, self.max_vram_slots, self.max_ram_slots,
-                    min_bypass, self.config.s_active_max,
+                    min_bypass, s_active_max,
                     self.vram_slot_n_cmds, self.ram_slot_n_cmds,
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,

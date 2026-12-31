@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
-#include "expert_pool.cuh"
+#include "early_copy.cuh"
 #include "kernels_decl.cuh"
 
 namespace tiered_moe {
@@ -2691,14 +2691,19 @@ __global__ void issue_prefetch_kernel(
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
     const float* __restrict__ tok_surv = nullptr,
-    bool one_expert = false
+    bool one_expert = false,
+    early::Record* early_state = nullptr
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
-    // A cross-layer pool admits only demand copies. A layer-local
-    // prefetcher cannot evict or pin its slots.
-    if (expert_pool::active(dir_meta, vram_last_use)) return;
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
+    if (pooled) {
+        if (!early_state || !one_expert) return;
+        early::check_layout(dir_meta, target_layer, E);
+        if (!comp_slot_expected || !vram_slot_byte_off || !ram_slot_byte_off ||
+            !expert_rate_all || !rate_bytes || canonical_needs_unpack(atom_cfg)) __trap();
+    }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -2781,7 +2786,8 @@ __global__ void issue_prefetch_kernel(
         if (no_nvme) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
-        if (s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
+        // In a shared pool the initial layer capacity no longer measures residency.
+        if (!pooled && s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
         if (s_vcap <= 0 && !use_bypass_prefetch) return;
         if (total_pending >= static_cast<uint64_t>(link_cap)) return;
     }
@@ -3098,7 +3104,7 @@ __global__ void issue_prefetch_kernel(
             const int32_t rs = ram_slot[idx];
             if (!(s_union[e] >= min_prob && s_union[e] <= 1.0f) ||
                 vram_slot[idx] >= 0 || inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0 ||
-                rs < 0 || ram_owner[rs] != e ||
+                rs < 0 || (pooled && rs >= dir_meta[4]) || ram_owner[rs] != e ||
                 (ram_slot_comp[rs] >= 0 && !slot_group_done(
                     comp, comp_slots_u32, ram_slot_comp[rs], read_n_cmds(ram_slot_n_cmds, rs),
                     ram_slot_cookie[rs], is_dev))) {
@@ -3202,6 +3208,46 @@ __global__ void issue_prefetch_kernel(
 
     const int top_cnt = s_top_cnt;
     if (top_cnt <= 0) return;
+
+    if (pooled) {
+        if (tid != 0) return;
+        const int parity = target_layer & 1;
+        auto& rec = early_state[parity];
+        if (rec.phase != early::empty) {
+            const early::Directory directory{
+                dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
+                vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
+            directory.check(rec, parity, E, comp_slots_u32);
+            if (rec.step == dir_meta[7] || !directory.discard(rec, hdr, comp, is_dev, false)) return;
+        }
+
+        const int idx = target_layer * E + s_top_ids[0];
+        const int s = early::staging(dir_meta, target_layer);
+        const int h = ram_slot[idx], rate = expert_rate_all[idx];
+        if (vram_owner[s] != -1 || vram_slot_comp[s] >= 0 || ram_slot_comp[h] >= 0 ||
+            rate < 0 || rate >= num_rates) __trap();
+        const int64_t bytes = rate_bytes[rate], src = vram_slot_byte_off[s];
+        if (!early::fits(src, bytes, hdr->device_pool_bytes) ||
+            !early::fits(ram_slot_byte_off[h], bytes, hdr->host_pool_bytes) ||
+            bytes > vram_slot_byte_off[dir_meta[3] - 1] - vram_slot_byte_off[dir_meta[3] - 2]) __trap();
+
+        uint64_t tail = hdr->cmd_tail, head = ld_acquire_sys_u64(&hdr->cmd_head);
+        uint32_t ticket = 0;
+        uint64_t cookie = 0;
+        uint8_t commands = 1;
+        if (!submit_expert_host_to_dev(
+                hdr, s_ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                tail, head, dir_meta, atom_cfg, idx, h, s, dir_meta[2], PRIO_PREFETCH,
+                dir_meta[10], false, ram_slot_format, vram_slot_needs_unpack, ticket, cookie, commands,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) return;
+        vram_slot_comp[s] = ram_slot_comp[h] = ticket;
+        vram_slot_cookie[s] = ram_slot_cookie[h] = cookie;
+        if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
+        if (ram_slot_n_cmds) ram_slot_n_cmds[h] = commands;
+        rec = {early::submitted, dir_meta[7], int64_t(cookie), idx, s, h, ticket, -1, bytes, 0, src, 0, {}};
+        commit_ring_tail(hdr, s_ring_cap, tail);
+        return;
+    }
 
     const int64_t slab_bytes = dir_meta[2];
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
@@ -3905,7 +3951,8 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
     c10::optional<torch::Tensor> tok_surv,
-    int one_expert_top_k
+    int one_expert_top_k,
+    c10::optional<torch::Tensor> early_state
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch",
@@ -3941,6 +3988,8 @@ void tiered_moe_direct_prefetch(
         // range. It never changes the router that selects the actual experts.
         is_sigmoid = 1;
     }
+    auto* early_ptr = early_state && one_expert && tl_dma >= 0
+        ? early::records(*early_state, dir_meta, tl_dma, E) : nullptr;
     int tok_grid = std::min(T_cap, one_expert ? 16 : 8);
     int score_blocks = (E + 7) / 8;
     const bool do_dma = (tl_dma >= 0 && m_dma > 0);
@@ -4003,7 +4052,7 @@ void tiered_moe_direct_prefetch(
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             16.05f, -0.83f, one_expert, one_expert_top_k, one_expert ? 3 : 5, atom_cfg,
-            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, one_expert);
+            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, one_expert, early_ptr);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
