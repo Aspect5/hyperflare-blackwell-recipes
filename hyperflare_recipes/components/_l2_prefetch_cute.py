@@ -47,6 +47,14 @@ DEFAULT_SIDE_GRID_X = 4
 DEFAULT_SIDE_PACE_NS = 250
 L2_PREFETCH_STREAM_PURPOSE = "l2-prefetch"
 
+# One GPU has no collective to hide behind, so its reads must finish within one attention or
+# expert step. Eight blocks at one 16 KiB request per 72 ns ask for about 1.8 TB/s in total.
+LOCAL_PREFETCH_GRID_X = 8
+LOCAL_PREFETCH_PACE_NS = 72
+LOCAL_PREFETCH_MAX_ROWS = 16
+LOCAL_OUTPUT_PREFETCH_MAX_NS = 20_000
+LOCAL_QUERY_PREFETCH_MAX_NS = 40_000
+
 _PREPARED_PREFETCH_LAUNCHERS: dict[tuple[object, ...], object] = {}
 register_program_cache(_PREPARED_PREFETCH_LAUNCHERS)
 
@@ -690,6 +698,11 @@ class PreparedL2Prefetch:
 
 
 __all__ = [
+    "LOCAL_OUTPUT_PREFETCH_MAX_NS",
+    "LOCAL_PREFETCH_GRID_X",
+    "LOCAL_PREFETCH_MAX_ROWS",
+    "LOCAL_PREFETCH_PACE_NS",
+    "LOCAL_QUERY_PREFETCH_MAX_NS",
     "DEFAULT_SIDE_GRID_X",
     "DEFAULT_SIDE_PACE_NS",
     "L2_PREFETCH_STREAM_PURPOSE",

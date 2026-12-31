@@ -214,6 +214,11 @@ class DeepSeek41Parameters(RecipeParameters):
         False, flag="--shard-embed-tokens", group="advanced options", scope=ParameterScope.TARGET_WEIGHT,
         help="partition GPU token embeddings by vocabulary row and reduce owner lookups across ranks",
     )
+    early_weight_reads: bool = param(
+        False, flag="--early-weight-reads", group="advanced options", scope=ParameterScope.DEPLOYMENT,
+        help="on one SM120 GPU, prefetch attention weights into L2 during expert and attention steps",
+        status_label=lambda v: "early weight reads" if v else None,
+    )
     zero_rep_attention: bool = param(
         False, flag="--zero-rep-attention", group="advanced options", scope=ParameterScope.DEPLOYMENT,
         help="gather encoder attention weights from decode shards on one host; requires --row-shard-attention",
@@ -360,6 +365,8 @@ class DeepSeek41Parameters(RecipeParameters):
     def __post_init__(self):
         if type(self.shard_embed_tokens) is not bool or type(self.zero_rep_attention) is not bool:
             raise TypeError("shard_embed_tokens and zero_rep_attention must be booleans")
+        if type(self.early_weight_reads) is not bool:
+            raise TypeError("early_weight_reads must be a boolean")
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -526,7 +533,15 @@ class DeepSeek41Parameters(RecipeParameters):
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
         )
-        return self.embedding_placement(policy)
+        return self.early_weight_read_policy(
+            self.embedding_placement(policy), is_sm120=is_discrete_sm120 and not is_sm103,
+        )
+
+    def early_weight_read_policy(self, policy: DeepSeek41TP3Policy, *, is_sm120: bool) -> DeepSeek41TP3Policy:
+        """Enable L2 weight prefetch for the one-GPU SM120 deployment of an export."""
+        if not (self.early_weight_reads and self.stream_overlap.enabled and is_sm120) or policy.world_size != 1:
+            return policy
+        return replace(policy, decode=replace(policy.decode, early_weight_reads=True))
 
     def embedding_placement(self, policy: DeepSeek41TP3Policy) -> DeepSeek41TP3Policy:
         """An explicit device shard replaces only the automatic host token table."""
@@ -769,6 +784,13 @@ class DeepSeek41Parameters(RecipeParameters):
                     "--zero-rep-attention requires at least one DMA row-sharded prefill capacity "
                     f"(>= 768 and divisible by {align})"
                 )
+        if self.early_weight_reads and (
+            not self.stream_overlap.enabled
+            or any(gpu.capability != (12, 0) for gpu in context.gpus)
+            or (context.world_size is not None and context.world_size != 1
+                and not self._is_unified_offload_export(context))
+        ):
+            raise UsageError("--early-weight-reads requires one SM120 GPU with stream overlap")
         if self.shard_embed_tokens and any(gpu.capability == (10, 3) for gpu in context.gpus):
             raise UsageError("--shard-embed-tokens requires the SM120 or SM121 tensor-parallel recipe")
         if self.row_shard_attention and not self.row_shard_prefill:
@@ -1097,7 +1119,7 @@ class DeepSeek41Parameters(RecipeParameters):
         else:
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
         # Preserve the manifest of existing replicated exports, including target-weight reuse.
-        entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
+        entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention", "early_weight_reads") or item[2]]
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest

@@ -159,7 +159,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("engram_chunk_rows", "steering", "trellismx_duo_layout")
+FORWARD_NAMESPACE_KEYS = ("early_weight_reads", "engram_chunk_rows", "steering", "trellismx_duo_layout")
 
 
 def _dedupe_close_resources(resources) -> tuple[object, ...]:
@@ -190,6 +190,8 @@ def build_forward_namespace(
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.trellismx_duo_layout is not None:
         ns["trellismx_duo_layout"] = policy.trellismx_duo_layout
+    if policy is not None and policy.decode.early_weight_reads:
+        ns["early_weight_reads"] = True
     if (
         policy is not None
         and not policy.memory.engram_full_projection
@@ -1155,7 +1157,11 @@ class PreparationConfig(BasePreparationConfig):
             )
         else:
             resolved = self.policy
-        object.__setattr__(self, "policy", self.parameters.embedding_placement(resolved))
+        resolved = self.parameters.early_weight_read_policy(
+            self.parameters.embedding_placement(resolved),
+            is_sm120=self.sm103 is None and _devices_are_discrete_sm120(self.devices),
+        )
+        object.__setattr__(self, "policy", resolved)
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:

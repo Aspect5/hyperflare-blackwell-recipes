@@ -1195,7 +1195,7 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
-    assert FORWARD_NAMESPACE_KEYS == ("engram_chunk_rows", "steering", "trellismx_duo_layout")
+    assert FORWARD_NAMESPACE_KEYS == ("early_weight_reads", "engram_chunk_rows", "steering", "trellismx_duo_layout")
     stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
     ns = build_forward_namespace(stub_weights, pol)
     assert ns == {}
@@ -1840,6 +1840,109 @@ def test_roce_l2_prefetch_split_down_shared_expert_ordering():
         "routed_moe",
         ("shared_finish", "pending_sh"),
     ]
+
+
+def test_early_weight_reads_overlap_the_expert_step():
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+
+    events = []
+
+    class _Prefetch:
+        def start(self, anchor):
+            events.append("prefetch_start")
+            return "token"
+
+        def finish(self, token, dependency, consumer_anchors=()):
+            events.append(("prefetch_finish", token, len(consumer_anchors)))
+
+    layer = PreparedLayer.__new__(PreparedLayer)
+    layer.engram = layer.engram_side = layer.engram_side_stage1 = layer.engram_side_stage2 = None
+    layer.engram_low_prio_mode = "off"
+    layer.has_image_mask = layer.has_valid_tokens = layer.split_mhc = False
+    layer.defer_mlp_reduce = layer.defer_ffn_sinkhorn = False
+    layer.steering = layer.post = layer.concurrent_shared = None
+    layer.attention_hc = lambda src, **kw: (src, None, None, src[:, 0, :])
+    layer.attention = lambda norm, meta, sel, **kw: (norm, None, sel)
+    layer.attention_reduce = lambda x: x
+    layer.ffn_hc = lambda att, res, post, comb, **kw: (res, att, torch.zeros((4, 4)), torch.zeros((4, 4, 4)))
+    layer.router_projection = lambda norm: torch.zeros((norm.shape[0], 4))
+    layer.router = lambda logits, **kw: (
+        events.append("route"),
+        SimpleNamespace(
+            ids=torch.zeros((logits.shape[0], 1), dtype=torch.int64),
+            weights=torch.ones((logits.shape[0], 1)),
+            selected_logits=None,
+        ),
+    )[1]
+    layer.experts = lambda norm, ids, w, **kw: (events.append("experts"), torch.zeros_like(norm))[1]
+    layer.shared = lambda norm: (events.append("shared"), torch.zeros_like(norm))[1]
+    layer.mlp_reduce = lambda x, **kw: x
+
+    def _run():
+        events.clear()
+        meta = SimpleNamespace(token_ids=torch.zeros((4,), dtype=torch.int64), live_counts=torch.tensor([4]))
+        incoming, *_ = layer._run(
+            (torch.ones((4, 4, 8), dtype=torch.bfloat16),), torch.zeros((4, 4)), meta,
+            SimpleNamespace(angles=None, position=None), (None, None, None),
+        )
+        return list(events), incoming
+
+    plain, plain_out = _run()
+    assert plain == ["route", "experts", "shared"]
+    layer.next_query_l2_prefetch = _Prefetch()
+    early, early_out = _run()
+    assert early == ["route", "prefetch_start", "experts", ("prefetch_finish", "token", 1), "shared"]
+    assert all(torch.equal(a, b) for a, b in zip(plain_out, early_out) if a is not None)
+
+
+def test_early_weight_reads_pick_the_next_query_weights(monkeypatch):
+    from hyperflare_recipes.components import _l2_prefetch_cute as l2
+    from hyperflare_recipes.recipes.deepseek41.decoder import prepare_next_query_prefetch
+
+    seen = []
+
+    class _Prefetch:
+        active = True
+
+        def __init__(self, tensors, **kw):
+            seen.append((tensors, kw))
+
+    monkeypatch.setattr(l2, "PreparedL2Prefetch", _Prefetch)
+
+    def weight(rows):
+        return SimpleNamespace(values=torch.zeros((rows, 32)), scale_mma=torch.zeros((rows, 4)))
+
+    attention = {"q_b": weight(8), "qkv_a": weight(4), "output": object()}
+    device = torch.device("cpu")
+    assert prepare_next_query_prefetch(attention, rows=17, device=device, session=None) is None
+    assert prepare_next_query_prefetch(object(), rows=1, device=device, session=None) is None
+    assert not seen
+    assert prepare_next_query_prefetch(attention, rows=16, device=device, session=None) is not None
+    (tensors, kw), = seen
+    assert [tuple(t.shape) for t in tensors] == [(8, 32), (8, 4), (4, 32)]
+    # The issue rate covers the 53 MB of query weights before the time limit.
+    rate = kw["grid_x"] * l2.PREFETCH_CHUNK_BYTES / kw["pace_ns"]
+    assert rate * kw["max_ns"] >= 32768 * 1280 * 33 / 32 + 1792 * 5120
+
+
+def test_early_weight_reads_only_reach_one_sm120_gpu():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import build_forward_namespace
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    on = replace(RECIPE.parameters, early_weight_reads=True)
+    weights = SimpleNamespace(steering=None)
+    for trellismx in (False, True):
+        one = DeepSeek41TP3Policy.resolve(world_size=1, tiered_offload=True, trellismx=trellismx)
+        two = DeepSeek41TP3Policy.resolve(world_size=2, tiered_offload=True, trellismx=trellismx)
+        assert RECIPE.parameters.early_weight_read_policy(one, is_sm120=True) is one
+        assert on.early_weight_read_policy(one, is_sm120=False) is one
+        assert on.early_weight_read_policy(two, is_sm120=True) is two
+        enabled = on.early_weight_read_policy(one, is_sm120=True)
+        assert enabled == replace(one, decode=replace(one.decode, early_weight_reads=True))
+        assert enabled.target_weight_layout_fingerprint() == one.target_weight_layout_fingerprint()
+        assert "early_weight_reads" not in build_forward_namespace(weights, one)
+        assert build_forward_namespace(weights, enabled)["early_weight_reads"] is True
 
 
 def test_engram_quad_quant_cpu_bit_exact():

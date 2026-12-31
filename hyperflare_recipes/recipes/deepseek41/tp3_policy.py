@@ -545,6 +545,10 @@ class DecodeFusionPolicy:
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
 
+    # Single-GPU L2 weight prefetch: the next layer's query weights during the expert step,
+    # and this layer's output weights during attention.
+    early_weight_reads: bool = False
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
         if self.engram_side_split and not self.engram_side_layers:

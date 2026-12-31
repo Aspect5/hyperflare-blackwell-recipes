@@ -4178,7 +4178,7 @@ class PreparedAttention:
         self.wo_l2_prefetch = None
         if (
             dec is not None
-            and getattr(dec, "roce_l2_prefetch", False)
+            and (getattr(dec, "roce_l2_prefetch", False) or getattr(dec, "early_weight_reads", False))
             and mode in ("decode", "verify", "draft")
             and 1 <= tokens <= 16
             and not sharded
@@ -4186,6 +4186,9 @@ class PreparedAttention:
             and device.type == "cuda"
         ):
             from hyperflare_recipes.components._l2_prefetch_cute import (
+                LOCAL_OUTPUT_PREFETCH_MAX_NS,
+                LOCAL_PREFETCH_GRID_X,
+                LOCAL_PREFETCH_PACE_NS,
                 PreparedL2Prefetch,
                 extract_wo_prefetch_tensors,
             )
@@ -4194,8 +4197,16 @@ class PreparedAttention:
                 wo_pf = PreparedL2Prefetch(
                     extract_wo_prefetch_tensors(output_weight),
                     device=device,
-                    max_ns=10_000,
                     purpose="ds41-l2-prefetch",
+                    **(
+                        {
+                            "max_ns": LOCAL_OUTPUT_PREFETCH_MAX_NS,
+                            "pace_ns": LOCAL_PREFETCH_PACE_NS,
+                            "grid_x": LOCAL_PREFETCH_GRID_X,
+                        }
+                        if getattr(dec, "early_weight_reads", False)
+                        else {"max_ns": 10_000}
+                    ),
                     session=session,
                 )
                 if wo_pf.active:

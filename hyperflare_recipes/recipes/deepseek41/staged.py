@@ -1169,6 +1169,7 @@ def _layer_structural_signature(
         getattr(layer, "ffn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "ffn_fused_mhc", None), "wait_sinkhorn_flag", False)),
         len(getattr(getattr(layer, "ffn_fused_mhc", None), "prefetch_tensors", ())),
+        len(getattr(getattr(layer, "next_query_l2_prefetch", None), "tensors", ())),
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,

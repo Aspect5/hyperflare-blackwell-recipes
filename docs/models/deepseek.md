@@ -149,6 +149,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--early-weight-reads`: on one SM120 GPU, ask for the next layer's query
+    weights during the expert step and for the output weights during attention,
+    at up to 16 rows, so they can be in L2 when they are needed. It changes no
+    numbers. Off by default. Speed has not been measured.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1

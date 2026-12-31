@@ -3464,6 +3464,34 @@ class _DeepSeekMoEScheduleRunner:
         return torch.add(routed, shared) if combine_output else (routed, shared)
 
 
+def prepare_next_query_prefetch(attention_weights, *, rows, device, session):
+    """Prefetch the next layer's query projections into L2 while this layer's experts run."""
+    from hyperflare_recipes.components._l2_prefetch_cute import (
+        LOCAL_PREFETCH_GRID_X,
+        LOCAL_PREFETCH_MAX_ROWS,
+        LOCAL_PREFETCH_PACE_NS,
+        LOCAL_QUERY_PREFETCH_MAX_NS,
+        PreparedL2Prefetch,
+        extract_linear_prefetch_tensors,
+    )
+
+    if not 1 <= rows <= LOCAL_PREFETCH_MAX_ROWS or not isinstance(attention_weights, Mapping):
+        return None
+    prefetch = PreparedL2Prefetch(
+        (
+            *extract_linear_prefetch_tensors(attention_weights.get("q_b"))[:2],
+            *extract_linear_prefetch_tensors(attention_weights.get("qkv_a"))[:1],
+        ),
+        device=device,
+        max_ns=LOCAL_QUERY_PREFETCH_MAX_NS,
+        pace_ns=LOCAL_PREFETCH_PACE_NS,
+        grid_x=LOCAL_PREFETCH_GRID_X,
+        purpose="ds41-l2-prefetch",
+        session=session,
+    )
+    return prefetch if prefetch.active else None
+
+
 class PreparedLayer:
     hot_map = None
     steering = None
@@ -3524,6 +3552,7 @@ class PreparedLayer:
     _prev_mlp_rs_handle = -1
     _prev_mlp_1b_rs_handle = -1
     persistent_decode = None
+    next_query_l2_prefetch = None
     persistent_incoming = False
 
     def __init__(
@@ -3585,6 +3614,7 @@ class PreparedLayer:
         defer_persistent_link: bool = False,
         dcp_context=None,
         dcp_gather_slot: int = 0,
+        next_attention_weights=None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -6213,6 +6243,14 @@ class PreparedLayer:
             self.concurrent_shared.functional(session=session)
         if self.post is not None:
             self.post.functional()
+        if (
+            decode_pol.early_weight_reads
+            and next_attention_weights is not None
+            and mode in ("decode", "verify", "draft")
+        ):
+            self.next_query_l2_prefetch = prepare_next_query_prefetch(
+                next_attention_weights, rows=tokens, device=s.ffn_hc.normalized.device, session=session,
+            )
         register_finalizer(session, self.release_examples)
 
     def _register_shared_expert_schedule(self, session, weights, *, reserve_sms, split_down):
@@ -11640,6 +11678,8 @@ class PreparedLayer:
         prequant_kw = {"prequant_a_values": prequant_v, "prequant_a_scales": prequant_s} if prequant_v is not None else {}
         if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
             prequant_kw["has_draft_ctx"] = True
+        next_query_pf = getattr(self, "next_query_l2_prefetch", None)
+        next_query_token = None if next_query_pf is None else next_query_pf.start(normalized)
         routed = self.experts(
             normalized,
             ids,
@@ -11649,6 +11689,8 @@ class PreparedLayer:
             image_mask=image_mask,
             **prequant_kw,
         )
+        if next_query_token is not None:
+            next_query_pf.finish(next_query_token, normalized, (routed,))
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
@@ -13099,6 +13141,11 @@ class PreparedDecoder:
                 defer_persistent_link=True,
                 dcp_context=dcp_context,
                 dcp_gather_slot=layer_dcp_slot,
+                next_attention_weights=(
+                    weights.layers[index + 1].attention
+                    if self.policy.decode.early_weight_reads and index + 1 < len(weights.layers)
+                    else None
+                ),
             )
             if prev_cr_mlp_1 is not None and isinstance(workspace, ScratchArena) and workspace.overlap:
                 prev_plan = prev_cr_mlp_1.reduce.plan

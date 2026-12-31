@@ -1872,6 +1872,7 @@ def test_family4_vision_collapse_guards_vram_and_parity():
         unique_block_keys.update(block_tkeys)
         for s in stages:
             assert s.namespace_exclude == (
+                "early_weight_reads",
                 "engram_chunk_rows",
                 "steering",
                 "tiered_moe_offload",
