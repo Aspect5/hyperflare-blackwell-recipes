@@ -1307,9 +1307,9 @@ def bvt33_host_pool_bytes(total_bytes: int, limit: int = 0) -> int:
 
 @dataclass(frozen=True)
 class Bvt33SlabLayout(SizeClassLayout):
-    """Whole PAIR8K experts: W1 for each source rank, then W2 for each source rank."""
+    """Whole BVT pair-table experts: W1 for each source rank, then W2 for each source rank."""
 
-    format_id: str = field(default="bvt33_pair8k", init=False)
+    format_id: str = field(default="bvt33_pair8k", kw_only=True)
     store_sha256: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
@@ -1679,6 +1679,8 @@ class OffloadedBvt33Layer:
     intermediate_size: int
     top_k: int
     swiglu_limit: float
+    # The checkpoint's pair table on the CPU. None selects FlashInfer's canonical PAIR8K table.
+    pair_table: torch.Tensor | None = None
 
     @property
     def runtime(self) -> TieredMoeRuntime | None:
@@ -1702,6 +1704,9 @@ class OffloadedBvt33Layer:
                 tensors[f"{name}_expert_offsets"] = self.bound_offsets[part]
                 tensors[f"{name}_expert_rates"] = self.rate_ids[part]
                 tensors[f"{name}_row_scales"] = self.row_scale_fp16[part]
+            retained = tuple(tensors)
+            if self.pair_table is not None:
+                tensors["pair8k_lut_u16"] = self.pair_table
             meta = self.metadata[half]
             with retained_storage_context():
                 runtime = Bvt33Pair8kNativeTPMoE(
@@ -1709,7 +1714,7 @@ class OffloadedBvt33Layer:
                     device=pool.device, topk=self.top_k, hidden=self.hidden_size,
                     intermediate=self.intermediate_size, swiglu_limit=self.swiglu_limit,
                 )
-                persist_p8_runtime_fields(runtime, retained_fields=tuple(tensors))
+                persist_p8_runtime_fields(runtime, retained_fields=retained)
                 attached.append(prepare_trellismx_bvt32_experts(
                     runtime, meta, top_k=self.top_k,
                     global_intermediate_size=self.intermediate_size * self.world_size,
@@ -4613,7 +4618,7 @@ class TieredExpertExtentPacker:
                 )
                 gen_dir = self._bvt33_publish_dir / "generations" / self._bvt33_gen_id
                 manifest_payload = {
-                    "format": "bvt33_pair8k",
+                    "format": layout.format_id,
                     "generation": self._bvt33_gen_id,
                     "store_sha256": layout.store_sha256,
                     "class_bytes": layout.rate_bytes,

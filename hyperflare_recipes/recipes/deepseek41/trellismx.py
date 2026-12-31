@@ -116,6 +116,7 @@ class TrellisMxSource:
     num_layers: int = DS41_NUM_LAYERS
     is_bvt32: bool = False
     is_bvt33: bool = False
+    bvt33_format: str = "bvt33_pair8k"
     bvt33_rates: bytes = b""
     bvt33_shard_sha256s: tuple[tuple[str, str], ...] = ()
     bvt33_has_index: bool = False
@@ -135,7 +136,7 @@ class TrellisMxSource:
     @property
     def predictor_model_tag(self) -> str:
         if self.is_bvt33:
-            return "deepseek41-bvt33-pair8k"
+            return "deepseek41-" + self.bvt33_format.replace("_", "-")
         return TRELLISMX_PREDICTOR_MODEL_TAG
 
 
@@ -215,6 +216,7 @@ def resolve_trellismx_source(
     base = Path(snapshot).expanduser().resolve()
     if world_size is None:
         candidates: tuple[tuple[str, int], ...] = (
+            ("trellismx_bvt4_hyb_n32k64_tp2", 2),
             ("trellismx_bvt33_pair8k_tp2", 2),
             ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
             ("trellismx_bvt32_tp2", 2),
@@ -223,6 +225,7 @@ def resolve_trellismx_source(
         )
     elif world_size == 2:
         candidates = (
+            ("trellismx_bvt4_hyb_n32k64_tp2", 2),
             ("trellismx_bvt33_pair8k_tp2", 2),
             ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
             ("trellismx_bvt32_tp2", 2),
@@ -237,7 +240,11 @@ def resolve_trellismx_source(
             ("trellismx_tp2", 2),
         )
         if world_size == 1:
-            candidates += (("trellismx_bvt33_pair8k_tp2", 2), ("trellismx_bvt33_pair8k_260bpw_tp2", 2))
+            candidates += (
+                ("trellismx_bvt4_hyb_n32k64_tp2", 2),
+                ("trellismx_bvt33_pair8k_tp2", 2),
+                ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
+            )
 
     for name, expected_src_tp in candidates:
         cand = base / name
@@ -269,7 +276,8 @@ def resolve_trellismx_source(
         total_bytes = sum(path.stat().st_size for path in expected_files)
         manifest_sha256 = _compute_manifest_sha256(cand, expected_files)
         schema_str = str(meta0.get("schema") or "")
-        is_bvt33 = schema_str.startswith("bvt33-pair8k-") or name.startswith("trellismx_bvt33_")
+        is_hyb = schema_str.startswith("bvt_v4.hyb_n32k64.") or name.startswith("trellismx_bvt4_hyb_")
+        is_bvt33 = is_hyb or schema_str.startswith("bvt33-pair8k-") or name.startswith("trellismx_bvt33_")
         is_bvt32 = is_bvt33 or schema_str == "bvt32-e2m1-tp2.v1" or name.startswith("trellismx_bvt32_")
         return TrellisMxSource(
             root_dir=cand,
@@ -280,6 +288,7 @@ def resolve_trellismx_source(
             num_layers=num_layers,
             is_bvt32=is_bvt32,
             is_bvt33=is_bvt33,
+            bvt33_format="bvt4_hyb_e4m3" if is_hyb else "bvt33_pair8k",
         )
     return None
 
@@ -1174,6 +1183,8 @@ def load_ds41_trellis_experts(
             )
         if getattr(source, "is_bvt33", False):
             from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE as _BvtRuntimeCls
+
+            from .bvt33_offload import runtime_metadata
         else:
             from b12x.moe._shared.p8.bvt32.runtime import Bvt32NativeTPMoE as _BvtRuntimeCls
         from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
@@ -1184,6 +1195,8 @@ def load_ds41_trellis_experts(
         with safe_open(str(sidecar_path), framework="pt", device="cpu") as fh:
             metadata = dict(fh.metadata() or {})
             cpu_tensors = {k: fh.get_tensor(k) for k in fh.keys()}
+        if getattr(source, "is_bvt33", False):
+            metadata = runtime_metadata(metadata)
         with layer_transient_scope():
             runtime = _BvtRuntimeCls(
                 cpu_tensors,

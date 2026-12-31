@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""DeepSeek V4.1 PAIR8K sidecar, transfer directory and native attachment contracts."""
+"""DeepSeek V4.1 PAIR8K and HYB-E4M3 sidecar, transfer directory and native attachment contracts."""
 
 import dataclasses
 import hashlib
@@ -24,11 +24,14 @@ from hyperflare_recipes.components.tiered_moe import (
 )
 from hyperflare_recipes.components.tiered_moe.ops import bind_part_offsets
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+from hyperflare_recipes.recipes.deepseek41 import bvt33_offload
 from hyperflare_recipes.recipes.deepseek41.bvt33_offload import (
+    HYB_E4M3,
     _plan_layout,
     ingest_bvt33_layer,
     load_rank,
     pack_bvt33_tp2_to_tp1_extents,
+    runtime_metadata,
     store_identity,
 )
 from hyperflare_recipes.recipes.deepseek41.trellismx import (
@@ -40,6 +43,14 @@ from hyperflare_recipes.recipes.deepseek41.trellismx import (
 
 LUT_SHA = "4577dd925de45084fc0885bfc42762ebdeeb4ca0e9489630bc1db2ea4ee1cede"
 BLOCK_BYTES = {1: 512, 3: 640, 5: 768, 6: 896, 7: 1024}
+HYB_BLOCK_BYTES = {0: 384, **BLOCK_BYTES}
+# Header fields of the published 2.45 bpw HYB-E4M3 shards.
+HYB_HEADER = {
+    "schema": "bvt_v4.hyb_n32k64.tp2.v1", "codec_contract": "bvt_pair_e4m3_v1", "tile_layout": "hyb_n32k64",
+    "sign_xor_mode": "hash_msb_d2", "rate_ids": "0,1,3,5,6,7", "rate_k_step": "3,4,5,6,7,8",
+    "rate_s_bits": "11,11,11,10,9,8", "activation": "silu", "gated": "1", "apply_h128_in": "1",
+    "apply_h128_mid": "1", "w2_output_h512_fused": "0", "sfb": "127",
+}
 H = 512
 I = 128
 E = 16
@@ -52,11 +63,30 @@ def _cpu_sm_count(monkeypatch):
     if not torch.cuda.is_available():
         import b12x.moe._shared.p8.bvt33.runtime as runtime_mod
 
-        monkeypatch.setattr(runtime_mod, "get_visible_sm_count", lambda _device: 188)
+        monkeypatch.setattr(runtime_mod, "get_visible_sm_count", lambda _device: 188, raising=False)
 
 
-def _sidecars(root, *, layers=1, tp=2, schema=None, edit=None, rate=None):
-    folder = root / f"trellismx_bvt33_pair8k_tp{tp}"
+@pytest.fixture
+def hyb_table(monkeypatch):
+    """Stand in for the published 8 KiB table, which the tests do not carry."""
+    table = torch.randint(0, 127, (4096, 2), generator=torch.Generator().manual_seed(4), dtype=torch.uint8)
+    table = table.view(torch.uint16).reshape(-1).clone()
+    fmt = dataclasses.replace(HYB_E4M3, lut_sha256=hashlib.sha256(table.numpy().tobytes()).hexdigest())
+    monkeypatch.setitem(bvt33_offload._FORMATS, HYB_E4M3.format_id, fmt)
+    return table
+
+
+@pytest.fixture
+def _hyb_runtime():
+    lut = pytest.importorskip("b12x.moe._shared.p8.bvt33.lut")
+    if "hyb_n32k64" not in getattr(lut, "TILE_LAYOUTS", ()):
+        pytest.skip("this FlashInfer build has no hyb_n32k64 kernels")
+
+
+def _sidecars(root, *, layers=1, tp=2, schema=None, edit=None, rate=None, hyb_table=None):
+    hyb = hyb_table is not None
+    block_bytes = HYB_BLOCK_BYTES if hyb else BLOCK_BYTES
+    folder = root / (f"trellismx_bvt4_hyb_n32k64_tp{tp}" if hyb else f"trellismx_bvt33_pair8k_tp{tp}")
     folder.mkdir(parents=True, exist_ok=True)
     index = {}
     g = torch.Generator().manual_seed(2828)
@@ -74,12 +104,16 @@ def _sidecars(root, *, layers=1, tp=2, schema=None, edit=None, rate=None):
                 "pair_lut_sha256": LUT_SHA,
             }
             tensors = {}
+            if hyb:
+                del metadata["scale_bytes"], metadata["pair_lut_sha256"]
+                metadata.update(HYB_HEADER)
+                tensors["pair8k_lut_u16"] = hyb_table.clone()
             for p, blocks, rows in (("w1", 64, 2 * I), ("w2", 32, H)):
-                rates = torch.tensor((list(BLOCK_BYTES) * 4)[:E], dtype=torch.uint8)
+                rates = torch.tensor((list(block_bytes) * 4)[:E], dtype=torch.uint8)
                 rates[5:] = rates[5:].roll(rank + (p == "w2") + layer)
                 if rate is not None:
                     rates.fill_(rate)
-                sizes = [blocks * BLOCK_BYTES[r] for r in rates.tolist()]
+                sizes = [blocks * block_bytes[r] for r in rates.tolist()]
                 tensors[f"{p}_expert_rates"] = rates
                 tensors[f"{p}_expert_offsets"] = torch.tensor([0, *sizes[:-1]]).cumsum(0)
                 tensors[f"{p}_codes"] = torch.randint(256, (sum(sizes),), generator=g, dtype=torch.uint8)
@@ -643,7 +677,8 @@ def test_bvt33_payload_digest_rejects_code_gain_and_index_mutations(tmp_path):
         load_rank(source_n, 0, 0, H, I, E)
 
 
-def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path):
+@pytest.mark.parametrize("weights", ["pair8k", "hyb_e4m3"])
+def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path, weights, hyb_table, request):
     import os
 
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
@@ -655,7 +690,9 @@ def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path):
         tensors["w1_row_scales"] = (tensors["w1_row_scales"].float() * 0.65).half()
         tensors["w2_row_scales"] = (tensors["w2_row_scales"].float() * 1.45).half()
 
-    _sidecars(tmp_path, layers=1, tp=2, edit=scale_rank1)
+    if weights == "hyb_e4m3":
+        request.getfixturevalue("_hyb_runtime")
+    _sidecars(tmp_path, layers=1, tp=2, edit=scale_rank1, hyb_table=hyb_table if weights == "hyb_e4m3" else None)
     dev = torch.device("cuda")
     source_tp2 = _source(tmp_path, world=2, layers=1)
     res_r0 = trellismx_p8_attachment(
@@ -1011,3 +1048,70 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
             assert rt.vram_owner.cpu().tolist() != owner_after_evict
     finally:
         worker.stop()
+
+
+def test_hyb_tp2_sidecar_reaches_the_live_pool_on_one_gpu(tmp_path, hyb_table, _hyb_runtime):
+    from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+
+    _sidecars(tmp_path, layers=2, hyb_table=hyb_table)
+    source = _source(tmp_path, layers=2)
+    assert source.bvt33_format == "bvt4_hyb_e4m3" and source.needs_tp2_to_tp1_merge
+    assert source.predictor_model_tag == "deepseek41-bvt4-hyb-e4m3"
+    cfg = TieredMoeConfig(2, E, H, 2 * I, 2, tmp_path / "extents")
+    packer = TieredExpertExtentPacker(cfg)
+    layers = [ingest_bvt33_layer(packer, source, i, swiglu_limit=10.0, device=CPU) for i in range(2)]
+    directory, segments, layout = packer.finalize()
+    assert layout.format_id == "bvt4_hyb_e4m3" and 1 <= layout.num_classes <= 8
+    params = TieredMoeOffloadParameters(enabled=True, offload_only=True, predictor_mode="none")
+    assert TieredMoeAttachment(params, cfg, packer).identity_fields()["tiered_moe_format"] == "bvt4_hyb_e4m3"
+    entries = list(struct.iter_unpack("<IIQQ", directory.read_bytes()))
+    pool = torch.frombuffer(bytearray(segments[0].read_bytes()), dtype=torch.uint8).clone()
+    for i, layer in enumerate(layers):
+        attached = layer.prepare_pool(pool)
+        for e, (_seg, _flags, offset, _size) in enumerate(entries[i * E:(i + 1) * E]):
+            layer.slot_words[2 * e] = offset // 4
+        bind_part_offsets(layer.slot_words, layer.part_offsets, layer.bound_offsets)
+        for half, payload in enumerate(_ranks(source, i)):
+            runtime = trellismx_p8_attachment(attached[half]).runtime
+            assert (runtime.tile_layout, runtime.sign_xor_mode) == ("hyb_n32k64", "hash_msb_d2")
+            assert runtime.rate_s_bits == (11, 11, 11, 10, 9, 8)
+            assert runtime.codebook_lut_sha256 == hashlib.sha256(hyb_table.numpy().tobytes()).hexdigest()
+            for name, blocks in (("w1", 64), ("w2", 32)):
+                rates = payload.tensors[f"{name}_expert_rates"].tolist()
+                assert 0 in rates
+                starts = payload.tensors[f"{name}_expert_offsets"].tolist()
+                for e, base in enumerate(getattr(runtime, f"{name}_expert_offsets").tolist()):
+                    nbytes = blocks * HYB_BLOCK_BYTES[rates[e]]
+                    expected = payload.tensors[f"{name}_codes"][starts[e]:starts[e] + nbytes]
+                    assert torch.equal(pool[base:base + nbytes], expected)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tile_layout", "n16k128"), ("sign_xor_mode", "pair_msb"), ("codec_contract", "bvt_v5"),
+    ("rate_k_step", "4,5,6,7,8,9"), ("rate_ids", ""), ("w2_output_h512_fused", "1"), ("tp_size", "1"),
+])
+def test_hyb_header_is_checked_before_packing(tmp_path, hyb_table, field, value):
+    _sidecars(tmp_path, hyb_table=hyb_table, edit=lambda meta, _: meta.update({field: value}))
+    with pytest.raises(ValueError, match="HYB-E4M3"):
+        _source(tmp_path)
+
+
+def test_hyb_needs_the_published_table_in_every_shard(tmp_path, hyb_table, _hyb_runtime):
+    _sidecars(tmp_path / "none", hyb_table=hyb_table, edit=lambda _, tensors: tensors.pop("pair8k_lut_u16"))
+    with pytest.raises(ValueError, match="requires its pair table"):
+        _source(tmp_path / "none")
+    _sidecars(tmp_path / "other", hyb_table=hyb_table, edit=lambda _, tensors: tensors.update(
+        pair8k_lut_u16=tensors["pair8k_lut_u16"].flip(0),
+    ))
+    with pytest.raises(ValueError, match="noncanonical HYB-E4M3"):
+        _ranks(_source(tmp_path / "other"))
+
+
+def test_formats_with_equal_bytes_have_different_store_identities(hyb_table):
+    fmt = bvt33_offload._FORMATS[HYB_E4M3.format_id]
+    assert store_identity(b"i", b"r") != store_identity(b"i", b"r", fmt)
+
+
+def test_runtime_metadata_writes_integer_lists_as_json():
+    meta = runtime_metadata({"rate_ids": "0,1,3", "rate_k_step": "[3,4]", "rate_s_bits": "", "rank": "0"})
+    assert meta == {"rate_ids": "[0,1,3]", "rate_k_step": "[3,4]", "rate_s_bits": "", "rank": "0"}

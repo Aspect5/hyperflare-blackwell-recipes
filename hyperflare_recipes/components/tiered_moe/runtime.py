@@ -1912,7 +1912,7 @@ class TieredMoeAttachment:
             return fields
         pair_layout = getattr(self.packer, "bvt33_layout", None)
         if pair_layout is not None:
-            fields["tiered_moe_format"] = "bvt33_pair8k"
+            fields["tiered_moe_format"] = pair_layout.format_id
             fields["tiered_moe_store_sha256"] = pair_layout.store_sha256
             fields["tiered_moe_class_bytes"] = ",".join(map(str, pair_layout.rate_bytes))
             return fields
