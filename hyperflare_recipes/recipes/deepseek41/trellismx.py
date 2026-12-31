@@ -350,6 +350,9 @@ def _slice_tp2_pair_along_dim(
     split: int,
 ) -> torch.Tensor:
     """Extract contiguous range ``[start, end)`` across concatenated TP=2 halves ``(a, b)`` along ``dim``."""
+    if a.shape[dim] != split or b.shape[dim] != split:
+        raise ValueError(f"TrellisMX rank streams don't have {split} entries along dimension {dim}: "
+                         f"{tuple(a.shape)}, {tuple(b.shape)}")
     parts: list[torch.Tensor] = []
     if start < split:
         lo0 = start

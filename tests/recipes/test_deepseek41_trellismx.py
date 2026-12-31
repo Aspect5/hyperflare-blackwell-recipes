@@ -320,6 +320,14 @@ def test_joining_halves_rejects_other_shapes_and_dtypes(b):
         trellismx._slice_tp2_pair_along_dim(torch.zeros(5, 6, 3), b, dim=1, start=0, end=12, split=6)
 
 
+@pytest.mark.parametrize("start, end", [(0, 6), (0, 12), (7, 12)])
+@pytest.mark.parametrize("sizes", [(5, 6), (7, 6), (6, 5), (6, 7)])
+def test_joining_halves_rejects_streams_of_the_wrong_length(sizes, start, end):
+    a, b = (torch.zeros(5, size, 3) for size in sizes)
+    with pytest.raises(ValueError, match="6 entries along dimension 1"):
+        trellismx._slice_tp2_pair_along_dim(a, b, dim=1, start=start, end=end, split=6)
+
+
 def test_tp2_layer_loads_in_inference_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(trellismx, "cpu_workers", lambda: 8 * torch.get_num_threads())
     monkeypatch.setattr(trellismx, "_CSF_ROWS", 16)
