@@ -69,7 +69,7 @@ def gather_from_matching_ranks(ranks):
 
 def detect_gpu(session):
     """Give a fake device the hardware identity that sharding compares across ranks."""
-    session.device.identity = SimpleNamespace(vendor="nvidia", compute_capability="12.1", sm_count=20,
+    session.device.identity = SimpleNamespace(vendor="nvidia", compute_capability=(12, 1), sm_count=48,
                                               product_name="NVIDIA GB10")
 
 
@@ -606,6 +606,7 @@ def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, ident
         if value == _local_tuning_catalog((declaration("op"),)):
             assert identical
             return matching_catalog
+        # Ignition's hardware key names the product in power when NVML gives no limit.
         assert "NVIDIA GB10" in value.power
         return identical
 
@@ -1572,7 +1573,8 @@ def test_off_multihost_keeps_coordinator_warmup_without_tuning_cache(backend, mo
 
     def agree_without_sharding(value):
         # The ranks compare their GPUs, scratch and job splits even when tuning is off.
-        # A shard negotiation would send a catalog tuple here.
+        # A shard negotiation would send a catalog tuple here. The GPU arrives as Ignition's
+        # hardware key, which names the product in power when NVML gives no limit.
         assert value is False or "NVIDIA GB10" in value.power
         return True
 
