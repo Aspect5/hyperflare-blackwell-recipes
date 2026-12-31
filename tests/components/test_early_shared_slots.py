@@ -115,7 +115,7 @@ def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="dir
         vram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
         ram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
         expert_rate_all=torch.zeros((EXPERTS,), dtype=torch.int32), rate_bytes=torch.zeros((2,), dtype=torch.int64),
-        num_rates=2, device_pool=byte, trellis_unpack_scratch=byte, cache_dir=str(tmp_path / "cache"),
+        num_classes=2, device_pool=byte, trellis_unpack_scratch=byte, cache_dir=str(tmp_path / "cache"),
         early_state=early, join_pending_predict=lambda pending, dep: calls.append(("join", ())),
     )
     rt.horizons_for_layer = lambda index: TieredMoeRuntime.horizons_for_layer(rt, index)
