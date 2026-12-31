@@ -286,8 +286,11 @@ def test_trellismx_host_staging_policies_and_tp1_admission_histogram(
     assert pol.tiered_offload is offload
 
 
-@pytest.mark.parametrize("shards", [None, 1, 2, 6])
-def test_trellismx_markov_placement_matches_plan_and_manifest(shards):
+@pytest.mark.parametrize(
+    ("shards", "duo_layout"),
+    [(None, None), (1, None), (2, None), (6, None), (None, "local512"), (1, "local512")],
+)
+def test_trellismx_markov_placement_matches_plan_and_manifest(shards, duo_layout):
     base = RECIPE.checkpoints[1]
     sidecar = 151_200_000_000
     size = base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes + sidecar
@@ -297,6 +300,7 @@ def test_trellismx_markov_placement_matches_plan_and_manifest(shards):
     parameters = replace(
         RECIPE.parameters,
         tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True, offload_only=True),
+        trellismx_duo_layout=duo_layout,
     )
     gpu = planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 96 << 30, (12, 0))
     with core_snapshot.export_options(None, lcm_shards=shards):
@@ -309,17 +313,18 @@ def test_trellismx_markov_placement_matches_plan_and_manifest(shards):
         )
         manifest = rebuild_manifest.from_plan(ResolvedModel(RECIPE, checkpoint), plan)
 
-    parked = shards in (2, 6)
+    parked = shards in (2, 6) or duo_layout is not None
     assert policy.memory.markov_embed_host is parked
     assert config.policy.memory.markov_embed_host is parked
-    assert plan.weights_bytes == (
-        RECIPE.base_weights_bytes(checkpoint, 1, parameters.speculation)
-        - checkpoint.trellismx_sidecar_bytes - policy.memory.host_offload_bytes
-    )
+    if duo_layout is None:
+        assert plan.weights_bytes == (
+            RECIPE.base_weights_bytes(checkpoint, 1, parameters.speculation)
+            - checkpoint.trellismx_sidecar_bytes - policy.memory.host_offload_bytes
+        )
     values = {p["key"]: p["value"] for p in manifest["parameters"]}
     fingerprint = values.get("deepseek41.draft_weight_layout_fingerprint")
     if parked:
-        peer = RECIPE.parameters.resolve_policy(world_size=2, trellismx=True)
+        peer = parameters.resolve_policy(world_size=2, trellismx=True)
         assert fingerprint == {"string_value": peer.draft_weight_layout_fingerprint()}
     else:
         assert fingerprint is None

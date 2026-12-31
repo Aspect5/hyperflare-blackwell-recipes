@@ -217,7 +217,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - *TrellisMX on one GPU:* A TP1-only offload export keeps the DSpark Markov
     embedding on the GPU. The single-GPU sampler reads it directly without
     row staging. Budget 63.125 MiB of device memory for the BF16 table.
-    Export fresh weights when changing placement.
+    With `--trellismx-duo-layout`, the table stays in host memory instead,
+    because TP1 and TP2 share one draft weight layout. Export fresh weights
+    when changing placement.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
