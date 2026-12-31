@@ -802,7 +802,8 @@ def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path, w
     assert torch.equal(out_pf, ref_pf)
 
 
-def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_path):
+@pytest.mark.parametrize("weights", ["pair8k", "hyb_e4m3"])
+def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_path, weights, hyb_table, request):
     """Exercise real PreparedTieredRoutedExperts small-pool eviction, reload, and separate-BF16 TP1 sum."""
     import os
     from ignition.preparation.scratch import ScratchArena
@@ -820,7 +821,9 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
         tensors["w1_row_scales"] = (tensors["w1_row_scales"].float() * 0.65).half()
         tensors["w2_row_scales"] = (tensors["w2_row_scales"].float() * 1.45).half()
 
-    _sidecars(tmp_path, layers=1, tp=2, edit=scale_rank1)
+    if weights == "hyb_e4m3":
+        request.getfixturevalue("_hyb_runtime")
+    _sidecars(tmp_path, layers=1, tp=2, edit=scale_rank1, hyb_table=hyb_table if weights == "hyb_e4m3" else None)
     dev = torch.device("cuda:0")
     source_tp2 = _source(tmp_path, world=2, layers=1)
     res_r0 = trellismx_p8_attachment(
