@@ -1,0 +1,77 @@
+side,kernel,ms_a_round_outside_expert_step
+ours_three,ROUND,18.65
+ours_three,EXPERT STEP WITH ITS WAITS,10.46
+ours_three,ALL OTHER KERNELS,7.71
+ours_three,NOTHING OR WEIGHT READS ONLY,0.49
+ours_three,x_os8,1.101
+ours_three,b12xgemmbf16_gemv_kernelSmallNGemvKernel,1.001
+ours_three,b12xgemmblockscaled_mxfp8_tc_gemvMXFP8MultiRowTCGemvKernel,0.507
+ours_three,x_gemm_q,0.441
+ours_three,nf_complete,0.414
+ours_three,b12xmoe_sharedkernelssiluMoEDynamicKernelSilu,0.401
+ours_three,few_demand,0.385
+ours_three,mapped_extra_pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel,0.377
+ours_three,x_woas8,0.321
+ours_three,b12xnormmhc_fused_tf32_FusedFinalize,0.298
+ours_three,b12xnormmhc_fused_tf32_FusedPartial,0.287
+ours_three,_ZN10tiered_moe26score_horizons_dual_kernelIa13__nv_bfloat16Li8EEEvPKhPKlPKS1_,0.239
+ours_three,kwarp_b12xgemmblockscaled_nvfp4_tc_gemvNVFP4MultiRowTCGemvKernel,0.230
+ours_three,reg_direct_c1_fast_b12xattention_sharedmlamergeSparseMLASplitDecodeSinkMergeKe,0.131
+ours_three,x_gemm_a,0.117
+ours_three,b12xgemmwo_projection_tc_gemvGroupedWoaTCGemvKernel,0.092
+ours_three,b12xmoe_sharedp8bvt32kernels_decodeBvt32ReduceTopkKernel,0.091
+ours_three,b12xattentiondsa_indexerfused_indexerDSAFusedIndexerKernel,0.087
+ours_three,early_move,0.083
+ours_three,early_finish,0.082
+ours_three,_route_topk_triton_kernel,0.067
+ours_three,nf_tap,0.067
+ours_three,snapshot_append_b12xattention_sharedmlakv_cacheSnapshotAndCacheDsv41SwaKernel,0.066
+ours_three,reduce_norm_mxfp8_kernel,0.066
+ours_three,pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel,0.060
+ours_three,b12x_libdense_gemmkernelDenseGemmKernel,0.053
+ours_three,b12xmoe_sharedp8bvt32kernels_decodeBvt32PrepAMxfp8Kernel,0.050
+ours_three,_markov_step,0.047
+ours_three,b12xgemmbf16_gemv_tensor_coreTensorCoreGemvKernel,0.038
+ours_three,_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_addIN3c108B,0.035
+ours_three,b12x_libquantmxfp8_rows_MXFP8RowsQuantLaunch,0.032
+ours_three,one_pick,0.031
+ours_three,triton_poi_fused_add_18,0.030
+ours_three,_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_impl_nocastINS0_15CUDAF,0.027
+g12-8_off,ROUND,14.19
+g12-8_off,EXPERT STEP WITH ITS WAITS,8.72
+g12-8_off,ALL OTHER KERNELS,5.02
+g12-8_off,NOTHING OR WEIGHT READS ONLY,0.45
+g12-8_off,x_issue,0.445
+g12-8_off,x_gemv,0.356
+g12-8_off,b12xgemmblockscaled_mxfp8_tc_gemvMXFP8MultiRowTCGemvKernel,0.335
+g12-8_off,x_pwoas8,0.318
+g12-8_off,x_pos8,0.278
+g12-8_off,x_hcc,0.272
+g12-8_off,x_demandk,0.230
+g12-8_off,mapped_extra_pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel,0.227
+g12-8_off,x_h4,0.198
+g12-8_off,kwarp_b12xgemmblockscaled_nvfp4_tc_gemvNVFP4MultiRowTCGemvKernel,0.195
+g12-8_off,x_pgemm_q,0.172
+g12-8_off,x_mix,0.169
+g12-8_off,x_fcd,0.155
+g12-8_off,x_pgemm_a,0.114
+g12-8_off,b12xgemmbf16_gemv_tensor_coreTensorCoreGemvKernel,0.097
+g12-8_off,reg_direct_c1_fast_b12xattention_sharedmlamergeSparseMLASplitDecodeSinkMergeKe,0.089
+g12-8_off,x_hcs,0.088
+g12-8_off,x_pwoas4,0.088
+g12-8_off,x_os8,0.086
+g12-8_off,b12xgemmwo_projection_tc_gemvGroupedWoaTCGemvKernel,0.072
+g12-8_off,x_gemm_q,0.070
+g12-8_off,snapshot_append_b12xattention_sharedmlakv_cacheSnapshotAndCacheDsv41SwaKernel,0.067
+g12-8_off,_ZN10tiered_moe21issue_prefetch_kernelEPhPmPlPiS3_S3_S3_S3_S1_S3_S3_S1_S3_S3_S,0.058
+g12-8_off,_markov_step,0.055
+g12-8_off,x_hcb,0.054
+g12-8_off,b12xattentiondsa_indexerfused_indexerDSAFusedIndexerKernel,0.054
+g12-8_off,x_pss8,0.045
+g12-8_off,reduce_norm_mxfp8_kernel,0.039
+g12-8_off,_ZN10tiered_moe26embed_reshaper_feat_kernelEPKhPKlPK13__nv_bfloat16PKiS6_S6_PS,0.036
+g12-8_off,x_tp_split,0.034
+g12-8_off,x_embed,0.031
+g12-8_off,x_refill,0.030
+g12-8_off,pertok_b12xattention_sharedmlakernelUnifiedDecodeKernel,0.026
+g12-8_off,merge_expand_b12xattentiondsa_indexerhierarchical_fusedMultiQueryHierarchicalM,0.022
