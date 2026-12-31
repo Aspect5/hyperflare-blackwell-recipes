@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import (
+    concrete_data_ptr,
+    is_fake_or_meta_tensor,
+    unwrap_functional_tensor,
+)
 
 from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
 from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK, _ordered_key
@@ -215,6 +220,7 @@ def _fused_owner_topk_kernel(
     CONVERT_L2G: tl.constexpr,
     GROUP_RECS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    CUTOFF_LAST: tl.constexpr = False,
 ):
     """Single-launch bit-exact owner candidate prep + 4-pass 8-bit MSB radix top-K + optional L2G & BF16 encode.
 
@@ -322,7 +328,7 @@ def _fused_owner_topk_kernel(
     remaining = tl.full((), K, dtype=tl.int32)
     digit0, remaining, bin_count0 = _radix_select_bin(hist0, bins, remaining)
     prefix = digit0
-    resolved_shift = tl.where(bin_count0 == remaining, 24, -1).to(tl.int32)
+    resolved_shift = tl.where((bin_count0 == remaining) & ((not CUTOFF_LAST) | (remaining == 1)), 24, -1).to(tl.int32)
 
     for p in tl.static_range(1, 4):
         if resolved_shift < 0:
@@ -339,31 +345,47 @@ def _fused_owner_topk_kernel(
                 hist = hist + tl.histogram(digit, 256, mask=match)
             digit_p, remaining, bin_count_p = _radix_select_bin(hist, bins, remaining)
             prefix = (prefix << 8) | digit_p
-            resolved_shift = tl.where(bin_count_p == remaining, shift_digit, -1).to(tl.int32)
+            resolved_shift = tl.where((bin_count_p == remaining) & ((not CUTOFF_LAST) | (remaining == 1)), shift_digit, -1).to(tl.int32)
 
     early_done = resolved_shift >= 0
     shift_u32 = tl.where(early_done, resolved_shift, 0).to(tl.uint32)
     cutoff = prefix << shift_u32
     needed_ties = tl.where(early_done, tl.full((), K, dtype=tl.int32), remaining)
 
-    # Final pass: emit all accepted entries (> cutoff OR == cutoff within needed_ties) in ascending input order.
+    # Final pass: emit accepted entries (> cutoff OR == cutoff within needed_ties).
+    # When CUTOFF_LAST=True, place strictly greater keys in [0 .. K-remaining-1] and
+    # cutoff-bin keys in [K-remaining .. K-1] so tail eviction drops the minimum-scoring key.
     emitted = tl.zeros((), dtype=tl.int32)
     ties_seen = tl.zeros((), dtype=tl.int32)
+    n_gt_target = K - remaining
     for base in range(0, WIDTH, BLOCK_SIZE):
         col = base + offs
         in_bounds = col < WIDTH
         entry_live = _entry_live_mask(Counts, cnt_row_base, col, in_bounds, LOCAL_TOPK, HAS_COUNTS)
         id_c, bits_u32 = _load_candidate_id_and_bits(Indices, ScoreBits, row_in_base, col, entry_live, CONVERT_L2G)
         key = _ordered_key(bits_u32)
-        gt = in_bounds & (key > cutoff)
-        eq = in_bounds & (key == cutoff)
-        tie_rank = ties_seen + tl.cumsum(eq.to(tl.int32), 0)
-        accepted = gt | (eq & (tie_rank <= needed_ties))
-        dst_slot = emitted + tl.cumsum(accepted.to(tl.int32), 0) - 1
         out_id = _maybe_l2g(id_c, col, WORLD, LOCAL_TOPK, CONVERT_L2G, GROUP_RECS)
-        _emit_ids(Out, out_row_base, dst_slot, out_id, accepted & (dst_slot >= 0) & (dst_slot < K), ENCODE_BF16)
-        emitted = emitted + tl.sum(accepted.to(tl.int32), 0)
-        ties_seen = ties_seen + tl.sum(eq.to(tl.int32), 0)
+        if CUTOFF_LAST:
+            strict_gt = in_bounds & ((key >> shift_u32) > prefix)
+            in_bin = in_bounds & ((key >> shift_u32) == prefix)
+            gt_slot = emitted + tl.cumsum(strict_gt.to(tl.int32), 0) - 1
+            tie_rank = ties_seen + tl.cumsum(in_bin.to(tl.int32), 0)
+            eq_ok = in_bin & (tie_rank <= remaining)
+            eq_slot = n_gt_target + tie_rank - 1
+            dst_slot = tl.where(strict_gt, gt_slot, eq_slot)
+            accepted = strict_gt | eq_ok
+            _emit_ids(Out, out_row_base, dst_slot, out_id, accepted & (dst_slot >= 0) & (dst_slot < K), ENCODE_BF16)
+            emitted = emitted + tl.sum(strict_gt.to(tl.int32), 0)
+            ties_seen = ties_seen + tl.sum(in_bin.to(tl.int32), 0)
+        else:
+            gt = in_bounds & (key > cutoff)
+            eq = in_bounds & (key == cutoff)
+            tie_rank = ties_seen + tl.cumsum(eq.to(tl.int32), 0)
+            accepted = gt | (eq & (tie_rank <= needed_ties))
+            dst_slot = emitted + tl.cumsum(accepted.to(tl.int32), 0) - 1
+            _emit_ids(Out, out_row_base, dst_slot, out_id, accepted & (dst_slot >= 0) & (dst_slot < K), ENCODE_BF16)
+            emitted = emitted + tl.sum(accepted.to(tl.int32), 0)
+            ties_seen = ties_seen + tl.sum(eq.to(tl.int32), 0)
 
 
 def _ordered_key_cpu(bits_u64: torch.Tensor) -> torch.Tensor:
@@ -387,6 +409,7 @@ def _owner_topk_fused_cpu(
     topk: int,
     encode_bf16: bool,
     group_records: int = 0,
+    cutoff_last: bool = False,
 ) -> None:
     """Pure-PyTorch CPU implementation mirroring ``_fused_owner_topk_kernel`` bit-for-bit."""
     width = world * local_topk
@@ -463,20 +486,31 @@ def _owner_topk_fused_cpu(
             above = int((at_least[best_bin] - hist[best_bin]).item())
             remaining -= above
             prefix = (prefix << 8) | best_bin
-            if bin_count == remaining:
+            if bin_count == remaining and (not cutoff_last or remaining == 1):
                 resolved_shift = shift_digit
                 break
 
         early_done = resolved_shift >= 0
-        cutoff = prefix << (resolved_shift if early_done else 0)
-        needed_ties = int(topk) if early_done else remaining
-        gt = keys > cutoff
-        eq = keys == cutoff
-        tie_rank = torch.cumsum(eq.to(torch.int32), dim=0)
-        accepted = gt | (eq & (tie_rank <= needed_ties))
-        chosen = row_ids[accepted]
-        chosen = torch.where(chosen >= 0, chosen, -1)
-        selected_owner[local_row, : int(chosen.numel())] = chosen[:topk]
+        shift_i = resolved_shift if early_done else 0
+        if cutoff_last:
+            strict_gt = (keys >> shift_i) > prefix
+            in_bin = (keys >> shift_i) == prefix
+            tie_rank = torch.cumsum(in_bin.to(torch.int32), dim=0)
+            eq_ok = in_bin & (tie_rank <= remaining)
+            chosen_gt = torch.where(row_ids[strict_gt] >= 0, row_ids[strict_gt], -1)
+            chosen_eq = torch.where(row_ids[eq_ok] >= 0, row_ids[eq_ok], -1)
+            chosen = torch.cat((chosen_gt, chosen_eq), dim=0)
+            selected_owner[local_row, : int(chosen.numel())] = chosen[:topk]
+        else:
+            cutoff = prefix << shift_i
+            needed_ties = int(topk) if early_done else remaining
+            gt = keys > cutoff
+            eq = keys == cutoff
+            tie_rank = torch.cumsum(eq.to(torch.int32), dim=0)
+            accepted = gt | (eq & (tie_rank <= needed_ties))
+            chosen = row_ids[accepted]
+            chosen = torch.where(chosen >= 0, chosen, -1)
+            selected_owner[local_row, : int(chosen.numel())] = chosen[:topk]
 
     if encode_bf16:
         row_bytes = topk * 4
@@ -503,6 +537,7 @@ def owner_topk_fused(
     topk: int,
     encode_bf16: bool = True,
     group_records: int = 0,
+    cutoff_last: bool = False,
     *,
     compiled=None,
 ) -> None:
@@ -598,7 +633,8 @@ def owner_topk_fused(
                 *((("counts", counts),) if counts is not None else ()),
             )
             for label, tensor in check_tensors:
-                if _is_concrete_tensor(tensor) and (int(tensor.data_ptr()) % 16) != 0:
+                ptr = concrete_data_ptr(tensor)
+                if ptr is not None and (ptr % 16) != 0:
                     raise ValueError(
                         f"CUDA owner_topk_fused requires 16-byte-aligned {label} pointer"
                     )
@@ -607,7 +643,7 @@ def owner_topk_fused(
         block_size, num_warps = _fused_launch_config(width)
         grid = (rows_i,) if encode_bf16 else (owner_rows_i,)
         args = (indices, scores.view(torch.int32), counts_arg, active, rank, out)
-        if concrete and compiled is not None:
+        if concrete and unwrap_functional_tensor(indices) is indices and compiled is not None:
             compiled[(grid[0], 1, 1)](*args)
         else:
             torch.library.wrap_triton(_fused_owner_topk_kernel)[grid](
@@ -623,9 +659,10 @@ def owner_topk_fused(
                 CONVERT_L2G=convert_l2g,
                 GROUP_RECS=group_recs_const,
                 BLOCK_SIZE=block_size,
+                CUTOFF_LAST=bool(cutoff_last),
                 num_warps=num_warps,
             )
-    elif isinstance(indices, FakeTensor) or getattr(indices, "is_meta", False):
+    elif is_fake_or_meta_tensor(indices):
         return
     else:
         _owner_topk_fused_cpu(
@@ -642,6 +679,7 @@ def owner_topk_fused(
             topk=topk_i,
             encode_bf16=bool(encode_bf16),
             group_records=group_records_i,
+            cutoff_last=bool(cutoff_last),
         )
 
 
@@ -680,10 +718,12 @@ class PreparedOwnerTopK:
     reduced or requantized.
     """
 
+    _cutoff_last: bool = False
+
     def __init__(self, local_indices, local_scores, active, rank, output, *,
                  owner_runtime, reduction_runtime=None, session, coordinator, name, buffers,
                  dependencies=(), local_counts=None, fused: bool = False,
-                 allgather_runtime=None, group_records: int = 0):
+                 allgather_runtime=None, group_records: int = 0, cutoff_last: bool = False):
         rows, local_topk = local_indices.shape
         world = owner_runtime.world_size
         if (rows <= 0 or local_topk <= 0 or world <= 0
@@ -699,11 +739,13 @@ class PreparedOwnerTopK:
         if (local_counts is not None and (local_counts.shape != (rows,) or local_counts.dtype != torch.int32
                 or local_counts.device != local_indices.device or not local_counts.is_contiguous())):
             raise ValueError("owner selection requires contiguous int32 candidate counts per row")
-        if local_counts is not None and _is_concrete_tensor(local_counts):
-            start, end = local_counts.data_ptr(), local_counts.data_ptr() + local_counts.nbytes
-            if any(_is_concrete_tensor(tensor) and start < tensor.data_ptr() + tensor.nbytes and tensor.data_ptr() < end
-                   for tensor in (local_indices, local_scores, active, rank, output)):
-                raise ValueError("candidate count scratch must not overlap inputs or output")
+        local_counts_ptr = concrete_data_ptr(local_counts) if local_counts is not None else None
+        if local_counts_ptr is not None:
+            start, end = local_counts_ptr, local_counts_ptr + local_counts.nbytes
+            for tensor in (local_indices, local_scores, active, rank, output):
+                ptr = concrete_data_ptr(tensor)
+                if ptr is not None and start < ptr + tensor.nbytes and ptr < end:
+                    raise ValueError("candidate count scratch must not overlap inputs or output")
         owner_rows, width, topk = -(-rows // world), local_topk * world, output.shape[1]
         use_allgather = allgather_runtime is not None
         if use_allgather:
@@ -742,8 +784,12 @@ class PreparedOwnerTopK:
                         f"CUDA fused PreparedOwnerTopK requires 16-byte-aligned row strides "
                         f"(width={width}, topk={topk} must be multiples of 4)"
                     )
-                if _is_concrete_tensor(output) and (int(output.data_ptr()) % 16) != 0:
+                output_ptr = concrete_data_ptr(output)
+                if output_ptr is not None and (output_ptr % 16) != 0:
                     raise ValueError("CUDA fused PreparedOwnerTopK requires 16-byte-aligned output pointer")
+        self._cutoff_last = bool(cutoff_last)
+        if self._cutoff_last and not self.use_fused:
+            raise ValueError("cutoff_last=True requires fused=True")
         self._has_counts = local_counts is not None
         self._encode_bf16 = not use_allgather
         self._compiled_fused = None
@@ -843,6 +889,7 @@ class PreparedOwnerTopK:
             CONVERT_L2G=self.converts_l2g,
             GROUP_RECS=self.group_records if self.converts_l2g else 1,
             BLOCK_SIZE=block_size,
+            CUTOFF_LAST=self._cutoff_last,
             num_warps=num_warps,
         )
         init_handles = getattr(compiled, "_init_handles", None)
@@ -907,7 +954,11 @@ class PreparedOwnerTopK:
             l2g_recs = self.group_records if self.converts_l2g else 0
             # Never read self._compiled_fused during Dynamo/AOT tracing: a process-local
             # Triton CompiledKernel cannot be pickled or serialized into AOT guards.
-            compiled_fused = self._compiled_fused if _is_concrete_tensor(indices) else None
+            compiled_fused = (
+                self._compiled_fused
+                if (_is_concrete_tensor(indices) and unwrap_functional_tensor(indices) is indices)
+                else None
+            )
             if self.allgather is not None:
                 owner_out = (
                     self.selected_ids
@@ -928,6 +979,7 @@ class PreparedOwnerTopK:
                     topk=self.topk,
                     encode_bf16=False,
                     group_records=l2g_recs,
+                    cutoff_last=self._cutoff_last,
                     compiled=compiled_fused,
                 )
                 return self.allgather(owner_out, output=out_dst, dependencies=())
@@ -951,6 +1003,7 @@ class PreparedOwnerTopK:
                 topk=self.topk,
                 encode_bf16=True,
                 group_records=l2g_recs,
+                cutoff_last=self._cutoff_last,
                 compiled=compiled_fused,
             )
             return self.broadcast.reduce_and_decode(send, output=out_dst)

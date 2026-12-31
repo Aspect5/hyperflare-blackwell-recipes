@@ -12,8 +12,9 @@ one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+import contextlib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import itertools
 from math import prod
@@ -375,7 +376,26 @@ def _collective_reserve_sms(runtime) -> int:
                 f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
             )
         return blocks
+    if _island_row_shard(runtime):
+        blocks = getattr(getattr(runtime, "island_rs", None), "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            return 16
+        return min(blocks, 32)
     return 2
+
+
+_ISLAND_WS_RO_MIN_ROWS = 512
+
+
+def _island_row_shard_transport(
+    rows: int, *, concurrent: bool, transport: str | None
+) -> str | None:
+    """Default transport for island row-shard collectives (`ws_ro` at >= 512 rows)."""
+    if transport is not None:
+        return transport
+    if rows >= _ISLAND_WS_RO_MIN_ROWS:
+        return "ws_ro"
+    return "ce_local" if concurrent else None
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -1032,10 +1052,16 @@ def _runtime_in_capture_context(runtime) -> bool:
     return False
 
 
-def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
+def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None, gate=None) -> None:
     """Invoke an SM-P2P PCIe all-gather, entering refcounted capture() when recording outside one."""
     capture = getattr(runtime, "capture", None)
-    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
+    call_kwargs = {"out": out}
+    if plan is not None:
+        call_kwargs["plan"] = plan
+    if gate is not None:
+        if not _accepts_keyword(getattr(runtime, "all_gather_to_dst", None), "gate"):
+            raise ValueError("SM-P2P all-gather does not support gated gathers")
+        call_kwargs["gate"] = gate
     if (
         source.is_cuda
         and torch.cuda.is_current_stream_capturing()
@@ -1052,9 +1078,11 @@ def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, 
         runtime.all_gather_to_dst(source, **call_kwargs)
 
 
-def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor) -> None:
+def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor, *, gate=None) -> None:
     """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
-    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan)
+    if getattr(owner, "gated", False) and gate is None:
+        raise ValueError("gated SM-P2P all-gather requires a gate tensor")
+    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan, gate=gate)
 
 
 def _island_row_shard(runtime):
@@ -1246,7 +1274,8 @@ class PreparedReduceScatter:
     """
 
     def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
-                 has_addend=False, piece_slice: tuple[int, int] | None = None):
+                 has_addend=False, piece_slice: tuple[int, int] | None = None,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         if piece_slice is not None:
@@ -1318,7 +1347,10 @@ class PreparedReduceScatter:
                 raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             from b12x.comm import pcie
 
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = _island_row_shard_transport(
+                source.shape[0], concurrent=concurrent, transport=transport
+            )
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="reduce_scatter", out=output, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
@@ -1567,7 +1599,8 @@ class PreparedGatherShards:
     participating rank declares the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
@@ -1630,7 +1663,10 @@ class PreparedGatherShards:
             from b12x.comm import pcie
 
             out_view = output.view(runtime.world_size, *source.shape)
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = _island_row_shard_transport(
+                output.shape[0], concurrent=concurrent, transport=transport
+            )
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="all_gather", out=out_view, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
@@ -2352,7 +2388,7 @@ class PreparedAllReduceRMSNorm:
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual, weight=weight,
                 out=output, residual_out=residual, epsilon=eps, input_addend=input_addend, **group_arguments,
-                owners=(runtime, source, residual, weight, output, input_addend, self.group_weights, self.group_ids)),
+                owners=(runtime,)),
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -2415,7 +2451,7 @@ class PreparedAllReduceAdd:
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual,
                 weight=None, out=None, residual_out=residual, epsilon=0.0,
                 input_addend=input_addend, **arguments,
-                owners=(runtime, source, residual, input_addend, self.group_weights, self.group_ids)),
+                owners=(runtime,)),
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -2444,7 +2480,7 @@ def _gather_columns(source, output, handle, gate=None):
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
     if owner.sm_p2p:
-        _exec_sm_p2p_all_gather(owner, source, output)
+        _exec_sm_p2p_all_gather(owner, source, output, gate=gate)
         return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
     kwargs = {} if gate is None else {"gate": gate}
@@ -2761,7 +2797,7 @@ class PreparedAllGather:
             return
         self.sm_p2p = _sm_p2p_all_gather(runtime)
         if self.sm_p2p:
-            if has_gate:
+            if has_gate and not _accepts_keyword(getattr(runtime, "all_gather_to_dst", None), "gate"):
                 raise ValueError("SM-P2P all-gather does not support gated gathers")
             if (not runtime.should_all_gather(source)
                     or tuple(output.shape) != (runtime.world_size, *source.shape)
@@ -2769,12 +2805,26 @@ class PreparedAllGather:
                     or not output.is_contiguous()):
                 raise ValueError("SM-P2P all-gather requires contiguous aligned input within shard capacity "
                                  "and matching [world, *source] output")
+            self.gated = bool(has_gate)
+            call_q = {"inp": source, "out": output}
+            if self.gated:
+                call_q["has_gate"] = True
             self.plan = pcie.owner_plan(
-                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": output}),
+                pcie.owner_query_from_runtime(runtime, call=call_q),
                 runtime=runtime,
             )
+            one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
+            self._one_gate = one_gate
+            prep_kw = {"inp": source, "out": output} if one_gate is None else {"inp": source, "out": output, "gate": one_gate}
+
+            def _prepare_sm_p2p(state, kw=prep_kw, gate_owner=one_gate):
+                call = pcie.owner_prepared_call(state, **kw)
+                if gate_owner is not None and isinstance(call, PreparedCall) and gate_owner not in call.owners:
+                    return replace(call, owners=(*call.owners, gate_owner))
+                return call
+
             declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: pcie.owner_prepared_call(state, inp=source, out=output),
+                prepare_call=_prepare_sm_p2p,
                 collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
@@ -2863,13 +2913,15 @@ class PreparedAllGather:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
             output.copy_(source)
+        elif self.sm_p2p and self.gated and gate is None:
+            raise ValueError("gated SM-P2P all-gather requires a gate tensor")
         elif self.gated and gate is not None:
             _all_gather_gated(source, gate, output, [*self.dependencies, *dependencies], self.handle)
         else:
             _all_gather(source, output, [*self.dependencies, *dependencies], self.handle)
         return output
 
-    def run_eager(self, source, output=None):
+    def run_eager(self, source, output=None, *, gate=None):
         """Gather on the current stream from inside another eager operation."""
         if output is None:
             output = self.output
@@ -2878,8 +2930,10 @@ class PreparedAllGather:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
             output.copy_(source)
+        elif self.sm_p2p and self.gated and gate is None:
+            raise ValueError("gated SM-P2P all-gather requires a gate tensor")
         else:
-            _gather_columns(source, output, self.handle)
+            _gather_columns(source, output, self.handle, gate=gate if self.gated else None)
         return output
 
 
@@ -3228,3 +3282,333 @@ class AsyncOrderedCollective:
         source, output = pending
         stream_event_wait([output], [source, *extra], self.done_ev.handle)
         return output
+
+
+class CaptureCollectives:
+    """Combine multiple collective runtimes into one capture and warmup handle."""
+
+    def __init__(self, *collectives):
+        seen: set[int] = set()
+        items = []
+        for item in collectives:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                items.append(item)
+        self._items = tuple(items)
+        self._saved_spin_limits: list[tuple[object, list[tuple[object, object]]]] = []
+
+    @property
+    def spin_limit(self):
+        limits = [
+            limit
+            for item in self._items
+            if (limit := getattr(item, "spin_limit", None)) is not None
+        ]
+        return min(limits) if limits else None
+
+    @spin_limit.setter
+    def spin_limit(self, value) -> None:
+        if self._saved_spin_limits and value == self._saved_spin_limits[-1][0]:
+            _, saved = self._saved_spin_limits.pop()
+            for item, prev in saved:
+                item.spin_limit = prev
+            return
+        targets = [
+            (item, getattr(item, "spin_limit"))
+            for item in self._items
+            if hasattr(item, "spin_limit")
+        ]
+        if value is None:
+            self._saved_spin_limits.clear()
+        elif targets:
+            non_none = [limit for _, limit in targets if limit is not None]
+            prev_key = min(non_none) if non_none else None
+            self._saved_spin_limits.append((prev_key, targets))
+        for item, _ in targets:
+            item.spin_limit = value
+
+    @contextlib.contextmanager
+    def capture(self, stream=None):
+        with contextlib.ExitStack() as stack:
+            for item in self._items:
+                stack.enter_context(enter_runtime_capture(item, stream=stream))
+            yield
+
+
+def capture_collective_target(*collectives):
+    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
+    seen: set[int] = set()
+    unique = []
+    for item in collectives:
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            unique.append(item)
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+    return CaptureCollectives(*unique)
+
+
+def release_preparation_session_owners(
+    session, *, clear_tuning_owners: bool = True
+) -> None:
+    """Release tuning, example, and compiled-program owners before retiring scratch pools."""
+    if clear_tuning_owners:
+        clear_fn = getattr(session, "clear_tuning_owners", None)
+        if callable(clear_fn):
+            clear_fn()
+        else:
+            clear_private = getattr(session, "_clear_tuning_owners", None)
+            if callable(clear_private):
+                clear_private()
+    release_examples = getattr(session, "release_example_owners", None)
+    if callable(release_examples):
+        release_examples()
+    reclaim_programs = getattr(session, "reclaim_programs", None)
+    if callable(reclaim_programs):
+        reclaim_programs()
+
+
+_DYNAMIC_DCP_RECON_HANDLES = itertools.count(1)
+_DYNAMIC_DCP_RECON_OWNERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+@torch.library.custom_op("flare::dcp_kv_reconstruct_dynamic", mutates_args=("dst",))
+def _dcp_kv_reconstruct_dynamic_op(
+    cache: torch.Tensor,
+    page_table: torch.Tensor,
+    dst: torch.Tensor,
+    start_sp: torch.Tensor,
+    end_sp: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+    planar_index: bool = False,
+) -> None:
+    del dependencies
+    _DYNAMIC_DCP_RECON_OWNERS[handle]._execute(
+        cache,
+        page_table,
+        dst,
+        start_sp,
+        end_sp,
+        planar_index=bool(planar_index),
+    )
+
+
+@_dcp_kv_reconstruct_dynamic_op.register_fake
+def _dcp_kv_reconstruct_dynamic_fake(
+    cache,
+    page_table,
+    dst,
+    start_sp,
+    end_sp,
+    dependencies,
+    handle,
+    planar_index=False,
+) -> None:
+    return None
+
+
+class PreparedDynamicDcpReconstruct:
+    """Shared dynamic-``(start_sp, end_sp)`` SM-P2P DCP reconstruct op over ``PCIeDCPKVReconstruct``."""
+
+    def __init__(
+        self,
+        *,
+        max_superpages: int,
+        local_page_bytes: int,
+        group_bytes: int,
+        planar_index: bool = False,
+        runtime,
+        session=None,
+        device,
+        dst_shape: tuple[int, int] | None = None,
+        coordinator=None,
+        name: str | None = None,
+        examples: dict | None = None,
+        example_label: str | None = None,
+        require_session_on_cuda: bool = True,
+        is_pcie_reconstruct: bool | None = None,
+    ) -> None:
+        self.max_superpages = int(max_superpages)
+        self.local_page_bytes = int(local_page_bytes)
+        self.group_bytes = int(group_bytes)
+        self.planar_index = bool(planar_index)
+        self.runtime = runtime
+        self.device = torch.device(device)
+        self.dst_shape = tuple(dst_shape) if dst_shape is not None else None
+        self.example_label = example_label
+        self.plan = None
+        cap_fn = getattr(runtime, "capture", None)
+        self._accepts_stream = _capture_accepts_stream(cap_fn) if callable(cap_fn) else False
+        self.handle = next(_DYNAMIC_DCP_RECON_HANDLES)
+        _DYNAMIC_DCP_RECON_OWNERS[self.handle] = self
+
+        has_group = (
+            getattr(runtime, "group", None) or getattr(runtime, "exchange_group", None)
+        ) is not None
+        is_recon = _dcp_kv_reconstruct(runtime) if is_pcie_reconstruct is None else bool(is_pcie_reconstruct)
+        if require_session_on_cuda:
+            if is_recon:
+                if self.device.type == "cuda" and (
+                    session is None or not has_group or self.dst_shape is None
+                ):
+                    raise ValueError(
+                        "CUDA PreparedDCPKVReconstruct requires a PreparationSession, dst_shape, "
+                        "and an established process group on the runtime"
+                    )
+                if session is not None and has_group and self.dst_shape is not None:
+                    self.declare(
+                        session=session,
+                        coordinator=coordinator,
+                        examples=examples,
+                        name=name,
+                    )
+        else:
+            if session is not None:
+                self.declare(
+                    session=session,
+                    coordinator=coordinator,
+                    examples=examples,
+                    name=name,
+                )
+            elif callable(getattr(runtime, "prepare_kernel", None)):
+                runtime.prepare_kernel(bounds_i64=False, planar_index=self.planar_index)
+
+    def declare(
+        self,
+        *,
+        session,
+        coordinator,
+        examples: dict | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Declare this reconstruct geometry to ``session`` via ``b12x.comm.pcie`` owner plans."""
+        if self.plan is not None:
+            return
+        from b12x.comm import pcie
+        from ignition.preparation.examples import declaration_tensor
+
+        if self.dst_shape is None:
+            world_size = int(getattr(self.runtime, "world_size", 1))
+            dst_shape = (self.max_superpages * world_size, self.local_page_bytes)
+        else:
+            dst_shape = self.dst_shape
+
+        ex_map = examples if examples is not None else {}
+        if self.example_label is not None:
+            cache_key = f"dcp_kv_recon.cache.{self.example_label}"
+            dst_key = f"dcp_kv_recon.dst.{self.example_label}"
+        else:
+            cache_key = f"dcp_kv_recon.cache.{self.local_page_bytes}.{int(self.planar_index)}"
+            dst_key = (
+                f"dcp_kv_recon.dst.{dst_shape[0]}x{dst_shape[1]}.{int(self.planar_index)}"
+            )
+
+        pt = declaration_tensor(
+            ex_map,
+            "dcp_kv_recon.page_table",
+            (1, self.max_superpages),
+            torch.int32,
+            self.device,
+        )
+        start_sp = declaration_tensor(
+            ex_map, "dcp_kv_recon.start_sp", (1,), torch.int32, self.device
+        )
+        end_sp = declaration_tensor(
+            ex_map, "dcp_kv_recon.end_sp", (1,), torch.int32, self.device
+        )
+        cache = declaration_tensor(
+            ex_map, cache_key, (1, self.local_page_bytes), torch.uint8, self.device
+        )
+        dst = declaration_tensor(ex_map, dst_key, dst_shape, torch.uint8, self.device)
+        call = dict(
+            cache=cache,
+            page_table=pt,
+            dst=dst,
+            start_sp=start_sp,
+            end_sp=end_sp,
+            max_superpages=self.max_superpages,
+            local_page_bytes=self.local_page_bytes,
+            group_bytes=self.group_bytes,
+            planar_index=self.planar_index,
+        )
+        query = pcie.owner_query_from_runtime(
+            self.runtime, surface="DcpKvReconstruct.reconstruct", call=call
+        )
+        self.plan = pcie.owner_plan(query, runtime=self.runtime)
+        if session is not None:
+            req_name = name or f"dcp_kv_reconstruct.planar_{int(self.planar_index)}"
+            declare(
+                session,
+                (
+                    self.plan.request(
+                        name=req_name,
+                        prepare_call=lambda state, c=call: pcie.owner_prepared_call(state, **c),
+                        collective=pcie.owner_collective(self.runtime, key=req_name),
+                    ),
+                ),
+                coordinator=coordinator,
+            )
+
+    def _execute(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        planar_index: bool = False,
+    ) -> None:
+        capture = getattr(self.runtime, "capture", None)
+        recon_kwargs: dict[str, object] = dict(
+            max_superpages=self.max_superpages,
+            local_page_bytes=self.local_page_bytes,
+            group_bytes=self.group_bytes,
+            planar_index=bool(planar_index or self.planar_index),
+        )
+        if self.plan is not None:
+            recon_kwargs["plan"] = self.plan
+        if (
+            cache.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and callable(capture)
+            and not _runtime_in_capture_context(self.runtime)
+        ):
+            with enter_runtime_capture(
+                self.runtime,
+                stream=torch.cuda.current_stream(cache.device),
+                accepts_stream=self._accepts_stream,
+            ):
+                self.runtime.reconstruct(
+                    cache, page_table, dst, start_sp, end_sp, **recon_kwargs
+                )
+        else:
+            self.runtime.reconstruct(
+                cache, page_table, dst, start_sp, end_sp, **recon_kwargs
+            )
+
+    def __call__(
+        self,
+        cache: torch.Tensor,
+        page_table: torch.Tensor,
+        dst: torch.Tensor,
+        start_sp: torch.Tensor,
+        end_sp: torch.Tensor,
+        *,
+        dependencies: tuple[torch.Tensor, ...] = (),
+        planar_index: bool | None = None,
+    ) -> torch.Tensor:
+        _dcp_kv_reconstruct_dynamic_op(
+            cache,
+            page_table,
+            dst,
+            start_sp,
+            end_sp,
+            [*dependencies, cache, page_table, start_sp, end_sp],
+            self.handle,
+            self.planar_index if planar_index is None else bool(planar_index),
+        )
+        return dst

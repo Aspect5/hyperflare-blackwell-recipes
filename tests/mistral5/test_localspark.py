@@ -2550,6 +2550,7 @@ def test_speculative_width1_round_skips_decode_lane_lookup_when_batch_exceeds_de
                 min_verify_tokens=1,
                 max_draft_tokens=7,
                 stream_overlap=False,
+                max_conv_batch=4,
                 mtp_local_window=None,
             )
             # Production __init__: batch=4 > max(decode_caps)=2 must succeed without calling decode_lane(4)!
@@ -2872,15 +2873,16 @@ def test_select_gkv_splits_sm_aware_bounds_and_monotonicity_cpu(monkeypatch: pyt
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=44))) == 44
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=0))) is None
     assert _resolve_gkv_active_sms(cpu, SimpleNamespace(device_identity=SimpleNamespace(sm_count=True))) is None
-    from b12x._lib.utils import device as b12x_device
-    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda _dev: 40)
+    from hyperflare_recipes.recipes.mistral5 import localspark as localspark_mod
+
+    monkeypatch.setattr(localspark_mod, "get_active_sm_count", lambda _dev: 40)
     assert _resolve_gkv_active_sms(torch.device("cuda", 0), None) == 40
 
 
 def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify PreparedMistral5GlobalKVTap uses active SM count for splits with FP32 parity and zero-alloc CUDAGraph replay."""
-    from b12x._lib.utils import device as b12x_device
     from b12x.attention.qsa import write_fp8_block128_kv
+    from hyperflare_recipes.recipes.mistral5 import localspark as localspark_mod
     from b12x.preparation import PreparationSession
 
     device = _require_cuda()
@@ -2913,7 +2915,7 @@ def test_global_kv_tap_sm_aware_splits_parity_and_cudagraph_cuda(monkeypatch: py
     )
 
     # Simulate a 40-SM RTX Spark / Green Context partition; rows=16 must choose splits=4 (4*16=64 >= 40).
-    monkeypatch.setattr(b12x_device, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(localspark_mod, "get_active_sm_count", lambda _dev: 40)
     session = PreparationSession(device=device, autotune=False)
     graph = torch.cuda.CUDAGraph()
     try:
