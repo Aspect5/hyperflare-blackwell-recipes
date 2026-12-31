@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import dsa_indexer
+from b12x.attention.dsa_indexer.fp8_prefill_fused import supports_fp8_prefill_fused
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
     CompileJob,
@@ -25,8 +26,9 @@ from b12x.preparation import (
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import PreparedSparseIndexer, supports_fp8_request_ids
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
@@ -42,19 +44,30 @@ from .config import DSAConfig, Mistral5Config
 from .dcp import (
     SLICE_ROWS,
     ContextParallel,
+    PreparedMistral5DCPRecon,
     compute_merge_gate,
     merge_owned_topk,
     pack_scores,
     prepare_compute_merge_gate,
     prepare_merge_owned_topk,
     prepare_pack_scores,
+    supports_dcp_prefill_recon,
 )
 from .pool import PAGE_TOKENS, SparseMQACacheView
 from .weights import DSAIndexerWeights, SparseMQAWeights
+from .wide_residual import (
+    MXFP8Activation,
+    _quantize_store_mxfp8_row,
+    _store_padded_mxfp8_row,
+    allocate_mxfp8_activation,
+    weight_supports_fused_mxfp8,
+)
 
 DCP_COMM_STREAM_PURPOSE = "mistral5-dcp-comm"
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
+_MIN_GROUPED_DECODE_REQUESTS = 16
+_MIN_GROUPED_DECODE_CONTEXT = 32768
 
 
 @dataclass(frozen=True)
@@ -175,6 +188,129 @@ def _layer_norm_kernel(
     b = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     y = (centered * inv_std * w + b).to(tl.bfloat16)
     tl.store(out_ptr + row * out_row_stride + cols, y, mask=mask)
+
+
+def ln_mxfp8_num_warps(block_size: int) -> int:
+    return min(max(block_size // 256, 4), 16)
+
+
+wq_b_weight_supports_fused_mxfp8 = weight_supports_fused_mxfp8
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def layer_norm_mxfp8_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    q_ptr,
+    scale_rows_ptr,
+    scale_mma_ptr,
+    num_tokens,
+    x_row_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    """Fused FP32 LayerNorm + block-32 MXFP8 quantization in b12x dense MMA layout."""
+    row = tl.program_id(0).to(tl.int64)
+    num_groups: tl.constexpr = BLOCK // 32
+    if row >= num_tokens:
+        _store_padded_mxfp8_row(scale_mma_ptr, row, K_TILES, num_groups)
+        return
+    groups = tl.arange(0, num_groups)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    mask = offs < DIM
+    x = tl.load(x_ptr + row * x_row_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(tl.sum(x, axis=1), axis=0) / DIM
+    centered = tl.where(mask, x - mean, 0.0)
+    var = tl.sum(tl.sum(centered * centered, axis=1), axis=0) / DIM
+    inv_std = tl.rsqrt(var + EPS)
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Round after LayerNorm to BF16 before MXFP8 quantization to match reference precision.
+    y = (centered * inv_std * w + b).to(tl.bfloat16).to(tl.float32)
+    _quantize_store_mxfp8_row(
+        y,
+        q_ptr,
+        scale_rows_ptr,
+        scale_mma_ptr,
+        row,
+        groups,
+        offs,
+        DIM,
+        K_TILES,
+    )
+
+
+def _layer_norm_mxfp8_args(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+) -> tuple:
+    return (
+        source,
+        weight,
+        bias,
+        q_mx.values,
+        q_mx.scale_rows,
+        q_mx.scale_mma,
+        tokens,
+        int(source.stride(0)),
+    )
+
+
+def prepare_layer_norm_mxfp8(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+    *,
+    eps: float,
+    dim_block: int | None = None,
+) -> tuple[object, tuple[int, int, int], dict[str, object]]:
+    """Compile ``layer_norm_mxfp8_kernel`` and return ``(compiled, grid, options)``."""
+    hidden = int(source.shape[1])
+    block = triton.next_power_of_2(hidden) if dim_block is None else dim_block
+    padded_rows = ((tokens + 127) // 128) * 128
+    grid = (padded_rows, 1, 1)
+    options: dict[str, object] = dict(
+        DIM=hidden,
+        EPS=eps,
+        BLOCK=block,
+        K_TILES=hidden // 128,
+        num_warps=ln_mxfp8_num_warps(block),
+    )
+    compiled = prepare_triton(
+        layer_norm_mxfp8_kernel,
+        _layer_norm_mxfp8_args(source, weight, bias, q_mx, tokens),
+        grid,
+        **options,
+    ).compiled
+    return compiled, grid, options
+
+
+def launch_layer_norm_mxfp8(
+    compiled,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    q_mx: MXFP8Activation,
+    tokens: int,
+    grid: tuple[int, int, int],
+    options: dict[str, object],
+) -> None:
+    """Launch a prepared ``layer_norm_mxfp8_kernel`` onto ``q_mx``."""
+    launch_triton(
+        layer_norm_mxfp8_kernel,
+        compiled,
+        _layer_norm_mxfp8_args(source, weight, bias, q_mx, tokens),
+        grid,
+        **options,
+    )
 
 
 @triton.jit
@@ -304,6 +440,8 @@ class SparseMQAMetadata:
     cache_lengths: torch.Tensor
     active_width: torch.Tensor | None = None
     local_positions: torch.Tensor | None = None
+    recon_start_sp: torch.Tensor | None = None
+    recon_end_sp: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -317,6 +455,7 @@ class SparseMQAMetadata:
         token_page_table: torch.Tensor | None = None,
         use_active_width: bool = False,
         use_local_positions: bool = False,
+        use_recon_bounds: bool = False,
     ) -> SparseMQAMetadata:
         """Allocate fixed-address metadata buffers for ``tokens`` query rows."""
         if any(type(v) is not int or v <= 0 for v in (tokens, max_seqs, max_pages_per_seq)):
@@ -355,6 +494,12 @@ class SparseMQAMetadata:
             local_positions=(
                 torch.full((tokens,), -1, dtype=torch.int64, device=device) if use_local_positions else None
             ),
+            recon_start_sp=(
+                torch.zeros((1,), dtype=torch.int32, device=device) if use_recon_bounds else None
+            ),
+            recon_end_sp=(
+                torch.zeros((1,), dtype=torch.int32, device=device) if use_recon_bounds else None
+            ),
         )
 
     @property
@@ -374,13 +519,17 @@ class SparseMQAMetadata:
             self.active_width.zero_()
         if self.local_positions is not None:
             self.local_positions.fill_(-1)
+        if self.recon_start_sp is not None:
+            self.recon_start_sp.zero_()
+        if self.recon_end_sp is not None:
+            self.recon_end_sp.zero_()
 
 
 @dataclass(frozen=True)
 class DSAIndexerScratch:
     """Caller-owned scratch buffers for one ``PreparedDSAIndexer`` invocation."""
 
-    q_normed: torch.Tensor
+    q_normed: torch.Tensor | None
     q_raw: torch.Tensor
     kw_raw: torch.Tensor
     q_fp8: torch.Tensor
@@ -390,6 +539,7 @@ class DSAIndexerScratch:
     packed_scores: torch.Tensor | None = None
     gathered_scores: torch.Tensor | None = None
     merge_gate: torch.Tensor | None = None
+    q_mx: MXFP8Activation | None = None
 
     @classmethod
     def allocate(
@@ -402,9 +552,14 @@ class DSAIndexerScratch:
         buffers=None,
         context_world: int = 1,
         dedicated_selected_positions: bool = False,
+        include_mxfp8_q: bool = False,
+        include_bf16_q: bool = True,
+        q_mx: MXFP8Activation | None = None,
     ) -> DSAIndexerScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DSAIndexerScratch tokens must be a positive integer")
+        if not include_bf16_q and not include_mxfp8_q:
+            raise ValueError("DSAIndexerScratch requires at least one of include_bf16_q or include_mxfp8_q")
 
         def make(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             if buffers is None:
@@ -431,8 +586,17 @@ class DSAIndexerScratch:
         else:
             selected_scores = packed_scores = gathered_scores = merge_gate = None
 
+        if include_mxfp8_q and hidden % 128 == 0:
+            resolved_q_mx = (
+                q_mx
+                if q_mx is not None and q_mx.values.shape == (tokens, hidden)
+                else allocate_mxfp8_activation(tokens, hidden, device, allocator=make)
+            )
+        else:
+            resolved_q_mx = None
+        need_bf16 = include_bf16_q or resolved_q_mx is None
         return cls(
-            q_normed=make((tokens, hidden), torch.bfloat16),
+            q_normed=make((tokens, hidden), torch.bfloat16) if need_bf16 else None,
             q_raw=make((tokens, dsa.n_heads * dsa.head_dim), torch.bfloat16),
             kw_raw=make((tokens, dsa.head_dim + dsa.n_heads), torch.bfloat16),
             q_fp8=make((tokens, dsa.n_heads, dsa.head_dim), torch.float8_e4m3fn),
@@ -442,13 +606,14 @@ class DSAIndexerScratch:
             packed_scores=packed_scores,
             gathered_scores=gathered_scores,
             merge_gate=merge_gate,
+            q_mx=resolved_q_mx,
         )
 
     def rows(self, tokens: int) -> DSAIndexerScratch:
-        if type(tokens) is not int or not 0 < tokens <= self.q_normed.shape[0]:
+        if type(tokens) is not int or not 0 < tokens <= self.q_raw.shape[0]:
             raise ValueError("DSAIndexerScratch rows exceed allocated capacity")
         return DSAIndexerScratch(
-            q_normed=self.q_normed[:tokens],
+            q_normed=None if self.q_normed is None else self.q_normed[:tokens],
             q_raw=self.q_raw[:tokens],
             kw_raw=self.kw_raw[:tokens],
             q_fp8=self.q_fp8[:tokens],
@@ -466,6 +631,7 @@ class DSAIndexerScratch:
                 else self.gathered_scores[:, : min(tokens, int(self.gathered_scores.shape[1]))]
             ),
             merge_gate=self.merge_gate,
+            q_mx=None if self.q_mx is None else self.q_mx.rows(tokens),
         )
 
 
@@ -488,6 +654,8 @@ class PreparedDSAIndexer:
         activation_mode: str = "auto",
         context: ContextParallel | None = None,
         supertile_k: int = 0,
+        write_index_k_cache: torch.Tensor | None = None,
+        select_page_table: torch.Tensor | None = None,
     ) -> None:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"PreparedDSAIndexer mode must be 'prefill' or 'decode', got {mode!r}")
@@ -509,6 +677,11 @@ class PreparedDSAIndexer:
         self.weights_scale = float(dsa.weights_scale)
         self.norm_eps = float(dsa.norm_eps)
         self.index_k_cache = index_k_cache
+        self.write_index_k_cache = index_k_cache if write_index_k_cache is None else write_index_k_cache
+        self._has_custom_select_page_table = select_page_table is not None
+        self.select_page_table = (
+            metadata.token_page_table if select_page_table is None else select_page_table
+        )
         self.metadata = metadata
         self.scratch = scratch
         self.context = context
@@ -521,24 +694,91 @@ class PreparedDSAIndexer:
         ):
             record_numeric_tensor(tensor)
 
-        if isinstance(weights.wq_b, torch.Tensor):
-            self.proj_q = UnquantizedProjection(
-                scratch.q_normed,
-                weights.wq_b,
-                scratch.q_raw,
+        self._fuse_q_mxfp8 = (
+            workspace is not None
+            and self.tokens > 0
+            and weight_supports_fused_mxfp8(weights.wq_b, self.device, self.hidden)
+            and uses_quantized_dense_activation(
+                self.tokens,
+                activation_mode=activation_mode,
                 session=session,
-                name=f"{name}.wq_b",
+                device=self.device,
             )
-        else:
-            self.proj_q = QuantizedProjection(
-                scratch.q_normed,
+        )
+        self._q_mx: MXFP8Activation | None = None
+        self._ln_block = triton.next_power_of_2(self.hidden)
+        if self._fuse_q_mxfp8:
+            if (
+                scratch.q_mx is not None
+                and scratch.q_mx.values.shape == (self.tokens, self.hidden)
+                and scratch.q_mx.values.device == self.device
+            ):
+                self._q_mx = scratch.q_mx
+            else:
+                self._q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, self.device)
+            self.proj_q: UnquantizedProjection | QuantizedProjection = QuantizedProjection(
+                source,
                 weights.wq_b,
                 scratch.q_raw,
                 session=session,
                 name=f"{name}.wq_b",
                 workspace=workspace,
-                activation_mode=activation_mode,
+                activation_mode="quantized",
+                encoded=self._q_mx.as_mxfp8_rows(),
             )
+            self._ln_compiled, self._ln_grid, self._ln_options = prepare_layer_norm_mxfp8(
+                source,
+                weights.q_input_norm_weight,
+                weights.q_input_norm_bias,
+                self._q_mx,
+                self.tokens,
+                eps=self.norm_eps,
+                dim_block=self._ln_block,
+            )
+        else:
+            if scratch.q_normed is None:
+                raise ValueError(
+                    "PreparedDSAIndexer requires BF16 scratch.q_normed when fused MXFP8 LayerNorm is inactive"
+                )
+            if isinstance(weights.wq_b, torch.Tensor):
+                self.proj_q = UnquantizedProjection(
+                    scratch.q_normed,
+                    weights.wq_b,
+                    scratch.q_raw,
+                    session=session,
+                    name=f"{name}.wq_b",
+                )
+            else:
+                self.proj_q = QuantizedProjection(
+                    scratch.q_normed,
+                    weights.wq_b,
+                    scratch.q_raw,
+                    session=session,
+                    name=f"{name}.wq_b",
+                    workspace=workspace,
+                    activation_mode=activation_mode,
+                )
+            self._ln_grid = (self.tokens, 1, 1)
+            self._ln_options = dict(
+                x_row_stride=int(source.stride(0)),
+                out_row_stride=int(scratch.q_normed.stride(0)),
+                DIM=self.hidden,
+                EPS=self.norm_eps,
+                BLOCK=self._ln_block,
+                num_warps=4 if self._ln_block <= 4096 else 8,
+            )
+            self._ln_compiled = prepare_triton(
+                _layer_norm_kernel,
+                (
+                    source,
+                    weights.q_input_norm_weight,
+                    weights.q_input_norm_bias,
+                    scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            ).compiled
+
         self.proj_kw = UnquantizedProjection(
             source,
             weights.wk_weights_proj,
@@ -546,29 +786,6 @@ class PreparedDSAIndexer:
             session=session,
             name=f"{name}.wk_weights_proj",
         )
-
-        # Warm up LayerNorm, query/weight quantization, and index-K write kernels.
-        self._ln_block = triton.next_power_of_2(self.hidden)
-        self._ln_grid = (self.tokens, 1, 1)
-        self._ln_options = dict(
-            x_row_stride=int(source.stride(0)),
-            out_row_stride=int(scratch.q_normed.stride(0)),
-            DIM=self.hidden,
-            EPS=self.norm_eps,
-            BLOCK=self._ln_block,
-            num_warps=4 if self._ln_block <= 4096 else 8,
-        )
-        self._ln_compiled = prepare_triton(
-            _layer_norm_kernel,
-            (
-                source,
-                weights.q_input_norm_weight,
-                weights.q_input_norm_bias,
-                scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        ).compiled
 
         self._qw_grid = (self.tokens, self.n_heads, 1)
         self._qw_options = dict(
@@ -595,7 +812,7 @@ class PreparedDSAIndexer:
         self._kw_grid = (self.tokens, 1, 1)
         self._kw_options = dict(
             k_row_stride=int(scratch.kw_raw.stride(0)),
-            cache_page_stride=int(index_k_cache.stride(0)),
+            cache_page_stride=int(self.write_index_k_cache.stride(0)),
             EPS=self.norm_eps,
             AMAX_FLOOR=_DSA_AMAX_FLOOR,
             HEAD_DIM=self.head_dim,
@@ -609,25 +826,44 @@ class PreparedDSAIndexer:
                 weights.k_norm_weight,
                 weights.k_norm_bias,
                 metadata.slots,
-                index_k_cache,
-                int(index_k_cache.shape[0] * PAGE_TOKENS),
+                self.write_index_k_cache,
+                int(self.write_index_k_cache.shape[0] * PAGE_TOKENS),
             ),
             self._kw_grid,
             **self._kw_options,
         ).compiled
 
         indexer_mode = "prefill" if (mode == "prefill" and metadata.shared_page_table) else "decode"
-        max_kv_tokens = int(metadata.token_page_table.shape[1]) * PAGE_TOKENS
+        max_kv_tokens = int(self.select_page_table.shape[1]) * PAGE_TOKENS
         effective_supertile_k = (
             min(int(supertile_k), max_kv_tokens) if (indexer_mode == "prefill" and int(supertile_k) > 0) else 0
         )
+        dsa_route = "auto"
+        if (
+            indexer_mode == "prefill"
+            and context is None
+            and self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) in ((12, 0), (12, 1))
+            and self.tokens >= 2048
+            and max_kv_tokens >= 8192
+            and supports_fp8_prefill_fused(
+                num_heads=self.n_heads,
+                head_dim=self.head_dim,
+                page_size=PAGE_TOKENS,
+                topk=dsa.topk,
+                shared_page_table=True,
+                k_cache_row_stride=int(index_k_cache.stride(0)),
+            )
+        ):
+            dsa_route = "prefill_fused"
         caps = dsa_indexer.Caps(
             device=self.device,
             num_q_heads=self.n_heads,
             max_q_rows=self.tokens,
-            max_page_table_width=int(metadata.token_page_table.shape[1]),
+            max_page_table_width=int(self.select_page_table.shape[1]),
             topk=dsa.topk,
             mode=indexer_mode,
+            route=dsa_route,
             page_size=PAGE_TOKENS,
             supertile_k=effective_supertile_k,
             cache_format="fp8",
@@ -640,11 +876,39 @@ class PreparedDSAIndexer:
         ):
             raise ValueError(f"{name}: DCP indexer requires DSAIndexerScratch allocated with context_world > 1")
 
+        # Use request-indexed page tables with request_ids on large-batch,
+        # long-context multi-query decode plans (mode == "decode",
+        # max_seqs >= _MIN_GROUPED_DECODE_REQUESTS, tokens > max_seqs, and
+        # max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT) so b12x selects the
+        # grouped planar-FP8 decode route under route="auto". Because b12x pins
+        # paged_grouped whenever request_ids is supplied rather than racing it
+        # against paged_tiled or paged_fused, smaller batches (B <= 8),
+        # single-query decode (tokens <= max_seqs), short-context plans
+        # (max_kv_tokens < 32768), and non-shared prefill plans
+        # (--packed-prefill and --mixed-prefill) stay on token_page_table.
+        request_slots = int(metadata.page_table.shape[0])
+        self._use_grouped_request_ids = (
+            mode == "decode"
+            and not self._has_custom_select_page_table
+            and not metadata.shared_page_table
+            and request_slots >= _MIN_GROUPED_DECODE_REQUESTS
+            and request_slots < self.tokens
+            and max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT
+            and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])
+            and supports_fp8_request_ids(
+                caps,
+                query=scratch.q_fp8,
+                cache=index_k_cache,
+                shared_page_table=metadata.shared_page_table,
+            )
+        )
         self.selection = PreparedSparseIndexer(
             scratch.q_fp8,
             scratch.query_weights,
             index_k_cache,
-            metadata.token_page_table,
+            self.select_page_table
+            if self._has_custom_select_page_table
+            else (metadata.page_table if self._use_grouped_request_ids else metadata.token_page_table),
             metadata.cache_lengths,
             metadata.active_width,
             scratch.selected_positions,
@@ -653,6 +917,7 @@ class PreparedDSAIndexer:
             name=f"{name}.select",
             workspace=workspace,
             scores=None if context is None else scratch.selected_scores,
+            request_ids=metadata.request_ids if self._use_grouped_request_ids else None,
         )
 
         self.dcp_gathers: tuple[tuple[int, int, int, PreparedAllGather], ...] = ()
@@ -663,6 +928,7 @@ class PreparedDSAIndexer:
         self._pack_options = None
         self._merge_compiled = None
         self._merge_options = None
+        self._rank_major_candidates = False
         if context is not None:
             assert scratch.selected_scores is not None
             assert scratch.packed_scores is not None
@@ -670,15 +936,20 @@ class PreparedDSAIndexer:
             assert scratch.merge_gate is not None
             world = context.shards.world
             topk = dsa.topk
+            self._rank_major_candidates = bool(getattr(context, "candidates_rank_major", False))
             gathers = []
             for idx_slice, (start, end) in enumerate(context.slices(self.tokens)):
                 slot = idx_slice & 1
                 count = end - start
-                packed_bf16 = scratch.packed_scores[slot, :count].view(torch.bfloat16).view(count, 2 * topk)
-                gathered_bf16 = scratch.gathered_scores[slot, :count].view(torch.bfloat16).view(count, 2 * topk * world)
+                if self._rank_major_candidates:
+                    packed_in = scratch.packed_scores[slot, :count]
+                    gathered_out = scratch.gathered_scores[slot, :count].reshape(world, count, topk)
+                else:
+                    packed_in = scratch.packed_scores[slot, :count].view(torch.bfloat16).view(count, 2 * topk)
+                    gathered_out = scratch.gathered_scores[slot, :count].view(torch.bfloat16).view(count, 2 * topk * world)
                 gather = PreparedAllGather(
-                    packed_bf16,
-                    gathered_bf16,
+                    packed_in,
+                    gathered_out,
                     runtime=context.candidates,
                     session=session,
                     coordinator=context.coordinator,
@@ -703,8 +974,13 @@ class PreparedDSAIndexer:
                 scratch.packed_scores[0, :first_end],
                 gate=gate_tensor,
             )
+            first_gathered = (
+                scratch.gathered_scores[0, :first_end].reshape(world, first_end, topk)
+                if self._rank_major_candidates
+                else scratch.gathered_scores[0, :first_end]
+            )
             self._merge_compiled, self._merge_options = prepare_merge_owned_topk(
-                scratch.gathered_scores[0, :first_end],
+                first_gathered,
                 scratch.selected_positions[:first_end],
                 metadata.cache_lengths[:first_end],
                 scratch.selected_positions[:first_end],
@@ -723,27 +999,63 @@ class PreparedDSAIndexer:
             for _, _, _, gather in self.dcp_gathers:
                 gather.functional(session=session)
             self.scratch = None
+            self._q_mx = None
         return self
+
+    def _launch_fused_q_ln(self, source: torch.Tensor, q_mx: MXFP8Activation) -> None:
+        launch_layer_norm_mxfp8(
+            self._ln_compiled,
+            source,
+            self.weights.q_input_norm_weight,
+            self.weights.q_input_norm_bias,
+            q_mx,
+            self.tokens,
+            self._ln_grid,
+            self._ln_options,
+        )
 
     def __call__(
         self,
         source: torch.Tensor,
         *,
         metadata: SparseMQAMetadata | None = None,
+        pre_select_fn=None,
     ) -> torch.Tensor:
         meta = self.metadata if metadata is None else metadata
-        if self._functional_mode:
-            q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
-            launch_triton(
-                _layer_norm_kernel,
-                self._ln_compiled,
-                (source, self.weights.q_input_norm_weight, self.weights.q_input_norm_bias, q_normed),
-                self._ln_grid,
-                **self._ln_options,
+        if int(meta.positions.shape[0]) != self.tokens:
+            raise ValueError(
+                f"PreparedDSAIndexer metadata.positions has {int(meta.positions.shape[0])} rows, "
+                f"expected {self.tokens}"
             )
-            q_raw = self.proj_q(q_normed)
+        if self._use_grouped_request_ids and (
+            meta.shared_page_table
+            or tuple(meta.page_table.shape) != tuple(self.metadata.page_table.shape)
+            or tuple(meta.request_ids.shape) != (self.tokens,)
+        ):
+            raise ValueError(
+                "Grouped PreparedDSAIndexer metadata override requires an unshared page_table "
+                f"of shape {tuple(self.metadata.page_table.shape)} and request_ids of shape "
+                f"{(self.tokens,)}, got shared_page_table={meta.shared_page_table}, "
+                f"page_table={tuple(meta.page_table.shape)}, and "
+                f"request_ids={tuple(meta.request_ids.shape)}"
+            )
+        if self._functional_mode:
+            if self._fuse_q_mxfp8:
+                q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, source.device)
+                self._launch_fused_q_ln(source, q_mx)
+                q_raw = self.proj_q(source, encoded_bases=q_mx.bases, prequantized=True)
+            else:
+                q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
+                launch_triton(
+                    _layer_norm_kernel,
+                    self._ln_compiled,
+                    (source, self.weights.q_input_norm_weight, self.weights.q_input_norm_bias, q_normed),
+                    self._ln_grid,
+                    **self._ln_options,
+                )
+                q_raw = self.proj_q(q_normed)
             kw_raw = self.proj_kw(source)
-            total_slots = int(self.index_k_cache.shape[0] * PAGE_TOKENS)
+            total_slots = int(self.write_index_k_cache.shape[0] * PAGE_TOKENS)
             launch_triton(
                 _norm_and_write_dsa_index_keys_kernel,
                 self._kw_compiled,
@@ -752,7 +1064,7 @@ class PreparedDSAIndexer:
                     self.weights.k_norm_weight,
                     self.weights.k_norm_bias,
                     meta.slots,
-                    self.index_k_cache,
+                    self.write_index_k_cache,
                     total_slots,
                 ),
                 self._kw_grid,
@@ -769,12 +1081,20 @@ class PreparedDSAIndexer:
                 self._qw_grid,
                 **self._qw_options,
             )
+            if pre_select_fn is not None:
+                pre_select_fn()
+            sel_pt = (
+                self.select_page_table
+                if self._has_custom_select_page_table
+                else (meta.page_table if self._use_grouped_request_ids else meta.token_page_table)
+            )
             selected_res = self.selection(
                 q_fp8,
                 query_weights,
-                meta.token_page_table,
+                sel_pt,
                 meta.cache_lengths,
                 meta.active_width,
+                request_ids=meta.request_ids if self._use_grouped_request_ids else None,
             )
             if self.context is None:
                 return selected_res
@@ -800,11 +1120,14 @@ class PreparedDSAIndexer:
                     compiled=self._pack_compiled,
                     options=self._pack_options,
                 )
-                gathered_bf16 = gather(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
-                gathered_f32 = gathered_bf16.view(torch.float32).view(count, world * topk)
+                if self._rank_major_candidates:
+                    gathered_f32 = gather(packed, gate=gate)
+                else:
+                    gathered_bf16 = gather(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                    gathered_f32 = gathered_bf16.view(torch.float32).view(count, world * topk)
                 merge_owned_topk(
                     gathered_f32,
-                    local_selected[start:end],
+                    merged[start:end],
                     meta.cache_lengths[start:end],
                     merged[start:end],
                     self.context.shards,
@@ -814,13 +1137,14 @@ class PreparedDSAIndexer:
                 )
             return merged
 
-        self.run_local_scores(source, metadata=meta)
+        self.run_local_scores(source, metadata=meta, pre_select_fn=pre_select_fn)
         assert self.scratch is not None
         if self.context is None:
             return self.scratch.selected_positions
         assert self.scratch.selected_scores is not None
         assert self.scratch.packed_scores is not None
         assert self.scratch.gathered_scores is not None
+        world = self.context.shards.world
         topk = self.dsa.topk
         gate = self.scratch.merge_gate if self._dcp_use_gate else None
         if gate is not None:
@@ -839,9 +1163,14 @@ class PreparedDSAIndexer:
                 compiled=self._pack_compiled,
                 options=self._pack_options,
             )
-            gather(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+            if self._rank_major_candidates:
+                gather(packed, gate=gate)
+                gathered_in = self.scratch.gathered_scores[slot, :count].reshape(world, count, topk)
+            else:
+                gather(packed.view(torch.bfloat16).view(count, 2 * topk), gate=gate)
+                gathered_in = self.scratch.gathered_scores[slot, :count]
             merge_owned_topk(
-                self.scratch.gathered_scores[slot, :count],
+                gathered_in,
                 self.scratch.selected_positions[start:end],
                 meta.cache_lengths[start:end],
                 self.scratch.selected_positions[start:end],
@@ -857,25 +1186,37 @@ class PreparedDSAIndexer:
         source: torch.Tensor,
         *,
         metadata: SparseMQAMetadata | None = None,
+        pre_select_fn=None,
     ) -> None:
         """Run bound local DSA indexer scoring and top-k without cross-rank DCP exchange."""
         meta = self.metadata if metadata is None else metadata
+        if int(meta.positions.shape[0]) != self.tokens:
+            raise ValueError(
+                f"PreparedDSAIndexer metadata.positions has {int(meta.positions.shape[0])} rows, "
+                f"expected {self.tokens}"
+            )
         assert self.scratch is not None
-        launch_triton(
-            _layer_norm_kernel,
-            self._ln_compiled,
-            (
-                source,
-                self.weights.q_input_norm_weight,
-                self.weights.q_input_norm_bias,
-                self.scratch.q_normed,
-            ),
-            self._ln_grid,
-            **self._ln_options,
-        )
-        self.proj_q(self.scratch.q_normed)
+        if self._fuse_q_mxfp8:
+            assert self._q_mx is not None
+            self._launch_fused_q_ln(source, self._q_mx)
+            self.proj_q(source, encoded_bases=self._q_mx.bases, prequantized=True)
+        else:
+            assert self.scratch.q_normed is not None
+            launch_triton(
+                _layer_norm_kernel,
+                self._ln_compiled,
+                (
+                    source,
+                    self.weights.q_input_norm_weight,
+                    self.weights.q_input_norm_bias,
+                    self.scratch.q_normed,
+                ),
+                self._ln_grid,
+                **self._ln_options,
+            )
+            self.proj_q(self.scratch.q_normed)
         self.proj_kw(source)
-        total_slots = int(self.index_k_cache.shape[0] * PAGE_TOKENS)
+        total_slots = int(self.write_index_k_cache.shape[0] * PAGE_TOKENS)
         launch_triton(
             _norm_and_write_dsa_index_keys_kernel,
             self._kw_compiled,
@@ -884,7 +1225,7 @@ class PreparedDSAIndexer:
                 self.weights.k_norm_weight,
                 self.weights.k_norm_bias,
                 meta.slots,
-                self.index_k_cache,
+                self.write_index_k_cache,
                 total_slots,
             ),
             self._kw_grid,
@@ -902,6 +1243,8 @@ class PreparedDSAIndexer:
             self._qw_grid,
             **self._qw_options,
         )
+        if pre_select_fn is not None:
+            pre_select_fn()
         self.selection()
 
 
@@ -935,8 +1278,12 @@ class SparseMQAScratch:
         buffers=None,
         output: torch.Tensor | None = None,
         context_parallel: bool = False,
+        dcp_world: int | None = None,
         remote: bool = False,
         dedicated_selected_positions: bool = False,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
+        indexer_q_mx: MXFP8Activation | None = None,
     ) -> SparseMQAScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("SparseMQAScratch token capacity must be a positive integer")
@@ -946,7 +1293,12 @@ class SparseMQAScratch:
         local_q_heads = config.n_heads // world_size
         q_size = local_q_heads * config.head_dim
         kv_size = config.n_kv_heads * config.head_dim
-        dcp_world = world_size if (context_parallel and world_size > 1) else 1
+        eff_dcp_world = (
+            int(dcp_world)
+            if dcp_world is not None
+            else (world_size if (context_parallel and world_size > 1) else 1)
+        )
+        dcp_q_heads = local_q_heads * eff_dcp_world
 
         def make(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             if buffers is None:
@@ -962,23 +1314,26 @@ class SparseMQAScratch:
                 dsa_cfg,
                 device,
                 buffers=buffers,
-                context_world=dcp_world,
+                context_world=eff_dcp_world,
                 dedicated_selected_positions=dedicated_selected_positions,
+                include_mxfp8_q=include_mxfp8_indexer_q,
+                include_bf16_q=include_bf16_indexer_q,
+                q_mx=indexer_q_mx,
             )
             if has_indexer
             else None
         )
-        if dcp_world > 1:
+        if eff_dcp_world > 1:
             slice_rows = min(tokens, SLICE_ROWS)
             n_buf = 2 if tokens > SLICE_ROWS else 1
             query_slice = make((n_buf, slice_rows, local_q_heads, config.head_dim), torch.bfloat16)
-            gathered_query = make((n_buf, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
-            partial_attn_out = make((n_buf, slice_rows, config.n_heads, config.head_dim), torch.bfloat16)
-            partial_lse = make((n_buf, slice_rows, config.n_heads), torch.float32)
+            gathered_query = make((n_buf, slice_rows, dcp_q_heads, config.head_dim), torch.bfloat16)
+            partial_attn_out = make((n_buf, slice_rows, dcp_q_heads, config.head_dim), torch.bfloat16)
+            partial_lse = make((n_buf, slice_rows, dcp_q_heads), torch.float32)
             if remote:
-                width = pack_width(dcp_world, config.n_heads, config.head_dim)
+                width = pack_width(eff_dcp_world, dcp_q_heads, config.head_dim)
                 exchange_send = make((slice_rows, width), torch.bfloat16)
-                exchange_received = make((slice_rows, dcp_world * width), torch.bfloat16)
+                exchange_received = make((slice_rows, eff_dcp_world * width), torch.bfloat16)
             else:
                 exchange_send = exchange_received = None
         else:
@@ -1087,8 +1442,36 @@ class PreparedSparseMQA:
         self.cache = cache
         self.metadata = metadata
         self.scratch = scratch
-        self.context = context
+        self.use_dcp_recon = supports_dcp_prefill_recon(
+            context,
+            fp8_kv_cache=bool(cache.fp8_kv_cache),
+            mode=mode,
+            shared_page_table=bool(metadata.shared_page_table),
+            has_indexer=weights.indexer is not None,
+        )
+        self.context = None if self.use_dcp_recon else context
+        self._dcp_recon_context = context if self.use_dcp_recon else None
+        self.dcp_recon: PreparedMistral5DCPRecon | None = None
+        self._recon_identity_pt: torch.Tensor | None = None
         self.last_selected_positions: torch.Tensor | None = None
+
+        if self.use_dcp_recon:
+            assert context is not None and context.recon_buffer is not None and context.identity_page_table is not None
+            assert cache.key_scales is not None and cache.value_scales is not None and cache.index_k_cache is not None
+            self.dcp_recon = PreparedMistral5DCPRecon(
+                c_key=cache.key_cache,
+                c_val=cache.value_cache,
+                c_ks=cache.key_scales,
+                c_vs=cache.value_scales,
+                c_idx=cache.index_k_cache,
+                page_table=metadata.page_table,
+                recon_buffer=context.recon_buffer,
+                runtime=context.recon,
+                session=session,
+                coordinator=context.coordinator,
+                name=f"{name}.dcp_recon",
+            )
+            self._recon_identity_pt = context.identity_page_table
 
         if isinstance(weights.qkv_proj, torch.Tensor):
             if encoded is not None:
@@ -1115,20 +1498,31 @@ class PreparedSparseMQA:
         if weights.indexer is not None:
             if cache.index_k_cache is None or scratch.indexer is None:
                 raise ValueError(f"{name}: DSA indexer requires index_k_cache and DSAIndexerScratch")
+            if self.use_dcp_recon:
+                assert context is not None and context.recon_buffer is not None and self._recon_identity_pt is not None
+                idx_read_cache = context.recon_buffer.index_k_cache
+                idx_write_cache = cache.index_k_cache
+                idx_select_pt = self._recon_identity_pt[:1].expand(self.tokens, -1)
+            else:
+                idx_read_cache = cache.index_k_cache
+                idx_write_cache = None
+                idx_select_pt = None
             self.indexer: PreparedDSAIndexer | None = PreparedDSAIndexer(
                 weights.indexer,
                 self.dsa,
                 source,
                 scratch.indexer,
-                cache.index_k_cache,
+                idx_read_cache,
                 metadata,
                 mode=mode,
                 session=session,
                 name=f"{name}.indexer",
                 workspace=workspace,
                 activation_mode=activation_mode,
-                context=context,
+                context=self.context,
                 supertile_k=indexer_supertile_k,
+                write_index_k_cache=idx_write_cache,
+                select_page_table=idx_select_pt,
             )
             decl_selected = scratch.indexer.selected_positions
         else:
@@ -1192,23 +1586,36 @@ class PreparedSparseMQA:
         self.dcp_slices: tuple[tuple[int, int, int, PreparedAllGather, PreparedSelectedAttention, PreparedLseReduceScatter], ...] = ()
         self._dcp_pipeline_tasks: tuple[tuple[side_streams.Task, side_streams.Task], ...] = ()
         self._dcp_pipelined = False
-        if context is None:
+        if self.context is None:
+            if self.use_dcp_recon:
+                assert self._dcp_recon_context is not None and self._dcp_recon_context.recon_buffer is not None
+                assert self._recon_identity_pt is not None
+                rbuf = self._dcp_recon_context.recon_buffer
+                attn_k, attn_v = rbuf.key_cache, rbuf.value_cache
+                attn_ks, attn_vs = rbuf.key_scales, rbuf.value_scales
+                attn_pt = self._recon_identity_pt
+            else:
+                attn_k, attn_v = cache.key_cache, cache.value_cache
+                attn_ks, attn_vs = cache.key_scales, cache.value_scales
+                attn_pt = metadata.page_table
             self.attention = PreparedSelectedAttention(
                 scratch.query,
-                cache.key_cache,
-                cache.value_cache,
-                metadata.page_table,
+                attn_k,
+                attn_v,
+                attn_pt,
                 metadata.request_ids,
                 metadata.positions,
                 decl_selected,
                 scratch.attn_out,
-                key_scales=cache.key_scales,
-                value_scales=cache.value_scales,
+                key_scales=attn_ks,
+                value_scales=attn_vs,
                 session=session,
                 workspace=workspace,
                 name=f"{name}.selected_gqa",
             )
         else:
+            assert self.context is not None
+            context = self.context
             if (
                 scratch.query_slice is None
                 or scratch.gathered_query is None
@@ -1280,16 +1687,20 @@ class PreparedSparseMQA:
             ):
                 tasks = []
                 use_gate = self.indexer._dcp_use_gate
+                rank_major = self.indexer._rank_major_candidates
                 topk = self.config.dsa.topk
                 for idx_slice, (start, end, slot, gather_q, _attn, combine) in enumerate(self.dcp_slices):
                     count = end - start
                     _, _, _, gather_cand = self.indexer.dcp_gathers[idx_slice]
 
-                    def _make_comm_in(gc=gather_cand, gq=gather_q, cnt=count, tk=topk, gated=use_gate):
+                    def _make_comm_in(gc=gather_cand, gq=gather_q, cnt=count, tk=topk, gated=use_gate, rm=rank_major):
                         def _run(inputs, _outputs):
                             packed_scores_s, q_local_s = inputs[0], inputs[1]
                             gate_s = inputs[2] if gated else None
-                            gc(packed_scores_s.view(torch.bfloat16).view(cnt, 2 * tk), gate=gate_s)
+                            if rm:
+                                gc(packed_scores_s, gate=gate_s)
+                            else:
+                                gc(packed_scores_s.view(torch.bfloat16).view(cnt, 2 * tk), gate=gate_s)
                             gq(q_local_s.view(cnt, -1))
                         return _run
 
@@ -1352,6 +1763,7 @@ class PreparedSparseMQA:
             mode == "prefill"
             and self.indexer is not None
             and self.context is None
+            and not self.use_dcp_recon
             and self.tokens >= 256
             and self.device.type == "cuda"
         ):
@@ -1379,6 +1791,8 @@ class PreparedSparseMQA:
         """Yield ``(plan, runtime)`` for every collective launched by this mixer."""
         if self.all_reduce is not None and not self.all_reduce.single:
             yield (self.all_reduce.plan, self.all_reduce.runtime)
+        if self.dcp_recon is not None and self.dcp_recon.plan is not None:
+            yield (self.dcp_recon.plan, self.dcp_recon.runtime)
         if self.indexer is not None:
             for _, _, _, gather in self.indexer.dcp_gathers:
                 if not gather.single:
@@ -1438,6 +1852,34 @@ class PreparedSparseMQA:
                 **self._bf16_kv_options,
             )
 
+    def _run_dcp_recon(self, meta: SparseMQAMetadata) -> None:
+        assert self.dcp_recon is not None
+        assert self.cache.key_scales is not None and self.cache.value_scales is not None and self.cache.index_k_cache is not None
+        start_sp = meta.recon_start_sp
+        end_sp = meta.recon_end_sp
+        if start_sp is None or end_sp is None:
+            dev = meta.positions.device
+            has_live = (meta.positions >= 0).any()
+            max_pos = meta.positions.clamp_min(0).to(torch.int64).amax()
+            end_sp = torch.where(
+                has_live,
+                (torch.div(max_pos, self.dcp_recon.page_tokens, rounding_mode="trunc") + 1).clamp(
+                    0, self.dcp_recon.max_superpages
+                ),
+                torch.zeros((), dtype=torch.int64, device=dev),
+            ).to(torch.int32).view(1)
+            start_sp = self.dcp_recon._zero_sp
+        self.dcp_recon(
+            self.cache.key_cache,
+            self.cache.value_cache,
+            self.cache.key_scales,
+            self.cache.value_scales,
+            self.cache.index_k_cache,
+            meta.page_table,
+            start_sp,
+            end_sp,
+        )
+
     def __call__(
         self,
         source: torch.Tensor,
@@ -1452,27 +1894,31 @@ class PreparedSparseMQA:
 
         if self._functional_mode:
             self._write_kv(qkv, meta.slots)
+            pre_sel = (lambda: self._run_dcp_recon(meta)) if self.dcp_recon is not None else None
             selected = (
                 selected_positions
                 if selected_positions is not None
-                else self.indexer(source, metadata=meta)
+                else self.indexer(source, metadata=meta, pre_select_fn=pre_sel)
             )
+            if selected_positions is not None and self.dcp_recon is not None:
+                self._run_dcp_recon(meta)
             self.last_selected_positions = selected
             query = qkv[:, : self.q_size].contiguous().view(self.tokens, self.local_q_heads, self.head_dim)
             if self.context is None:
                 assert self.attention is not None
-                attn_out = self.attention(query, meta.page_table, meta.request_ids, meta.positions, selected)
+                attn_pt = self._recon_identity_pt if self.use_dcp_recon else meta.page_table
+                attn_out = self.attention(query, attn_pt, meta.request_ids, meta.positions, selected)
             else:
                 local_pos = (
                     meta.local_positions
                     if meta.local_positions is not None
                     else meta.cache_lengths.to(torch.int64) - 1
                 )
-                total_heads = self.config.n_heads
+                dcp_q_heads = self.local_q_heads * self.context.shards.world
                 parts = []
                 for start, end, _slot, gather_q, attn, combine in self.dcp_slices:
                     count = end - start
-                    q_gathered = gather_q(query[start:end].view(count, -1)).view(count, total_heads, self.head_dim)
+                    q_gathered = gather_q(query[start:end].view(count, -1)).view(count, dcp_q_heads, self.head_dim)
                     partial_out, partial_lse = attn(
                         q_gathered, meta.page_table, meta.request_ids[start:end], local_pos[start:end], selected[start:end]
                     )
@@ -1481,7 +1927,32 @@ class PreparedSparseMQA:
             local = self.proj_out(attn_out.view(self.tokens, self.q_size))
             return local if self.all_reduce is None else self.all_reduce(local)
 
-        assert self.scratch is not None
+        local = self.run_local(
+            source,
+            encoded_bases=encoded_bases,
+            metadata=metadata,
+            selected_positions=selected_positions,
+            _qkv=qkv,
+        )
+        return self.run_all_reduce(local)
+
+    def run_local(
+        self,
+        source: torch.Tensor,
+        *,
+        encoded_bases=None,
+        metadata: SparseMQAMetadata | None = None,
+        selected_positions: torch.Tensor | None = None,
+        _qkv: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run bound Sparse MQA through local ``proj_out`` without running TP all-reduce."""
+        assert not self._functional_mode and self.scratch is not None
+        meta = self.metadata if metadata is None else metadata
+        if _qkv is None:
+            qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
+            qkv = self.proj_qkv(source, **qkv_kwargs)
+        else:
+            qkv = _qkv
         q_strided = qkv[:, : self.q_size].view(self.tokens, self.local_q_heads, self.head_dim)
 
         if self._dcp_pipelined and selected_positions is None:
@@ -1549,8 +2020,13 @@ class PreparedSparseMQA:
                 out_args = [gathered_s_i, gathered_q_i]
                 self._dcp_pipeline_tasks[i][0].join(anchor_in, in_args, out_args)
 
+                merge_in_i = (
+                    gathered_s_i.reshape(self.context.shards.world, cnt_i, self.config.dsa.topk)
+                    if self.indexer._rank_major_candidates
+                    else gathered_s_i
+                )
                 merge_owned_topk(
-                    gathered_s_i,
+                    merge_in_i,
                     selected[start_i:end_i],
                     meta.cache_lengths[start_i:end_i],
                     selected[start_i:end_i],
@@ -1598,8 +2074,7 @@ class PreparedSparseMQA:
                     [self.scratch.attn_out[p_start:p_end]],
                 )
 
-            local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
-            return local if self.all_reduce is None else self.all_reduce(local)
+            return self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
 
         if selected_positions is None:
             if self.indexer is None:
@@ -1612,11 +2087,14 @@ class PreparedSparseMQA:
                 self._kv_task.join(selected, kv_inputs, kv_outputs)
             else:
                 self._write_kv(qkv, meta.slots)
-                selected = self.indexer(source, metadata=meta)
+                pre_sel = (lambda: self._run_dcp_recon(meta)) if self.dcp_recon is not None else None
+                selected = self.indexer(source, metadata=meta, pre_select_fn=pre_sel)
                 if self.context is None:
                     self.scratch.query.copy_(q_strided)
         else:
             self._write_kv(qkv, meta.slots)
+            if self.dcp_recon is not None:
+                self._run_dcp_recon(meta)
             selected = selected_positions
             if selected is not self._decl_selected:
                 self._decl_selected.copy_(selected)
@@ -1639,7 +2117,10 @@ class PreparedSparseMQA:
                 gather_q(q_loc.view(count, -1))
                 attn()
                 combine(self.scratch.partial_attn_out[slot, :count], self.scratch.partial_lse[slot, :count])
-        local = self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
+        return self.proj_out(self.scratch.attn_out.view(self.tokens, self.q_size))
+
+    def run_all_reduce(self, local: torch.Tensor) -> torch.Tensor:
+        """Run TP all-reduce on local Sparse MQA output (no-op when TP=1)."""
         return local if self.all_reduce is None else self.all_reduce(local)
 
 
@@ -1651,4 +2132,9 @@ __all__ = [
     "PreparedSparseMQA",
     "SparseMQAMetadata",
     "SparseMQAScratch",
+    "launch_layer_norm_mxfp8",
+    "layer_norm_mxfp8_kernel",
+    "ln_mxfp8_num_warps",
+    "prepare_layer_norm_mxfp8",
+    "wq_b_weight_supports_fused_mxfp8",
 ]

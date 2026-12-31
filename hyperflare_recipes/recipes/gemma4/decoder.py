@@ -298,7 +298,9 @@ def staged_image_sliding_spans(
 
 class PreparedDecoder:
     sample: bool = True
+    defer_sliding: bool = False
     mode: str = "prefill"
+    audio = None
 
     def __init__(
         self,
@@ -318,9 +320,16 @@ class PreparedDecoder:
         scoring=None,
         sample: bool = True,
         vision=None,
+        audio=None,
+        defer_sliding: bool | None = None,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
+        self.defer_sliding = mode == "verify" if defer_sliding is None else bool(defer_sliding)
+        if self.defer_sliding and mode not in ("verify", "extend"):
+            raise ValueError("deferred circular sliding KV commits require verify or extend mode")
+        if mode == "verify" and not self.defer_sliding:
+            raise ValueError("verify mode requires deferred circular sliding KV commits")
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
@@ -329,6 +338,7 @@ class PreparedDecoder:
         self.mode = mode
         self.auxiliary = None
         self.vision = vision if mode == "prefill" else None
+        self.audio = audio if mode == "prefill" else None
         config = weights.config
         self.config = config
         self.eps = config.rms_norm_eps
@@ -471,18 +481,21 @@ class PreparedDecoder:
                 m.token_ids, m.positions, m.starts, m.query_start_loc,
                 self.image_attention_token, self.config.sliding_window,
             )
+        audio = self.audio
+        if audio is not None:
+            audio.inject(m, hidden)
 
         ple_inputs = None
         if self.ple_embedding is not None:
             ple_ids = m.token_ids
-            if vision is not None:
-                # Image rows project the injected features but use the pad token for PLE identity.
-                pad_token_id = self.config.text.get("pad_token_id")
-                ple_ids = torch.where(
-                    ple_ids == vision.image_token,
-                    0 if pad_token_id is None else pad_token_id,
-                    ple_ids,
-                )
+            if vision is not None or audio is not None:
+                # Image and audio rows project injected features and use pad_token_id for PLE identity.
+                raw_pad = self.config.text.get("pad_token_id")
+                pad_token_id = 0 if raw_pad is None else raw_pad
+                if vision is not None:
+                    ple_ids = torch.where(ple_ids == vision.image_token, pad_token_id, ple_ids)
+                if audio is not None:
+                    ple_ids = torch.where(ple_ids == audio.audio_token_id, pad_token_id, ple_ids)
             valid_ple = (ple_ids >= 0) & (ple_ids < self.config.ple_vocabulary)
             ple_ids = torch.where(valid_ple, ple_ids, 0)
             ple_tok = (self.ple_embedding(token_ids=ple_ids, num_rows=m.live_counts[:1]) * self.ple_embed_scale).view(
@@ -495,7 +508,7 @@ class PreparedDecoder:
             ple_inputs = (ple_proj + ple_tok) * self.ple_combine_scale
 
         sliding_donor = []
-        deferred_sliding = [] if self.mode == "verify" else None
+        deferred_sliding = [] if self.defer_sliding else None
         for index, layer in enumerate(self.layers):
             cos, sin = (sliding_cos, sliding_sin) if layer.is_sliding else (full_cos, full_sin)
             ple_layer = None if ple_inputs is None else ple_inputs[:, index, :]

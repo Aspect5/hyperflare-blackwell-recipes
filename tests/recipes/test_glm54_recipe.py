@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -129,6 +129,32 @@ def test_glm54_registration_aliases_and_lazy_import():
             " from hyperflare_recipes.recipes.glm54.recipe import RECIPE;"
             " assert RECIPE.name == 'glm54';"
             " assert not {'torch', 'transformers', 'flare_heliopause', 'huggingface_hub', 'pynvml'} & set(sys.modules)",
+        ],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_glm54_dcp_validation_stays_torch_free():
+    """Validating --dcp topology admission must not import torch or triton."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys;"
+            " from types import SimpleNamespace;"
+            " from ignition.parameters import ParameterContext;"
+            " from hyperflare_recipes.recipes.glm54.recipe import Glm54Parameters;"
+            " ctx = ParameterContext("
+            "   world_size=4,"
+            "   gpus=(SimpleNamespace(capability=(12, 0)),) * 4,"
+            "   explicit_flags=frozenset({'--dcp'}),"
+            " );"
+            " Glm54Parameters(dcp=True).validate(ctx);"
+            " assert not {'torch', 'triton'} & set(sys.modules), sorted({'torch', 'triton'} & set(sys.modules))",
         ],
         cwd=ROOT,
         check=False,
@@ -940,3 +966,970 @@ def test_glm54_multimodal_contract_and_frontend():
         assert frontend_cfg["video"]["min_pixels"] == 16 * 2 * 28 * 28
         assert frontend_cfg["video"]["max_pixels"] == 240_000 * 2 * 28 * 28
         assert frontend_cfg["video"]["framing"] == proto.TIMESTAMPED_BRACKETED_VIDEO_FRAMING
+
+
+@dataclass(frozen=True)
+class _LegacyDsaIndexerCaps:
+    device: object
+    num_q_heads: int
+    max_q_rows: int
+    max_page_table_width: int
+    topk: int
+    page_size: int
+    output_index_space: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class _RouteDsaIndexerCaps(_LegacyDsaIndexerCaps):
+    route: str = "auto"
+
+
+def test_glm54_indexer_detects_32h_prefill_fused_support(monkeypatch) -> None:
+    from b12x.attention import dsa_indexer
+
+    from hyperflare_recipes.recipes.glm54.indexer import _supports_32h_prefill_fused
+
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
+    mod_name = "b12x.attention.dsa_indexer.fp8_prefill_fused"
+    # Missing optional submodule fails closed to False.
+    monkeypatch.setitem(sys.modules, mod_name, None)
+    assert _supports_32h_prefill_fused() is False
+
+    # Present submodule without supports_fp8_prefill_fused attribute fails closed to False.
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace())
+    assert _supports_32h_prefill_fused() is False
+
+    # Present predicate returning True/False forwards the exact 32-head GLM-5.4 contract.
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _probe_true(**kwargs):
+        seen_kwargs.append(kwargs)
+        return True
+
+    def _probe_false(**kwargs):
+        seen_kwargs.append(kwargs)
+        return False
+
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_true))
+    assert _supports_32h_prefill_fused() is True
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_false))
+    assert _supports_32h_prefill_fused() is False
+
+    expected = {
+        "num_heads": 32,
+        "head_dim": 128,
+        "page_size": 64,
+        "topk": 2048,
+        "shared_page_table": True,
+    }
+    assert seen_kwargs == [expected, expected]
+
+    # Legacy b12x Caps lacking a `route` field fails closed to False even if the submodule predicate returns True.
+    monkeypatch.setitem(sys.modules, mod_name, SimpleNamespace(supports_fp8_prefill_fused=_probe_true))
+    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyDsaIndexerCaps)
+    assert _supports_32h_prefill_fused() is False
+
+
+def test_glm54_indexer_selector_construction_fused_vs_fallback(monkeypatch) -> None:
+    from b12x.attention import dsa_indexer
+
+    from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
+
+    rows = 4096
+    blocks = 8
+    device = torch.device("cpu")
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return SimpleNamespace()
+
+    class _FakeProjection:
+        plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+    class _FakeSelector:
+        def __init__(self, q_fp8, weights, cache, page_table, cache_lengths, active_width, topk_indices, **kwargs):
+            self.q_rows = int(q_fp8.shape[0])
+            self.active_width = active_width
+            self.caps = kwargs["caps"]
+            self.name = kwargs["name"]
+            self.plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
+    monkeypatch.setattr(glm54_indexer.sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(glm54_indexer, "prepare_projection", lambda *_a, **_kw: _FakeProjection())
+    monkeypatch.setattr(glm54_indexer, "UnquantizedProjection", lambda *_a, **_kw: _FakeProjection())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_write_keys", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_prepare_queries", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "PreparedSparseIndexer", _FakeSelector)
+    monkeypatch.setattr(glm54_indexer, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(glm54_indexer, "persistent_copy", lambda t: t)
+
+    module = SimpleNamespace(
+        hidden_size=glm54_indexer.INDEX_HIDDEN_SIZE,
+        n_heads=glm54_indexer.INDEX_NUM_HEADS,
+        head_dim=glm54_indexer.INDEX_HEAD_DIM,
+        qk_rope_head_dim=glm54_indexer.INDEX_ROPE_DIM,
+        index_topk=glm54_indexer.INDEX_TOPK,
+        k_norm=SimpleNamespace(eps=glm54_indexer.INDEX_K_NORM_EPS),
+    )
+    weights = {
+        "indexer.wk": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.wq_b": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.weights_proj": torch.empty((1,), dtype=torch.bfloat16, device=device),
+        "indexer.k_norm.weight": torch.ones((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": torch.zeros((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+    }
+    source = torch.empty((rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+    query_residual = torch.empty((rows, glm54_indexer.INDEX_Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    scratch = glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device)
+    state = glm54_indexer.IndexState.allocate(blocks, device)
+    metadata = glm54_indexer.IndexMetadata.allocate(rows, 1, blocks, device)
+
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: True)
+    fused = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        source,
+        query_residual,
+        scratch,
+        state,
+        metadata,
+        mode="prefill",
+        session=SimpleNamespace(),
+        name="idx_fused",
+        workspace=None,
+    )
+    assert len(fused.selectors) == 1
+    assert fused.select_step == rows
+    assert fused._use_prefill_fused is True
+    assert fused._use_active_width is True
+    assert fused._active_width is scratch.active_width
+    assert fused.selectors[0].caps.route == "prefill_fused"
+    assert fused.selectors[0].caps.max_q_rows == rows
+    assert fused.selectors[0].active_width is scratch.active_width
+    fused.functional(session=SimpleNamespace())
+    assert fused._active_width is None
+
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: False)
+    fallback = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        source,
+        query_residual,
+        scratch,
+        state,
+        metadata,
+        mode="prefill",
+        session=SimpleNamespace(),
+        name="idx_fallback",
+        workspace=None,
+    )
+    assert len(fallback.selectors) == 8
+    assert fallback.select_step == 512
+    assert fallback._use_prefill_fused is False
+    assert fallback._use_active_width is True
+    assert fallback._active_width is scratch.active_width
+    assert all(sel.caps.route == "auto" for sel in fallback.selectors)
+    assert all(sel.caps.max_q_rows == 512 for sel in fallback.selectors)
+    assert all(sel.active_width is scratch.active_width for sel in fallback.selectors)
+
+    # Legacy Caps without a `route` field must construct cleanly in both prefill fallback and decode modes.
+    monkeypatch.setattr(dsa_indexer, "Caps", _LegacyDsaIndexerCaps)
+    monkeypatch.setattr(
+        glm54_indexer,
+        "_supports_32h_prefill_fused",
+        lambda: glm54_indexer.supports_fp8_prefill_fused_route(
+            num_heads=glm54_indexer.INDEX_NUM_HEADS,
+            head_dim=glm54_indexer.INDEX_HEAD_DIM,
+            page_size=glm54_indexer.PAGE_RECORDS,
+            topk=glm54_indexer.INDEX_TOPK,
+            shared_page_table=True,
+        ),
+    )
+    legacy_prefill = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        source,
+        query_residual,
+        scratch,
+        state,
+        metadata,
+        mode="prefill",
+        session=SimpleNamespace(),
+        name="idx_legacy_prefill",
+        workspace=None,
+    )
+    assert len(legacy_prefill.selectors) == 8
+    assert legacy_prefill._use_prefill_fused is False
+    assert all(isinstance(sel.caps, _LegacyDsaIndexerCaps) for sel in legacy_prefill.selectors)
+
+    decode_rows = 4
+    decode_src = torch.empty((decode_rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+    decode_qr = torch.empty((decode_rows, glm54_indexer.INDEX_Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    decode_scratch = glm54_indexer.IndexScratch.allocate(decode_rows, blocks, "decode", device)
+    decode_meta = glm54_indexer.IndexMetadata.allocate(decode_rows, decode_rows, blocks, device)
+    legacy_decode = glm54_indexer.PreparedGlm54Indexer(
+        module,
+        weights,
+        decode_src,
+        decode_qr,
+        decode_scratch,
+        state,
+        decode_meta,
+        mode="decode",
+        session=SimpleNamespace(),
+        name="idx_legacy_decode",
+        workspace=None,
+    )
+    assert len(legacy_decode.selectors) == 1
+    assert legacy_decode._use_prefill_fused is False
+    assert legacy_decode._use_active_width is False
+    assert legacy_decode._active_width is None
+    assert isinstance(legacy_decode.selectors[0].caps, _LegacyDsaIndexerCaps)
+
+
+def test_indexer_benchmark_inputs_updates_active_width_per_trial() -> None:
+    from hyperflare_recipes.fixtures.indexer import IndexerBenchmarkInputs
+
+    pages = 16
+    rows = 64
+    original = {
+        "q_fp8": torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn),
+        "query_weights": torch.empty((rows, 32), dtype=torch.float32),
+        "index_k_cache": torch.empty((pages, 64 * 132), dtype=torch.uint8),
+        "page_table": torch.empty((1, pages), dtype=torch.int32).expand(rows, pages),
+        "cache_lengths": torch.empty((rows,), dtype=torch.int32),
+        "active_width": torch.empty((1,), dtype=torch.int32),
+        "output_indices": torch.empty((rows, 2048), dtype=torch.int32),
+        "output_scores": None,
+    }
+    inputs = IndexerBenchmarkInputs(original)
+    assert len(inputs.producers) == 2
+    assert int(inputs.arguments["active_width"].item()) == pages * 64
+    assert bool((inputs.arguments["cache_lengths"] == pages * 64).all().item())
+
+    inputs.producers[0]()
+    assert int(inputs.arguments["active_width"].item()) == 512
+    assert bool((inputs.arguments["cache_lengths"] == 512).all().item())
+
+    inputs.producers[1]()
+    assert int(inputs.arguments["active_width"].item()) == pages * 64
+    assert bool((inputs.arguments["cache_lengths"] == pages * 64).all().item())
+
+
+def test_glm54_indexer_shared_active_width_computed_once(monkeypatch) -> None:
+    """Prefill active_width is computed once per invocation and shared across bound and functional layers."""
+    from dataclasses import replace
+
+    from b12x.attention import dsa_indexer
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from hyperflare_recipes.recipes.glm54 import indexer as glm54_indexer
+
+    rows = 64
+    blocks = 4
+    device = torch.device("cpu")
+
+    # 1. compute_active_width contract (active rows, padded tail, all-padded -1, negative positions).
+    pos_mixed = torch.full((rows,), -1, dtype=torch.int64, device=device)
+    pos_mixed[:17] = torch.arange(10, 27, dtype=torch.int64, device=device)
+    aw_mixed = glm54_indexer.compute_active_width(pos_mixed)
+    assert aw_mixed.shape == (1,) and aw_mixed.dtype == torch.int32 and aw_mixed.is_contiguous()
+    assert int(aw_mixed.item()) == 27
+
+    aw_all_padded = glm54_indexer.compute_active_width(torch.full((rows,), -1, dtype=torch.int64, device=device))
+    assert aw_all_padded.shape == (1,) and aw_all_padded.dtype == torch.int32
+    assert int(aw_all_padded.item()) == 0
+
+    aw_all_neg = glm54_indexer.compute_active_width(torch.full((rows,), -5, dtype=torch.int64, device=device))
+    assert int(aw_all_neg.item()) == 0
+
+    # 2. IndexScratch.allocate / rows active_width contract for prefill vs decode.
+    prefill_scratch = glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device)
+    assert prefill_scratch.active_width is not None
+    assert prefill_scratch.active_width.shape == (1,)
+    assert prefill_scratch.active_width.dtype == torch.int32
+    assert prefill_scratch.rows(rows // 2, "prefill").active_width is prefill_scratch.active_width
+    assert prefill_scratch.rows(1, "decode").active_width is None
+    decode_scratch = glm54_indexer.IndexScratch.allocate(4, blocks, "decode", device)
+    assert decode_scratch.active_width is None
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return SimpleNamespace()
+
+    class _FakeProjection:
+        def __init__(self, out_dim: int):
+            self.out_dim = out_dim
+            self.plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((x.shape[0], self.out_dim), dtype=torch.bfloat16, device=x.device)
+
+    class _FakeWeightProjection:
+        plan = _FakePlan()
+
+        def functional(self, **_kwargs):
+            return self
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((x.shape[0], glm54_indexer.INDEX_NUM_HEADS), dtype=torch.float32, device=x.device)
+
+    seen_functional_aw: list[torch.Tensor | None] = []
+
+    class _FakeSelector:
+        def __init__(self, q_fp8, weights, cache, page_table, cache_lengths, active_width, topk_indices, **kwargs):
+            self.q_rows = int(q_fp8.shape[0])
+            self.active_width = active_width
+            self.topk_indices = topk_indices
+            self.caps = kwargs["caps"]
+            self.plan = _FakePlan()
+            self._functional = False
+
+        def functional(self, **_kwargs):
+            self._functional = True
+            return self
+
+        def __call__(self, *args, **_kwargs):
+            if self._functional:
+                seen_functional_aw.append(args[4])
+                return torch.full(
+                    (self.q_rows, glm54_indexer.INDEX_TOPK), -1, dtype=torch.int32, device=args[0].device
+                )
+            return self.topk_indices
+
+    def _fake_proj(_src, weight, _out, **_kwargs):
+        return _FakeProjection(int(weight.shape[0]))
+
+    monkeypatch.setattr(dsa_indexer, "Caps", _RouteDsaIndexerCaps)
+    monkeypatch.setattr(glm54_indexer.sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(glm54_indexer, "_supports_32h_prefill_fused", lambda: True)
+    monkeypatch.setattr(glm54_indexer, "prepare_projection", _fake_proj)
+    monkeypatch.setattr(glm54_indexer, "UnquantizedProjection", lambda *_a, **_kw: _FakeWeightProjection())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_write_keys", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "plan_prepare_queries", lambda *_a, **_kw: _FakePlan())
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "write_unpooled_keys", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer.glm_unpooled, "prepare_unpooled_queries", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(glm54_indexer, "PreparedSparseIndexer", _FakeSelector)
+    monkeypatch.setattr(glm54_indexer, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(glm54_indexer, "persistent_copy", lambda t: t)
+
+    module = SimpleNamespace(
+        hidden_size=glm54_indexer.INDEX_HIDDEN_SIZE,
+        n_heads=glm54_indexer.INDEX_NUM_HEADS,
+        head_dim=glm54_indexer.INDEX_HEAD_DIM,
+        qk_rope_head_dim=glm54_indexer.INDEX_ROPE_DIM,
+        index_topk=glm54_indexer.INDEX_TOPK,
+        k_norm=SimpleNamespace(eps=glm54_indexer.INDEX_K_NORM_EPS),
+    )
+    weights = {
+        "indexer.wk": torch.empty((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.bfloat16, device=device),
+        "indexer.wq_b": torch.empty(
+            (glm54_indexer.INDEX_NUM_HEADS * glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.bfloat16, device=device
+        ),
+        "indexer.weights_proj": torch.empty((glm54_indexer.INDEX_NUM_HEADS,), dtype=torch.bfloat16, device=device),
+        "indexer.k_norm.weight": torch.ones((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+        "indexer.k_norm.bias": torch.zeros((glm54_indexer.INDEX_HEAD_DIM,), dtype=torch.float32, device=device),
+    }
+    source = torch.zeros((rows, glm54_indexer.INDEX_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+    query_residual = torch.zeros((rows, glm54_indexer.INDEX_Q_LORA_RANK), dtype=torch.bfloat16, device=device)
+    state = glm54_indexer.IndexState.allocate(blocks, device)
+    meta = glm54_indexer.IndexMetadata.allocate(rows, 1, blocks, device)
+
+    class _ActiveWidthTrace(TorchDispatchMode):
+        def __init__(self, target_aw: torch.Tensor | None = None):
+            super().__init__()
+            self.target_aw = target_aw
+            self.int_amax_count = 0
+            self.aw_copy_count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = {} if kwargs is None else kwargs
+            if func is torch.ops.aten.amax.default and args and isinstance(args[0], torch.Tensor):
+                if args[0].dtype in (torch.int32, torch.int64):
+                    self.int_amax_count += 1
+            if (
+                self.target_aw is not None
+                and func is torch.ops.aten.copy_.default
+                and args
+                and args[0] is self.target_aw
+            ):
+                self.aw_copy_count += 1
+            return func(*args, **kwargs)
+
+    # 3. Bound multi-layer sharing via shared IndexScratch.active_width.
+    indexers = [
+        glm54_indexer.PreparedGlm54Indexer(
+            module,
+            weights,
+            source,
+            query_residual,
+            prefill_scratch,
+            state,
+            meta,
+            mode="prefill",
+            session=SimpleNamespace(),
+            name=f"idx_l{i}",
+            workspace=None,
+        )
+        for i in range(3)
+    ]
+    shared_aw = prefill_scratch.active_width
+    assert shared_aw is not None
+    assert all(op._active_width is shared_aw for op in indexers)
+    assert all(sel.active_width is shared_aw for op in indexers for sel in op.selectors)
+
+    # Compute once + share across 3 layers: 1 reduction + 1 copy total, 0 inside the 3 layers.
+    for pos, expected in (
+        (pos_mixed, 27),
+        (torch.full((rows,), -1, dtype=torch.int64, device=device), 0),
+    ):
+        meta.positions.copy_(pos)
+        with _ActiveWidthTrace(shared_aw) as trace:
+            shared_aw.copy_(glm54_indexer.compute_active_width(meta.positions))
+            shared_meta = replace(meta, active_width=shared_aw)
+            for op in indexers:
+                op(source, query_residual, shared_meta)
+        assert int(shared_aw.item()) == expected
+        assert trace.int_amax_count == 1
+        assert trace.aw_copy_count == 1
+
+    # Standalone bound caller (metadata.active_width is None) falls back locally, including all-padded -> 0.
+    meta.positions.fill_(-1)
+    shared_aw.fill_(99)
+    with _ActiveWidthTrace(shared_aw) as trace:
+        indexers[0](source, query_residual, meta)
+    assert int(shared_aw.item()) == 0
+    assert trace.int_amax_count == 1
+    assert trace.aw_copy_count == 1
+
+    # Explicit metadata.active_width at __init__ time binds separate scratches to one shared scalar.
+    explicit_aw = torch.zeros((1,), dtype=torch.int32, device=device)
+    explicit_meta = replace(meta, active_width=explicit_aw)
+    sep_ops = [
+        glm54_indexer.PreparedGlm54Indexer(
+            module,
+            weights,
+            source,
+            query_residual,
+            glm54_indexer.IndexScratch.allocate(rows, blocks, "prefill", device),
+            state,
+            explicit_meta,
+            mode="prefill",
+            session=SimpleNamespace(),
+            name=f"idx_sep_{i}",
+            workspace=None,
+        )
+        for i in range(2)
+    ]
+    assert all(op._active_width is explicit_aw for op in sep_ops)
+    assert all(sel.active_width is explicit_aw for op in sep_ops for sel in op.selectors)
+
+    # 4. Functional multi-layer sharing passes the single computed active_width to all layers.
+    for op in indexers:
+        op.functional(session=SimpleNamespace())
+        assert op._active_width is None
+
+    for pos, expected in (
+        (pos_mixed, 27),
+        (torch.full((rows,), -1, dtype=torch.int64, device=device), 0),
+    ):
+        meta.positions.copy_(pos)
+        seen_functional_aw.clear()
+        with _ActiveWidthTrace() as trace:
+            precomputed = glm54_indexer.compute_active_width(meta.positions)
+            shared_meta = replace(meta, active_width=precomputed)
+            for op in indexers:
+                op(source, query_residual, shared_meta)
+        assert trace.int_amax_count == 1
+        assert len(seen_functional_aw) == 3
+        assert all(aw is precomputed for aw in seen_functional_aw)
+        assert int(precomputed.item()) == expected
+
+    # Standalone functional caller (metadata.active_width is None) falls back locally.
+    meta.positions.fill_(-1)
+    seen_functional_aw.clear()
+    with _ActiveWidthTrace() as trace:
+        indexers[0](source, query_residual, meta)
+    assert trace.int_amax_count == 1
+    assert len(seen_functional_aw) == 1 and seen_functional_aw[0] is not None
+    assert int(seen_functional_aw[0].item()) == 0
+
+
+def _collect_tensor_spans(obj) -> list[tuple[int, int, int, torch.dtype]]:
+    """Return (storage_ptr, byte_start, byte_end, dtype) for every leaf tensor in a scratch tree."""
+    spans: list[tuple[int, int, int, torch.dtype]] = []
+    seen_ids: set[int] = set()
+
+    def walk(value):
+        if isinstance(value, torch.Tensor):
+            if id(value) in seen_ids:
+                return
+            seen_ids.add(id(value))
+            storage = value.untyped_storage()
+            start = value.storage_offset() * value.element_size()
+            end = start + value.numel() * value.element_size()
+            spans.append((storage.data_ptr(), start, end, value.dtype))
+        elif hasattr(value, "__dataclass_fields__"):
+            for name in value.__dataclass_fields__:
+                walk(getattr(value, name))
+
+    walk(obj)
+    return spans
+
+
+def _unique_storage_bytes(*objs) -> int:
+    seen: dict[int, int] = {}
+
+    def walk(value):
+        if isinstance(value, torch.Tensor):
+            storage = value.untyped_storage()
+            seen[storage.data_ptr()] = storage.nbytes()
+        elif hasattr(value, "__dataclass_fields__"):
+            for name in value.__dataclass_fields__:
+                walk(getattr(value, name))
+
+    for obj in objs:
+        walk(obj)
+    return sum(seen.values())
+
+
+def _assert_disjoint_tensors(tensors: list[torch.Tensor]) -> None:
+    spans: list[tuple[int, int, int]] = []
+    for tensor in tensors:
+        start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+        end = start + tensor.numel() * tensor.element_size()
+        spans.append((start, end, id(tensor)))
+    spans.sort()
+    for (s0, e0, _), (s1, e1, _) in zip(spans, spans[1:]):
+        assert e0 <= s1, f"unexpected overlapping scratch spans [{s0:#x}, {e0:#x}) and [{s1:#x}, {e1:#x})"
+
+
+def test_glm54_vision_and_decoder_scratch_graph_buffer_pool_aliasing():
+    """VisionScratch aliases BF16 chunks with DecoderScratch while keeping per-cursor tensors disjoint."""
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.glm54.indexer import IndexScratch
+    from hyperflare_recipes.recipes.glm54.mla import MLAScratch
+    from hyperflare_recipes.recipes.glm54.stack import DecoderScratch
+
+    shard = TensorParallelShard(0, 4)
+    patches, prefill_tokens, decode_tokens, blocks = 1024, 128, 16, 16
+
+    pool = GraphBufferPool("cpu", chunk_bytes=2 << 20)
+    decoder_buffers = pool.cursor()
+    vision = VisionScratch.allocate(patches, "cpu", buffers=pool.cursor())
+    prefill = DecoderScratch.allocate(
+        prefill_tokens, blocks, "prefill", "cpu", shard=shard, sample_rows=1, buffers=decoder_buffers
+    )
+    decode = DecoderScratch.allocate(
+        decode_tokens, blocks, "decode", "cpu", shard=shard, sample_rows=decode_tokens, buffers=decoder_buffers
+    )
+
+    # Every tensor inside VisionScratch must be mutually disjoint.
+    _assert_disjoint_tensors([getattr(vision, f) for f in vision.__dataclass_fields__])
+
+    # Every non-view tensor across prefill + decode shares one decoder cursor and must stay disjoint
+    # (preventing int32/fp32 priming metadata overlap between prefill and decode modes).
+    def non_view_tensors(dec: DecoderScratch) -> list[torch.Tensor]:
+        mla = dec.mla
+        idx = mla.index
+        assert idx is not None
+        return [
+            dec.embedding,
+            dec.residual,
+            dec.normalized,
+            dec.hidden,
+            dec.local_logits,
+            dec.logits,
+            dec.attention_output,
+            dec.mlp_output,
+            dec.dense.gate_up,
+            dec.dense.intermediate,
+            dec.dense.output,
+            dec.moe.router_logits,
+            dec.moe.router.selected_logits,
+            dec.moe.router.ids,
+            dec.moe.router.weights,
+            dec.moe.shared.gate_up,
+            dec.moe.shared.intermediate,
+            dec.moe.shared.output,
+            dec.moe.routed,
+            dec.moe.output,
+            mla.projected_input,
+            mla.query_residual,
+            mla.latent,
+            mla.k_pe,
+            mla.query,
+            mla.absorbed_query,
+            mla.attended,
+            mla.expanded,
+            mla.output,
+            mla.visible,
+            mla.swa_selected_indices,
+            mla.swa_selected_lengths,
+            idx.key,
+            idx.query,
+            idx.query_fp8,
+            idx.query_scales,
+            idx.raw_weights,
+            idx.weights,
+            idx.cache_lengths,
+            idx.topk_indices,
+            idx.selected_lengths,
+            idx.page_table,
+            *([] if idx.active_width is None else [idx.active_width]),
+        ]
+
+    _assert_disjoint_tensors(non_view_tensors(prefill) + non_view_tensors(decode))
+
+    # VisionScratch shares BF16 chunk storages with DecoderScratch, reducing total backing bytes,
+    # while MLAScratch.latent and k_pe stay outside GraphBufferPool so plan_glm_nsa_cache_writer's
+    # Plan._materialize closure cannot pin large VisionScratch BF16 chunks across retire().
+    vision_storages = {getattr(vision, f).untyped_storage().data_ptr() for f in vision.__dataclass_fields__}
+    prefill_bf16_storages = {
+        ptr for ptr, _, _, dtype in _collect_tensor_spans(prefill) if dtype == torch.bfloat16
+    }
+    assert vision_storages & prefill_bf16_storages, "VisionScratch BF16 tensors must alias DecoderScratch BF16 chunks"
+    pool_storages = {chunk.untyped_storage().data_ptr() for chunk in pool.chunks.get(torch.bfloat16, ())}
+    for dec in (prefill, decode):
+        assert dec.mla.latent.untyped_storage().data_ptr() not in pool_storages
+        assert dec.mla.k_pe.untyped_storage().data_ptr() not in pool_storages
+
+    separate_bytes = _unique_storage_bytes(
+        VisionScratch.allocate(patches, "cpu"),
+        DecoderScratch.allocate(prefill_tokens, blocks, "prefill", "cpu", shard=shard, sample_rows=1),
+        DecoderScratch.allocate(decode_tokens, blocks, "decode", "cpu", shard=shard, sample_rows=decode_tokens),
+    )
+    pooled_bytes = _unique_storage_bytes(vision, prefill, decode)
+    assert pooled_bytes < separate_bytes, f"expected pooled bytes ({pooled_bytes}) < separate ({separate_bytes})"
+
+    # rows() slicing preserves shapes and aliases the same underlying chunks.
+    sub_v = vision.rows(256)
+    assert sub_v.patches.shape == (256, 1176) and sub_v.output.shape == (64, 6144)
+    assert sub_v.patches.untyped_storage().data_ptr() == vision.patches.untyped_storage().data_ptr()
+
+    # Combining GraphBuffers with empty=True is rejected explicitly.
+    with pytest.raises(ValueError, match="empty=True"):
+        IndexScratch.allocate(16, 4, "prefill", "cpu", empty=True, buffers=pool.cursor())
+    with pytest.raises(ValueError, match="empty=True"):
+        MLAScratch.allocate(16, 16, 4, "prefill", "cpu", empty=True, buffers=pool.cursor())
+    with pytest.raises(ValueError, match="empty=True"):
+        DecoderScratch.allocate(16, 4, "prefill", "cpu", shard=shard, sample_rows=1, empty=True, buffers=pool.cursor())
+
+
+def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch, tmp_path):
+    """prepare_rank aliases VisionScratch+DecoderScratch in scratch_pool() and releases owners before retire() without DCP."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.glm54 import bootstrap
+
+    cfg = Glm54Config()
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+
+    events: list[tuple] = []
+    recorded_buffers: list[tuple[str, object, int]] = []
+
+    class _FakeScratchPool:
+        def __init__(self):
+            self.depth = 0
+            self.retired = False
+
+        def __enter__(self):
+            self.depth += 1
+            events.append(("enter_scratch_pool", self.depth))
+            return self
+
+        def __exit__(self, *args):
+            self.depth -= 1
+            events.append(("exit_scratch_pool", self.depth))
+            return False
+
+        def retire(self):
+            self.retired = True
+            events.append(("retire_scratch_pool",))
+
+    fake_scratch_pool = _FakeScratchPool()
+
+    class _FakeCoreStorage:
+        peer_storage = None
+        graph_pool = SimpleNamespace(id=0)
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            yield
+
+        def scratch_pool(self):
+            return fake_scratch_pool
+
+        def host_allocate(self, *args, **kwargs):
+            return None
+
+    class _FakeGraphBufferPool:
+        def __init__(self, device, *, chunk_bytes=64 << 20):
+            self.device = device
+            self.chunk_bytes = chunk_bytes
+            self.cursors: list[object] = []
+
+        def cursor(self):
+            c = SimpleNamespace(pool=self, index=len(self.cursors))
+            self.cursors.append(c)
+            return c
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def register_scratch(self, *a, **kw):
+            return None
+
+        def tune(self, *a, **kw):
+            events.append(("session_tune",))
+            return {"selection_counts": {}}
+
+        def close(self):
+            return None
+
+    class _FakeArena:
+        nbytes = 0
+
+        def release_preparation(self):
+            events.append(("arena_release_preparation",))
+
+    fake_session = _FakeSession()
+    stop = RuntimeError("stop after scratch_pool.retire")
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda *a, **kw: (_ for _ in ()).throw(stop),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=False, major=12, minor=1),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1 << 34, 1 << 34))
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(1))
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda snapshot: SimpleNamespace(metadata_path=tmp_path, shards=(), shard_paths=()),
+    )
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        lambda *a, **kw: SimpleNamespace(
+            config=cfg, vision=object(), head=object(), allocated_bytes=0, host_embedding_owner=None
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.ContinuationPool,
+        "allocate",
+        lambda *a, **kw: SimpleNamespace(
+            backing=torch.empty(1),
+            decoder=object(),
+            memory_capacity=torch.zeros(2, dtype=torch.int64),
+            clear_for_preparation=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.DeviceRequestState,
+        "allocate",
+        lambda *a, **kw: SimpleNamespace(grammar_mask=torch.empty(1)),
+    )
+    monkeypatch.setattr(bootstrap.BatchInputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap.AdmissionBuffers, "allocate", lambda *a, **kw: SimpleNamespace(__dataclass_fields__=()))
+    monkeypatch.setattr(bootstrap.StateCommands, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap.CompletionOutputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
+    monkeypatch.setattr(bootstrap, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "RecordedPreparationSession", lambda *a, **kw: fake_session)
+    monkeypatch.setattr(bootstrap, "register_benchmark_state", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap, "ScratchArena", lambda *a, **kw: _FakeArena())
+    monkeypatch.setattr(bootstrap, "GraphBufferPool", _FakeGraphBufferPool)
+    monkeypatch.setattr(bootstrap.PromptScoring, "allocate", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap.VisionInputs,
+        "allocate",
+        lambda device: (events.append(("vision_inputs", fake_scratch_pool.depth)) or SimpleNamespace(buffers=lambda: {})),
+    )
+    monkeypatch.setattr(
+        bootstrap.PrefillVisionInputs,
+        "allocate",
+        lambda cap, device: (events.append(("vision_prefill", fake_scratch_pool.depth)) or SimpleNamespace(buffers=lambda: {})),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "VisionState",
+        lambda *a, **kw: (events.append(("vision_state", fake_scratch_pool.depth)) or SimpleNamespace(validate_prefill=None)),
+    )
+    monkeypatch.setattr(bootstrap, "PATCH_CAPACITIES", (64,))
+    monkeypatch.setattr(bootstrap, "VisionMetadata", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(
+        bootstrap,
+        "PreparedVision",
+        lambda *a, **kw: SimpleNamespace(functional=lambda *, session: None),
+    )
+    monkeypatch.setattr(bootstrap, "PreparedVisionGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "DecoderMetadata", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bootstrap, "PreparedGlm54Stack", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedBatch", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedResume", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "PreparedMaintenance", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "_projection_activation_mode", lambda *a, **kw: "auto")
+    monkeypatch.setattr(
+        bootstrap,
+        "release_preparation_session_owners",
+        lambda sess: events.append(("release_preparation_session_owners", sess is fake_session)),
+    )
+
+    def _record_vision(patches, device, *, buffers=None):
+        recorded_buffers.append(("vision", buffers, fake_scratch_pool.depth))
+        return SimpleNamespace(rows=lambda cap: SimpleNamespace())
+
+    def _record_decoder(tokens, blocks, mode, device, **kw):
+        recorded_buffers.append((mode, kw.get("buffers"), fake_scratch_pool.depth))
+        return SimpleNamespace(rows=lambda cap, m, *, sample_rows: SimpleNamespace())
+
+    monkeypatch.setattr(bootstrap.VisionScratch, "allocate", _record_vision)
+    monkeypatch.setattr(bootstrap.DecoderScratch, "allocate", _record_decoder)
+    monkeypatch.setattr(bootstrap, "reset_failed_preparation_graphs", lambda *a, **kw: None)
+
+    from dataclasses import replace
+
+    prep_cfg = bootstrap.PreparationConfig(
+        parameters=replace(
+            bootstrap._default_parameters(),
+            max_concurrency=1,
+            prefill_chunk=64,
+            compiled_forwards=False,
+        ),
+        devices=(0,),
+        chat_template={"path": "unused"},
+    )
+    with pytest.raises(RuntimeError, match="stop after scratch_pool.retire"):
+        bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, core_storage=_FakeCoreStorage())
+
+    # Permanent vision inputs/state must allocate OUTSIDE scratch_pool().
+    assert ("vision_inputs", 0) in events
+    assert ("vision_prefill", 0) in events
+    assert ("vision_state", 0) in events
+
+    # VisionScratch, prefill DecoderScratch, and decode DecoderScratch all allocate INSIDE scratch_pool(),
+    # with VisionScratch first on its own cursor and prefill+decode sharing the decoder cursor on the same pool.
+    assert [name for name, _, _ in recorded_buffers] == ["vision", "prefill", "decode"]
+    assert all(depth == 1 for _, _, depth in recorded_buffers)
+    vision_buf, prefill_buf, decode_buf = (buf for _, buf, _ in recorded_buffers)
+    assert vision_buf is not None and prefill_buf is not None and decode_buf is not None
+    assert vision_buf.pool is prefill_buf.pool
+    assert prefill_buf is decode_buf
+    assert vision_buf is not prefill_buf
+    assert fake_scratch_pool.depth == 0
+
+    # Even on non-DCP exports (dcp_ctx is None), session tuning owners MUST be released
+    # after arena.release_preparation() and strictly BEFORE scratch_pool.retire().
+    assert fake_scratch_pool.retired is True
+    tune_i = events.index(("session_tune",))
+    arena_i = events.index(("arena_release_preparation",))
+    owners_i = events.index(("release_preparation_session_owners", True))
+    retire_i = events.index(("retire_scratch_pool",))
+    assert tune_i < arena_i < owners_i < retire_i
+
+
+def test_glm54_decoder_ops_do_not_retain_scratch_tensors_in_prepared_call_owners(monkeypatch):
+    """PreparedGlmNsaLatentCacheWriter, PreparedAllReduceRMSNorm, and PreparedAllReduceAdd omit scratch from owners."""
+    from types import SimpleNamespace
+    import b12x.comm.pcie as pcie_mod
+    from b12x.preparation import PreparedCall
+    from hyperflare_recipes.components import collectives as coll_mod
+    from hyperflare_recipes.components import sparse_mla as sm_mod
+
+    captured_requests: list[object] = []
+
+    class _FakePlan:
+        def request(self, **kw):
+            req = SimpleNamespace(**kw)
+            captured_requests.append(req)
+            return req
+
+    # 1. PreparedGlmNsaLatentCacheWriter keeps only cache in PreparedCall.owners (not latent/k_pe/slots).
+    monkeypatch.setattr(sm_mod.sparse_mla, "plan_glm_nsa_cache_writer", lambda *a, **kw: _FakePlan())
+    monkeypatch.setattr(sm_mod, "declare", lambda session, reqs, **kw: None)
+    latent = torch.zeros((16, 512), dtype=torch.bfloat16)
+    k_pe = torch.zeros((16, 64), dtype=torch.bfloat16)
+    cache = torch.zeros((4, 64, 656), dtype=torch.uint8)
+    slots = torch.zeros((16,), dtype=torch.int32)
+    sm_mod.PreparedGlmNsaLatentCacheWriter(latent, k_pe, cache, slots, session=object(), name="writer")
+    writer_call = captured_requests[-1].prepare_call(SimpleNamespace(run=lambda *a, **kw: None))
+    assert isinstance(writer_call, PreparedCall)
+    assert len(writer_call.owners) == 1 and writer_call.owners[0] is cache
+    owner_ids = {id(owner) for owner in writer_call.owners}
+    assert id(latent) not in owner_ids and id(k_pe) not in owner_ids and id(slots) not in owner_ids
+
+    # 2. PreparedAllReduceRMSNorm and PreparedAllReduceAdd keep only runtime in PreparedCall.owners.
+    fake_runtime = SimpleNamespace(
+        world_size=2,
+        algorithm="oneshot",
+        single_channel=True,
+        exchange_group=object(),
+        plan=lambda *a, **kw: _FakePlan(),
+    )
+    monkeypatch.setattr(coll_mod, "declare", lambda session, reqs, **kw: None)
+    monkeypatch.setattr(coll_mod.PreparedAllReduceRMSNorm, "fits", staticmethod(lambda rt, src: True))
+    monkeypatch.setattr(coll_mod.PreparedAllReduceAdd, "fits", staticmethod(lambda rt, src: True))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda grp: [0, 1])
+    monkeypatch.setattr(
+        pcie_mod,
+        "oneshot_prepare_fused_call",
+        lambda state, **kw: PreparedCall(run=lambda: None, owners=tuple(kw.get("owners", ()))),
+    )
+
+    src = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    res = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    weight = torch.ones((6144,), dtype=torch.bfloat16)
+    out = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    addend = torch.zeros((16, 6144), dtype=torch.bfloat16)
+
+    coll_mod.PreparedAllReduceRMSNorm(
+        src,
+        res,
+        weight,
+        out,
+        eps=1e-5,
+        runtime=fake_runtime,
+        session=object(),
+        coordinator=None,
+        name="ar_rmsnorm",
+        input_addend=addend,
+    )
+    rmsnorm_call = captured_requests[-1].prepare_call(SimpleNamespace())
+    assert rmsnorm_call.owners == (fake_runtime,)
+
+    coll_mod.PreparedAllReduceAdd(
+        src,
+        res,
+        runtime=fake_runtime,
+        session=object(),
+        coordinator=None,
+        name="ar_add",
+        input_addend=addend,
+    )
+    add_call = captured_requests[-1].prepare_call(SimpleNamespace())
+    assert add_call.owners == (fake_runtime,)
