@@ -304,6 +304,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("gather_src_slots") = c10::nullopt);
 
     m.def(
+        "tiered_moe_split_p8", &tiered_moe::tiered_moe_split_p8,
+        py::arg("dir_meta"), py::arg("active_count"), py::arg("active_expert_ids"),
+        py::arg("gather_src_slots"), py::arg("wait_comp_slots"), py::arg("needs_unpack"),
+        py::arg("vram_slot_byte_off"), py::arg("expert_rate_all"), py::arg("rate_bytes"),
+        py::arg("w13"), py::arg("w2"), py::arg("ids"), py::arg("weights"),
+        py::arg("late_ids"), py::arg("late_weights"), py::arg("has_late"),
+        py::arg("layer"), py::arg("E"));
+
+    m.def(
         "tiered_moe_wait_and_bind_p8", &tiered_moe::tiered_moe_wait_and_bind_p8,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
         py::arg("vram_slot"), py::arg("ram_slot"),
@@ -331,7 +340,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0,
         py::arg("hidden_size") = 0,
         py::arg("enable_ram_writeback") = 1,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("late_ids") = c10::nullopt, py::arg("late_weights") = c10::nullopt);
 
     m.def(
         "tiered_moe_prefill_plan", &tiered_moe::tiered_moe_prefill_plan,
