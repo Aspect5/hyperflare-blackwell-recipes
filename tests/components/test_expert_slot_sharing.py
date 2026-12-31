@@ -18,7 +18,9 @@ import subprocess
 import pytest
 import torch
 
-from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout, TieredMoeConfig
+from hyperflare_recipes.components.tiered_moe.packer import (
+    ExpertSlabLayout, SizeClassLayout, TieredMoeConfig, TrellisSlabLayout,
+)
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, TieredMoeRuntime
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from ignition.errors import UsageError
@@ -168,21 +170,59 @@ def test_sharing_is_refused_before_weights_are_packed(tmp_path):
     from hyperflare_recipes.recipes.deepseek41.recipe import _DeepSeek41OffloadParameters
 
     options = dict(enabled=True, share_expert_slots=True)
-    with pytest.raises(UsageError, match="requires a recipe with single-extent TrellisMX experts"):
+    with pytest.raises(UsageError, match="requires a recipe that stores experts whole in size classes"):
         TieredMoeOffloadParameters(**options).validate(ParameterContext(world_size=1))
     _DeepSeek41OffloadParameters(**options).validate(ParameterContext(world_size=1))
     for context in (ParameterContext(world_size=2), ParameterContext(tp_sizes=(1, 2))):
         with pytest.raises(UsageError, match="supports one GPU"):
             _DeepSeek41OffloadParameters(**options).validate(context)
-    with pytest.raises(ValueError, match="requires one GPU and single-extent"):
+    with pytest.raises(ValueError, match="requires one GPU and experts stored whole"):
         _attachment(tmp_path, lcm_shards=6, share_expert_slots=True)
 
 
-def test_runtime_rejects_sharing_for_fixed_size_slabs(tmp_path):
-    layout = object.__new__(ExpertSlabLayout)
-    packer = type("Packer", (), {"finalize": lambda self: (tmp_path, (), layout), "segment_names": ()})()
+class _PastTheCheck(Exception):
+    pass
+
+
+def _build_shared_runtime(tmp_path, layout):
+    class Packer:
+        segment_names = ()
+
+        def finalize(self):
+            return tmp_path, (), layout
+
+        @property
+        def layer_scales(self):
+            raise _PastTheCheck
+
+        trellis_layers = layer_scales
+
     config = TieredMoeConfig(2, 8, 64, 32, 2, tmp_path, share_expert_slots=True)
-    with pytest.raises(ValueError, match="single-extent TrellisMX"):
-        TieredMoeRuntime(
-            config, packer, router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path, core_storage=None,
-        )
+    TieredMoeRuntime(
+        config, Packer(), router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path, core_storage=None,
+    )
+
+
+def test_sharing_accepts_any_format_stored_whole_in_size_classes(tmp_path):
+    classes = (0, 1) * 8
+    sizes = (12288, 24576)
+    widths = tuple(sizes[c] // 3 for c in classes)
+    other = SizeClassLayout(
+        rate_bytes=sizes, max_slab_bytes=24576, total_model_bytes=8 * sum(sizes), format_id="another_format",
+        class_ids=classes, part_offsets=((0,) * 16, widths), part_bytes=(widths, tuple(2 * w for w in widths)),
+    )
+    trellis = TrellisSlabLayout(
+        rate_bytes=sizes, max_slab_bytes=24576, total_model_bytes=8 * sum(sizes), class_ids=classes,
+    )
+    for layout in (other, trellis):
+        with pytest.raises(_PastTheCheck):
+            _build_shared_runtime(tmp_path, layout)
+
+
+def test_sharing_rejects_fixed_size_and_split_experts(tmp_path):
+    split = object.__new__(TrellisSlabLayout)
+    object.__setattr__(split, "rate_bytes", (12288,))
+    object.__setattr__(split, "atoms_per_expert", 2)
+    for layout in (object.__new__(ExpertSlabLayout), split):
+        with pytest.raises(ValueError, match="stored whole in size classes"):
+            _build_shared_runtime(tmp_path, layout)

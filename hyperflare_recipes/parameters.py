@@ -704,7 +704,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_share_expert_slots",
         scope=ParameterScope.DEPLOYMENT,
         default_label="disabled",
-        help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
+        help="with --enable-offload on experts stored whole in size classes: let resident expert slots of equal size "
              "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
              "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies except "
              "those of --offload-predictor direct-one; "
@@ -926,7 +926,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
             return
         if self.share_expert_slots:
             if not self.SUPPORTS_SHARED_EXPERT_SLOTS:
-                raise UsageError("--offload-share-expert-slots requires a recipe with single-extent TrellisMX experts")
+                raise UsageError("--offload-share-expert-slots requires a recipe that stores experts whole in size classes")
             if any(size > 1 for size in (context.world_size or 1, *(getattr(context, "tp_sizes", None) or ()))):
                 raise UsageError("--offload-share-expert-slots supports one GPU")
         root = context.root

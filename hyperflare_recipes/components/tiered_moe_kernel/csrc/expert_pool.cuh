@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Single-extent Trellis experts with a complete host copy can trade device
+// Experts stored whole, in any weight format, with a complete host copy can trade device
 // slots across layers without a writeback. The directory has one producer.
 // All offers and reservations are temporary until the matching copy retires.
 #include <cstdint>
