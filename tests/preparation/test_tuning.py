@@ -543,7 +543,7 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
         order.append("reconcile")
         return {requests[0].plan: {"tile": 64}}, True
 
-    def jobs(actual, *, split=True):
+    def jobs(actual, *, split):
         # The ranks disagree on job boundaries, so both must use split jobs.
         assert split is True
         return tuple((request,) for request in actual)
