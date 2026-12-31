@@ -198,11 +198,12 @@ class PreparedTieredRoutedExperts:
         self.layer = layer
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
-        self._has_size_classes = bool(getattr(runtime, "has_size_classes", False))
+        self._has_size_classes = bool(getattr(runtime, "has_size_classes", getattr(runtime, "is_trellis_p8", False)))
         if self._has_size_classes and not isinstance(
             runtime.layer_scales[layer], (OffloadedTrellisLayer, OffloadedBvt33Layer),
         ):
-            raise ValueError(f"no tiered expert binding for format {runtime.layout.format_id!r}")
+            format_id = getattr(runtime.layout, "format_id", type(runtime.layout).__name__)
+            raise ValueError(f"no tiered expert binding for format {format_id!r}")
         if self._has_size_classes:
             self._slab_bytes = 0
             self._b_w1 = 0
