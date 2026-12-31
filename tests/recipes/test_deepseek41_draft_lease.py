@@ -67,8 +67,8 @@ def test_transition_precedes_first_consumer(monkeypatch, mode, rows, step):
     ids = torch.arange(rows)
     metadata = _Metadata(ids, torch.tensor([rows]))
     offload = runtime.TieredMoeRuntime.__new__(runtime.TieredMoeRuntime)
-    offload.draft_lease = SimpleNamespace(max_users=6)
-    offload.layout = SimpleNamespace(total_model_bytes=4096)
+    offload.draft_lease = SimpleNamespace(max_users=6, target_bytes=4096)
+    offload.layout = None
     offload.cache_dir = ""
     for field in ("dir_meta", "_state_reads", "draft_state", "device_pool", "vram_slot_byte_off",
                   "rate_bytes", "draft_checks"):

@@ -4,6 +4,7 @@
 """Draft expert packing, transfer alignment and independent destination checks."""
 
 from pathlib import Path
+import pickle
 import struct
 
 import pytest
@@ -74,6 +75,7 @@ def test_fixed_expert_addresses_and_allocation_bounds():
     with pytest.raises(ValueError, match="complete pool units"):
         DraftLease(storage, packer, unit - 1, 6)
     lease = DraftLease(storage, packer, 3 * unit, 6)
+    assert lease.target_bytes == layout.total_model_bytes
     assert calls == [("tiered_moe_device_pool", (131, unit), {
         "group": "DEVICE_POOL", "maximum": 387, "units": 131, "minimum": 131,
     })]
@@ -130,7 +132,7 @@ class _LeaseEntry:
         from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
 
         rt = TieredMoeRuntime.__new__(TieredMoeRuntime)
-        rt.draft_lease = SimpleNamespace(max_users=6)
+        rt.draft_lease = SimpleNamespace(max_users=6, target_bytes=4096)
         rt.layout = SimpleNamespace(total_model_bytes=4096)
         rt.cache_dir = ""
         rt.dir_meta = torch.zeros(16, dtype=torch.int64)
@@ -150,22 +152,24 @@ class _LeaseEntry:
 
 @pytest.mark.parametrize("batch,reader,step", [(6, False, 0), (16, False, 1), (1, True, 2)])
 def test_exporter_lowers_lease_to_storage_call(monkeypatch, tmp_path, batch, reader, step):
-    """A mutating operator must put its result in storage the exporter can track."""
+    """Compile the worker's serialized entry and call it with the original runtime."""
     from types import SimpleNamespace
 
     from ignition.preparation.aot import aot_forward
     from hyperflare_recipes.components.tiered_moe import ops
 
     def transition(meta, reads, lease, pool, offsets, sizes, checks, target_bytes, action, status):
-        assert status is None
+        assert status is None and target_bytes == 4096
         meta[0] += 1
         lease[0] = action
 
     monkeypatch.setattr(ops, "_kernel_mod", lambda _: SimpleNamespace(tiered_moe_draft_lease=transition))
     entry = _LeaseEntry(batch, reader)
-    compiled = aot_forward(entry, options={"compile_threads": 1})
+    worker = pickle.loads(pickle.dumps(entry))
+    assert worker.runtime.layout is None
+    compiled = aot_forward(worker, options={"compile_threads": 1})
     compiled.save_compiled_function(str(tmp_path / "entry.bin"))
-    for call in (entry, _LeaseEntry(batch, reader)):
+    for call in (worker, entry, _LeaseEntry(batch, reader)):
         ids = compiled(call)
         assert torch.equal(ids, call.ids)
         assert ids.data_ptr() != call.ids.data_ptr()

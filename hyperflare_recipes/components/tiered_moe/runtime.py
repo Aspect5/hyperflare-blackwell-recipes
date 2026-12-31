@@ -1125,7 +1125,7 @@ class TieredMoeRuntime:
                     self.mod.tiered_moe_draft_lease(
                         self.dir_meta, self._state_reads, self.draft_state, self.device_pool,
                         self.vram_slot_byte_off, self.rate_bytes, self.draft_checks,
-                        self.layout.total_model_bytes, 0, self.init_status,
+                        self.draft_lease.target_bytes, 0, self.init_status,
                     )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
@@ -1231,7 +1231,7 @@ class TieredMoeRuntime:
         out_tokens = torch.empty_like(tokens)
         _op_draft_lease(
             self.dir_meta, self._state_reads, self.draft_state, self.device_pool, self.vram_slot_byte_off,
-            self.rate_bytes, self.draft_checks, self.layout.total_model_bytes, step, self.cache_dir, tokens, out_tokens,
+            self.rate_bytes, self.draft_checks, self.draft_lease.target_bytes, step, self.cache_dir, tokens, out_tokens,
         )
         return out_tokens
 

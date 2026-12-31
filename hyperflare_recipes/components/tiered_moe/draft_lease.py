@@ -89,6 +89,8 @@ class DraftLease:
         prefix = nbytes // unit
         self.pool = allocate_pool(storage, unit, capture + prefix, maximum + prefix)
         self.prefix = self.pool[:prefix].flatten()
+        # Compile workers receive the lease without the runtime's packing layout.
+        self.target_bytes = layout.total_model_bytes
         self.max_users = max_users
         self.cursor = 0
 
