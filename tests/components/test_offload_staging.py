@@ -52,6 +52,8 @@ def test_export_caps_only_offload_and_preserves_limits_per_rank(tmp_path, recipe
         assert not _attach(resident.group, tmp_path).enabled
     else:
         assert variants is None
+    status = "unified resident + tiered MoE offload" if unified else "tiered MoE offload"
+    assert f"{status} (none, at most 96 temporary expert slots)" in params.status_parts(ctx)
     entries = params.manifest_parameters(ctx)
     assert ("offload_staging_limit", ParameterScope.DEPLOYMENT, 96) in entries
     restored = defaults.from_manifest({k: v for k, _, v in entries}).tiered_moe_offload
@@ -76,6 +78,16 @@ def test_staging_limit_never_grows_a_smaller_recipe_capacity(tmp_path, limit, ex
     assert base.config.extents_dir == att.config.extents_dir
     assert "tiered_moe_staging_limit" not in base.identity_fields()
     assert (base.identity_fields() == identity) == (limit is None)
+
+
+@pytest.mark.parametrize("limit", [64, 72, 96, 128])
+def test_limit_matches_a_recipe_with_that_capacity(tmp_path, limit):
+    group = TieredMoeOffloadParameters(enabled=True, predictor_mode="none", staging_limit=limit)
+    capped = _attach(group, tmp_path).config
+    sized = _attach(replace(group, staging_limit=None), tmp_path, decode=limit, prefill=limit).config
+    assert replace(capped, staging_limit=None) == sized
+    assert (capped.prefill_wave_cap, capped.min_bypass) == (sized.prefill_wave_cap, sized.min_bypass) == (
+        limit // 2, limit)
 
 
 @pytest.mark.parametrize("limit", [0, 1, 257, True])

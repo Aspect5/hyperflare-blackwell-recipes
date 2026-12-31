@@ -1134,6 +1134,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled:
             return ["shared slab extents"] if self._has_user_extents_dir else []
         mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
+        if self.staging_limit is not None:
+            mode = f"{mode}, at most {self.staging_limit} temporary expert slots"
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]

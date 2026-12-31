@@ -204,14 +204,19 @@ alongside universal `ignition` flags (`--max-concurrency`,
   default. Omitting the flag keeps both defaults.
 
   The temporary slots hold one decode pass or two consecutive prefill
-  waves. A smaller limit can leave more of the device pool available for
-  persistent experts. It can also increase the number of passes and change
-  floating-point reduction order. With 128 slots and six routes per token,
-  `--offload-staging-limit 96` still fits 16 rows in one demand-only decode
-  pass. A limit of 16 sends that batch through tiled execution. Other
-  constraints such as predictor width can select tiled execution even when
-  all routes fit. The limit preserves checkpoint precision and request
-  concurrency.
+  waves. A smaller limit can leave more of the device pool for persistent
+  experts. It can also add passes and change floating-point reduction order.
+  With 128 slots and six routes per token, `--offload-staging-limit 96` still
+  fits 16 rows in one demand-only decode pass. A limit of 16 sends that batch
+  through tiled execution. Other constraints such as predictor width can
+  select tiled execution even when all routes fit. The limit preserves
+  checkpoint precision and request concurrency.
+
+  Keep the limit at 64 or higher when a predictor is active. Tiled passes
+  skip the lookahead predictor, and a batch is tiled when its row count times
+  `top_k` exceeds the limit. Fewer than 64 temporary slots also turn off
+  lookahead copies into those slots, which offload can use when host memory
+  does not hold every expert.
 - **`--online-mxfp8` / `--online-mxfp8-scope`:** Converts eligible BF16
   projections to MXFP8 at load time (scope choices are recipe-specific).
 - **`--draft-head-quantization` / `--draft-body-quantization` /
