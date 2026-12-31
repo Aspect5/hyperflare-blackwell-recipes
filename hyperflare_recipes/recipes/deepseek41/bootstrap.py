@@ -740,6 +740,7 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
     is_exl3: bool = False
+    bvt_tp_degree: int | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -993,14 +994,18 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
-        has_trellismx = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        has_trellismx_sidecar = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        has_trellismx = has_trellismx_sidecar or self.bvt_tp_degree is not None
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 6) if self.is_exl3
+                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
                 else (
-                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                    else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    (1, 2, 3, 6) if self.is_exl3
+                    else (
+                        (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                        else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    )
                 )
             )
         )
@@ -1036,7 +1041,7 @@ class PreparationConfig(BasePreparationConfig):
             validate_trellismx_duo_layout(
                 trellismx_duo_layout=duo_layout,
                 world_size=len(self.devices),
-                trellismx=has_trellismx,
+                trellismx=has_trellismx_sidecar,
                 is_exl3=self.is_exl3,
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
@@ -3539,7 +3544,7 @@ def _prepare_rank_impl(
             _preflight_exl3_engram_tables(metadata_path, manifest)
         tmx_source = (
             None
-            if is_exl3
+            if (is_exl3 or config.bvt_tp_degree is not None)
             else (
                 config.trellismx_source
                 if config.trellismx_source is not None
@@ -4067,7 +4072,7 @@ def _prepare_rank_impl(
             offload_enabled=tiered.enabled,
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
-            trellismx=tmx_source is not None,
+            trellismx=(tmx_source is not None or config.bvt_tp_degree is not None),
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4635,7 +4640,9 @@ def _prepare_rank_impl(
             release_unused()
             torch.cuda.empty_cache()
 
-        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
+            config.bvt_tp_degree is not None and not config.tiered_moe_offload.enabled
+        )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,
