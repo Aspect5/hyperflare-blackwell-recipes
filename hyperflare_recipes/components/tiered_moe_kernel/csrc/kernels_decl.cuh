@@ -82,7 +82,13 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> unpack_scratch = c10::nullopt,
     int atoms_per_expert = 0, int hidden_size = 0, int canonicalize_ram = 0,
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
-    int share_expert_slots = 0
+    int share_expert_slots = 0, int64_t draft_bytes = 0
+);
+
+void tiered_moe_draft_lease(
+    torch::Tensor meta, std::vector<torch::Tensor> state, torch::Tensor lease,
+    torch::Tensor pool, torch::Tensor offsets, torch::Tensor sizes, torch::Tensor checks,
+    int64_t target_bytes, int step, c10::optional<torch::Tensor> status
 );
 
 void tiered_moe_demand_and_remap(

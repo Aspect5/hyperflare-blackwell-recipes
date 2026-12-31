@@ -70,6 +70,14 @@ class PreparedDraft:
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
+        self._lease_runtime = None
+        if any(getattr(getattr(getattr(layer, "experts", None), "experts", None),
+                       "_is_offloaded_layer_scales", False) for layer in getattr(weights, "layers", ())):
+            from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+            offload = TieredMoeRuntime.from_weights(weights)
+            if getattr(offload, "draft_lease", None) is not None:
+                self._lease_runtime = offload
         self.policy = policy
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
@@ -238,6 +246,9 @@ class PreparedDraft:
         self.scratch = self.metadata = self.head_hidden = None
 
     def __call__(self, metadata):
+        if getattr(self, "_lease_runtime", None) is not None:
+            ids = self._lease_runtime.enter_draft_lease(metadata.token_ids, reader=True)
+            metadata = dataclasses.replace(metadata, token_ids=ids)
         if self.glue_pass2:
             metadata = dataclasses.replace(metadata, state_rows=torch.ops.flare.snapshot(metadata.state_rows))
         embedding = (

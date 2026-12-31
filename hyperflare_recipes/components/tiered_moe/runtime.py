@@ -16,7 +16,11 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.tiered_moe.draft_lease import (
+    PAGE_BYTES, allocate_pool, append_draft_extents, trellis_pool_units,
+)
 from hyperflare_recipes.components.tiered_moe.ops import (
+    _op_draft_lease,
     _op_embed_prefetch,
     _op_join_predict,
     _op_set_tok_surv,
@@ -42,7 +46,6 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     default_predictor_revision,
     quantize_rowwise_int8_packed,
     resolve_predictor_weights,
-    trellis_min_dummy_pool_bytes,
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
@@ -467,20 +470,8 @@ class TieredMoeRuntime:
             self.direct_pool_nvfp4 = False
             self.direct_pool_w4a8_decode = False
             self.all_decode_direct_pool_w4a8 = False
-            unit_bytes = 2 << 20  # 2 MiB VMM unit granularity for exact variable-rate packing
-            max_units = (self.layout.total_model_bytes + unit_bytes - 1) // unit_bytes
-            prep_bytes = min(
-                self.layout.total_model_bytes,
-                max(config.s_active_max, 64) * self.layout.max_slab_bytes,
-            )
-            min_dummy_bytes = trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
-            prep_units = min(
-                max_units,
-                max((min_dummy_bytes + unit_bytes - 1) // unit_bytes, (prep_bytes + unit_bytes - 1) // unit_bytes),
-            )
-            pool_shape = (prep_units, unit_bytes)
-            pool_units = prep_units
-            pool_maximum = max_units
+            unit_bytes, pool_units, pool_maximum = trellis_pool_units(config, self.layout)
+            pool_shape = (pool_units, unit_bytes)
         else:
             assert isinstance(self.layout, ExpertSlabLayout)
             slab_bytes = self.layout.slab_bytes
@@ -495,18 +486,22 @@ class TieredMoeRuntime:
             pool_maximum = total_experts
             unit_bytes = slab_bytes
 
+        self.draft_lease = getattr(packer, "draft_lease", None)
+        self.draft_bytes = 0
         if core_storage is not None:
-            vmm_cap_bytes = min(192 << 30, core_storage.RESERVATION_BYTES // 4)
-            pool_maximum = min(pool_maximum, max(pool_units, vmm_cap_bytes // unit_bytes))
-            self.device_pool = core_storage.device_allocate(
-                "tiered_moe_device_pool",
-                shape=pool_shape,
-                dtype=torch.uint8,
-                group="DEVICE_POOL",
-                maximum=pool_maximum,
-                units=pool_units,
-                minimum=pool_units,
-            )
+            if self.draft_lease is None:
+                self.device_pool = allocate_pool(core_storage, unit_bytes, pool_units, pool_maximum)
+            else:
+                if not config.share_expert_slots or self.seg_names:
+                    raise ValueError("draft lending requires a shared directory with private segments")
+                self.device_pool = self.draft_lease.pool
+                self.draft_bytes = self.draft_lease.prefix.numel()
+                self.draft_checks = persistent_zeros(
+                    (self.draft_bytes // PAGE_BYTES,), dtype=torch.int64, device=self.device,
+                )
+                self.draft_state = persistent_copy(torch.full((4,), -1, dtype=torch.int32, device=self.device))
+                for tensor in (self.draft_checks, self.draft_state):
+                    record_numeric_tensor(tensor)
             self.control_region = core_storage.host_allocate(
                 "tiered_moe_control",
                 shape=(self.control_bytes,),
@@ -1052,7 +1047,7 @@ class TieredMoeRuntime:
         if max_ram == 0:
             if self.is_trellis_p8:
                 assert isinstance(self.layout, TrellisSlabLayout)
-                max_ram = self.layout.total_model_bytes
+                max_ram = self.layout.total_model_bytes + self.draft_bytes
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
                 max_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
@@ -1086,6 +1081,12 @@ class TieredMoeRuntime:
     ) -> tuple[dict[str, TuningGraph], dict[str, tuple[TunedBinding, ...]]]:
         """Capture tiered_moe_init into a startup TuningGraph executed after Helios maps pools."""
         L, E = self.config.num_layers, self.config.num_experts
+        if self.draft_lease is not None:
+            # Save the final representation after graph preparation, including any in-place packing.
+            self.dir_path, self.seg_paths, checks = append_draft_extents(
+                self.draft_lease.prefix, self.dir_path, self.seg_paths, L * E,
+            )
+            self.draft_checks.copy_(checks)
         min_bypass = max(self.config.s_active_max, self.config.top_k * 8)
         atoms_per_expert = self.atoms_per_expert
         atom_bytes = self.atom_bytes
@@ -1118,8 +1119,14 @@ class TieredMoeRuntime:
                     self.device_pool, self.trellis_unpack_scratch,
                     atoms_per_expert, self.config.hidden_size, 1,
                     self.comp_slot_expected,
-                    int(self.config.share_expert_slots),
+                    int(self.config.share_expert_slots), self.draft_bytes,
                 )
+                if self.draft_lease is not None:
+                    self.mod.tiered_moe_draft_lease(
+                        self.dir_meta, self._state_reads, self.draft_state, self.device_pool,
+                        self.vram_slot_byte_off, self.rate_bytes, self.draft_checks,
+                        self.layout.total_model_bytes, 0, self.init_status,
+                    )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
                 self.mod.tiered_moe_init(
@@ -1217,6 +1224,16 @@ class TieredMoeRuntime:
             1 if (self.ctx_mode == 1 and self.has_ctx_h0_null) else 0,
             0,
         )
+
+    def enter_draft_lease(self, tokens: torch.Tensor, *, reader: bool) -> torch.Tensor:
+        """Make a draft reader or width-one decoder depend on the directory transition."""
+        step = 2 if reader else int(tokens.numel() > self.draft_lease.max_users)
+        out_tokens = torch.empty_like(tokens)
+        _op_draft_lease(
+            self.dir_meta, self._state_reads, self.draft_state, self.device_pool, self.vram_slot_byte_off,
+            self.rate_bytes, self.draft_checks, self.layout.total_model_bytes, step, self.cache_dir, tokens, out_tokens,
+        )
+        return out_tokens
 
     def prepare_step_context(
         self,

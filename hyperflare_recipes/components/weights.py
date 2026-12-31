@@ -2165,7 +2165,7 @@ class DirectWeightLoader:
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
                          swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
-                         weight_pack: str | None = None):
+                         weight_pack: str | None = None, matrix_allocator=None):
         """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
 
         The first two projection names fill the first and second w13 halves in that
@@ -2257,6 +2257,10 @@ class DirectWeightLoader:
             reuse13[1] and scale_compression is None) else (torch.zeros if padded_local != local else torch.empty)
         alloc_s2 = (persistent_zeros if padded_local != local else persistent_empty) if (
             reuse2[1] and scale_compression is None) else (torch.zeros if padded_local != local else torch.empty)
+        if matrix_allocator is not None:
+            if padded_local != local or not reuse13[0] or not reuse2[0]:
+                raise ValueError("fixed expert addresses require in-place matrix packing without padding")
+            alloc13 = alloc2 = matrix_allocator
         w13 = alloc13((count, w1_rows, hidden_size // 2), dtype=torch.uint8, device=self.device)
         w2 = alloc2((count, hidden_size, padded_local // 2), dtype=torch.uint8, device=self.device)
         s13 = alloc_s13((count, w1_rows, hidden_size // group), dtype=scale_dtype, device=self.device)
@@ -2445,7 +2449,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
-        shared_columns=None, weight_pack: str | None = None,
+        shared_columns=None, weight_pack: str | None = None, matrix_allocator=None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -2478,6 +2482,8 @@ class DirectWeightLoader:
         geometry = dict(hidden_size=hidden_size, intermediate_size=intermediate_size,
                         intermediate_range=intermediate_range, swiglu_limit=swiglu_limit,
                         scale_name=scale_name)
+        if matrix_allocator is not None:
+            geometry["matrix_allocator"] = matrix_allocator
         if not any(encoded) and scale_compression is None:
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                                          projection_names=projection_names, shared_columns=shared_columns,
@@ -2506,7 +2512,7 @@ class DirectWeightLoader:
         intermediate_range=None, swiglu_limit=None,
         projection_names=("gate_proj", "up_proj", "down_proj"), scale_name="weight_scale",
         weight_name="weight", activation="silu", activation_mode="a8",
-        weight_pack: str | None = None,
+        weight_pack: str | None = None, matrix_allocator=None,
     ):
         """Load MXFP4-CSF experts, keeping scales compressed or expanding once at load.
 
@@ -2551,9 +2557,12 @@ class DirectWeightLoader:
                                       packing=packing, n64_repack=local % 128 == 64)
         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
                                      packing=packing, n64_repack=local % 128 == 64)
-        w13 = (persistent_empty if reuse13[0] else torch.empty)(
+        if matrix_allocator is not None and not (reuse13[0] and reuse2[0]):
+            raise ValueError("fixed expert addresses require in-place matrix packing")
+        allocate = persistent_empty if matrix_allocator is None else matrix_allocator
+        w13 = (allocate if reuse13[0] else torch.empty)(
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = (persistent_empty if reuse2[0] else torch.empty)(
+        w2 = (allocate if reuse2[0] else torch.empty)(
             (count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
         for index, prefix in enumerate(prefixes):
             for projection, destination, rows, columns in (

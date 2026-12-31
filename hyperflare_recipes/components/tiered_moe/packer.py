@@ -1619,6 +1619,7 @@ class TieredExpertExtentPacker:
         self._trellis_atom_writers: dict[int, _TrellisAtomWriterState] = {}
         self._trellis_layer_dir_entries: list[list[tuple[int, int, int]]] = []
         self._trellis_dummy_pool: torch.Tensor | None = None
+        self.draft_lease = None
         self._sfb_reuse = False
         self._sfb_writer = _SegmentWriterState()
         self._sfb_seg_dir: Path | None = None

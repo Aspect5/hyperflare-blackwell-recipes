@@ -54,6 +54,7 @@ def _build(kernel_cache: Path, major: int, minor: int):
     gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
     sources = [
         str(csrc_dir / "directory_init.cu"),
+        str(csrc_dir / "draft_lease.cu"),
         str(csrc_dir / "demand_and_wait.cu"),
         str(csrc_dir / "prefill_planner.cu"),
         str(csrc_dir / "predictor_int8.cu"),

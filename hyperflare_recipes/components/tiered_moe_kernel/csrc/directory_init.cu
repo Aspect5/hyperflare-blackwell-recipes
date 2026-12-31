@@ -624,7 +624,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     int32_t* status_out,
     int L, int E, int num_rates, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
     CanonicalAtomConfig atom_cfg,
-    int hidden_size
+    int hidden_size, uint64_t draft_bytes
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
@@ -678,7 +678,8 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
     const int64_t avg_slab = static_cast<int64_t>(total_model_bytes / static_cast<uint64_t>(total_exp));
 
-    const uint64_t dev_pool_bytes = hdr->device_pool_bytes;
+    if (hdr->device_pool_bytes < draft_bytes) { *status_out = 1; return; }
+    const uint64_t dev_pool_bytes = hdr->device_pool_bytes - draft_bytes;
     const uint64_t host_pool_bytes = hdr->host_pool_bytes;
     const int64_t min_step_slots = min(static_cast<int64_t>(E), static_cast<int64_t>(min(s_active_max, MAX_STAGING_SLOTS)));
     if (dev_pool_bytes < static_cast<uint64_t>(min_step_slots) * static_cast<uint64_t>(max_slab)) {
@@ -794,7 +795,7 @@ __global__ void tiered_moe_init_varrate_kernel(
 
     // Assign contiguous VRAM slot IDs and exact 4 KiB-aligned byte offsets
     int64_t v_slot_cur = 0;
-    uint64_t v_byte_cur = 0;
+    uint64_t v_byte_cur = draft_bytes;
     for (int l = 0; l < L; ++l) {
         m_vram_base(dir_meta, l) = v_slot_cur;
         int64_t l_tot = 0;
@@ -1604,8 +1605,10 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> unpack_scratch,
     int atoms_per_expert, int hidden_size, int canonicalize_ram,
     c10::optional<torch::Tensor> comp_slot_expected,
-    int share_expert_slots
+    int share_expert_slots, int64_t draft_bytes
 ) {
+    TORCH_CHECK(draft_bytes == 0 || (share_expert_slots && draft_bytes > 0 && draft_bytes % 4096 == 0),
+                "draft expert storage requires shared slots and a page-aligned prefix");
     TORCH_CHECK(share_expert_slots == 0 || share_expert_slots == 1,
                 "share_expert_slots must be zero or one");
     TORCH_CHECK(!share_expert_slots || atoms_per_expert == 0,
@@ -1677,7 +1680,7 @@ void tiered_moe_init_varrate(
             comp_expected_ptr,
             status_out.data_ptr<int32_t>(),
             L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
-            atom_cfg, hidden_size);
+            atom_cfg, hidden_size, draft_bytes);
     };
     if (share_expert_slots) launch.template operator()<true>();
     else launch.template operator()<false>();

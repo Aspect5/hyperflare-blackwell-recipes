@@ -13867,6 +13867,9 @@ class PreparedDecoder:
         steer_views = self._steering_scale_views(token_scale)
         dev = metadata.token_ids.device
         offload_runtime = getattr(self, "_offload_runtime", None)
+        if getattr(offload_runtime, "draft_lease", None) is not None and self.mode == "decode":
+            ids = offload_runtime.enter_draft_lease(metadata.token_ids, reader=False)
+            metadata = replace(metadata, token_ids=ids)
         has_draft_ctx = draft_ctx is not None
         defer_l15_publish = bool(getattr(self, "defer_l15_engram_publish", False))
         if prepublished_raw_history is not None:

@@ -109,6 +109,27 @@ def _wait_n_cmds_read(active_reads: list[torch.Tensor]) -> torch.Tensor | None:
     return active_reads[4] if len(active_reads) >= 5 else None
 
 
+@torch.library.custom_op("flare::tiered_moe_draft_lease", mutates_args=("dir_meta", "lease", "out_tokens"))
+def _op_draft_lease(
+    dir_meta: torch.Tensor, state_reads: list[torch.Tensor], lease: torch.Tensor, device_pool: torch.Tensor,
+    offsets: torch.Tensor, sizes: torch.Tensor, checks: torch.Tensor, target_bytes: int, step: int,
+    cache_dir: str, tokens: torch.Tensor, out_tokens: torch.Tensor,
+) -> None:
+    _kernel_mod(cache_dir).tiered_moe_draft_lease(
+        dir_meta, state_reads, lease, device_pool, offsets, sizes, checks, target_bytes, step, None,
+    )
+    # Keep a data dependency on the transition even if compilation reorders
+    # independent target and draft work. No token value changes.
+    out_tokens.copy_(tokens)
+
+
+@_op_draft_lease.register_fake
+def _fake_draft_lease(
+    dir_meta, state_reads, lease, device_pool, offsets, sizes, checks, target_bytes, step, cache_dir, tokens, out_tokens,
+):
+    return None
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_demand_and_remap",
     mutates_args=("dir_meta", "active_count", "out_local_ids", "out_weights"),

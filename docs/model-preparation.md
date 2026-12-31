@@ -177,7 +177,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   between layers by the recent rounds that used them and turns off lookahead
   copies. It supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
-  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
+  can use; startup prints the reason. With a DSpark drafter, its experts share the
+  pool: after 32 decode rounds too wide to draft, their memory holds target
+  experts until the next drafted round. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
