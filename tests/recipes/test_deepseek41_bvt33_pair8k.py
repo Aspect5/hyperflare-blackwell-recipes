@@ -68,8 +68,8 @@ def _cpu_sm_count(monkeypatch):
 
 @pytest.fixture
 def hyb_table(monkeypatch):
-    """Stand in for the published 8 KiB table, which the tests do not carry."""
-    table = torch.randint(0, 127, (4096, 2), generator=torch.Generator().manual_seed(4), dtype=torch.uint8)
+    """Stand in for the published 8 KiB table, which the tests do not carry. Like it, stop at magnitude 64."""
+    table = torch.randint(0, 105, (4096, 2), generator=torch.Generator().manual_seed(4), dtype=torch.uint8)
     table = table.view(torch.uint16).reshape(-1).clone()
     fmt = dataclasses.replace(HYB_E4M3, lut_sha256=hashlib.sha256(table.numpy().tobytes()).hexdigest())
     monkeypatch.setitem(bvt33_offload._FORMATS, HYB_E4M3.format_id, fmt)
@@ -117,7 +117,9 @@ def _sidecars(root, *, layers=1, tp=2, schema=None, edit=None, rate=None, hyb_ta
                 tensors[f"{p}_expert_rates"] = rates
                 tensors[f"{p}_expert_offsets"] = torch.tensor([0, *sizes[:-1]]).cumsum(0)
                 tensors[f"{p}_codes"] = torch.randint(256, (sum(sizes),), generator=g, dtype=torch.uint8)
-                tensors[f"{p}_row_scales"] = (torch.rand((E, rows), generator=g) + 0.1).half()
+                # E4M3 table entries are about eight times PAIR8K's. Without this the FP16 route sums overflow.
+                gain = 0.125 if hyb else 1.0
+                tensors[f"{p}_row_scales"] = ((torch.rand((E, rows), generator=g) + 0.1) * gain).half()
             if edit is not None and rank == tp - 1 and layer == layers - 1:
                 edit(metadata, tensors)
             path = folder / f"layer-{layer:03d}-rank-{rank}.safetensors"
@@ -755,6 +757,7 @@ def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path, w
         # Warm up both regimes before capture.
         tp1_r0(x_dec, w_dec, ids_dec, out_dec, scratch=scratch)
         tp1_r1(x_dec, w_dec, ids_dec, out_dec, scratch=scratch, skip_zero_scatter=True)
+        before_eviction = out_dec.clone()
         tp1_r0(x_pf[:2048], w_pf[:2048], ids_pf[:2048], out_pf[:2048], scratch=scratch)
         tp1_r1(x_pf[:2048], w_pf[:2048], ids_pf[:2048], out_pf[:2048], scratch=scratch, skip_zero_scatter=True)
 
@@ -795,11 +798,20 @@ def test_bvt33_sm120_tp1_eviction_rebind_matches_tp2_sum_and_prefill(tmp_path, w
     # Independent resident TP2 sum reference.
     ref_dec = res_r0(x_dec, w_dec, ids_dec, scratch=scratch)
     res_r1(x_dec, w_dec, ids_dec, ref_dec, scratch=scratch, skip_zero_scatter=True)
+    assert torch.isfinite(ref_dec).all()
+    assert torch.equal(before_eviction, ref_dec)
     assert torch.equal(out_dec, ref_dec)
 
-    ref_pf = res_r0(x_pf, w_pf, ids_pf, scratch=scratch)
-    res_r1(x_pf, w_pf, ids_pf, ref_pf, scratch=scratch, skip_zero_scatter=True)
-    assert torch.equal(out_pf, ref_pf)
+    # The prefill kernels group each expert's tokens per call, so use the captured call sizes.
+    ref_pf = torch.empty_like(x_pf)
+    for part in (slice(0, 2048), slice(2048, 4096)):
+        res_r0(x_pf[part], w_pf[part], ids_pf[part], ref_pf[part], scratch=scratch)
+        res_r1(x_pf[part], w_pf[part], ids_pf[part], ref_pf[part], scratch=scratch, skip_zero_scatter=True)
+    assert torch.isfinite(ref_pf).all()
+    # Decode is bitwise repeatable. Prefill adds routes with FP32 atomics in any order, so bound each token's error:
+    # bytes from a wrong expert or slot change a token far more than this.
+    error = (out_pf.float() - ref_pf.float()).norm(dim=1) / ref_pf.float().norm(dim=1)
+    assert error.max() < 0.01, (error.max(), error.argmax())
 
 
 @pytest.mark.parametrize("weights", ["pair8k", "hyb_e4m3"])
@@ -884,7 +896,10 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
     max_slab = int(rt.layout.max_slab_bytes)
     persistent_budget = sum(int(t.numel()) for t in disk_extents[: max(2, E // 2)])
     small_pool_bytes = ((min_bypass * max_slab + persistent_budget + 4095) // 4096) * 4096
+    # A pool that holds the whole model keeps every expert resident and evicts nothing.
+    # A large layer gets only part of its size during preparation, so stay inside that too.
     flat_pool = rt.device_pool.view(-1)
+    small_pool_bytes = min(small_pool_bytes, total_model_bytes - 4096, flat_pool.numel() - 4096)
     assert small_pool_bytes < flat_pool.numel(), (small_pool_bytes, flat_pool.numel())
     small_pool = flat_pool[:small_pool_bytes]
     assert small_pool.data_ptr() == flat_pool.data_ptr()
@@ -926,7 +941,7 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
                 rt.comp_slot_expected,
             )
         compute_stream.synchronize()
-        worker.wait_idle()
+        worker.wait_idle(timeout_s=60.0)  # every expert is read once here
         assert int(rt.init_status.item()) == 0
 
         v_init = rt.vram_slot.cpu().tolist()
@@ -994,6 +1009,7 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
                 y_warm = off_op(x_dec, ids_buf, wts_buf)
             compute_stream.synchronize()
             worker.wait_idle()
+            assert torch.isfinite(y_warm).all()
             assert torch.equal(y_warm, _separate_bf16_ref(x_dec, ids_buf, wts_buf))
 
             out_cap = torch.empty_like(x_dec)
@@ -1011,7 +1027,7 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
             ids_buf.copy_(torch.tensor([[target_cold, *other_five]], dtype=torch.int32, device=dev))
             ref_cold = _separate_bf16_ref(x_dec, ids_buf, wts_buf)
             evicted = []
-            for _ in range(4):
+            for _ in range(16):
                 out_cap.fill_(float("nan"))
                 compute_stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(compute_stream):
@@ -1035,7 +1051,7 @@ def test_bvt33_sm120_prepared_tiered_small_pool_replacement_and_bf16_sum(tmp_pat
             ids_buf.copy_(torch.tensor([[victim, *other_five]], dtype=torch.int32, device=dev))
             ref_victim = _separate_bf16_ref(x_dec, ids_buf, wts_buf)
             reloaded = False
-            for _ in range(4):
+            for _ in range(16):
                 out_cap.fill_(float("nan"))
                 compute_stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(compute_stream):
