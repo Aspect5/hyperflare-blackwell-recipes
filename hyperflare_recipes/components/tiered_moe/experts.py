@@ -38,6 +38,11 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     require_nvfp4_w1_rows,
     validate_and_slice_resident_csf,
 )
+from hyperflare_recipes.components.tiered_moe.ordered_bvt import (
+    _op_finish_bvt_routes,
+    _op_start_bvt_routes,
+    use_ordered_bvt,
+)
 from hyperflare_recipes.components.tiered_moe.ordered_p8 import (
     _op_finish_p8_routes,
     _op_start_p8_routes,
@@ -91,6 +96,9 @@ class PreparedTieredRoutedExperts:
     accepts_draft_ctx: ClassVar[bool] = True
     _is_functional: bool = True
     _ordered_plan: bool = False
+    # Byte offset of every BVT part inside its expert, [parts, experts]. None for TrellisMX.
+    # The layer that sets it also binds the parts when the experts run in a single pass.
+    _part_offsets: torch.Tensor | None = None
 
     @classmethod
     def from_offloaded_scales(
@@ -818,7 +826,17 @@ class PreparedTieredRoutedExperts:
         self._example_local_weights = None
         return self
 
+    def _bvt_experts(self) -> tuple[PreparedRoutedExperts, ...]:
+        """Prepared calls whose outputs add up to this layer's experts."""
+        assert self.staged is not None
+        return (self.staged,)
+
     def _finalize_ordered_p8(self) -> None:
+        if self._part_offsets is not None:
+            self._ordered_plan = use_ordered_bvt(
+                self._bvt_experts(), self.tokens, self.top_k, self._hidden_size, self._part_offsets, self._layer_w2_base,
+            )
+            return
         self._ordered_plan = use_ordered_p8(
             self.staged, self.tokens, self.top_k, self._hidden_size, self._layer_w13_base_upload, self._layer_w2_base,
         )
@@ -1115,13 +1133,21 @@ class PreparedTieredRoutedExperts:
                         self._layer_handle, E, rt.cache_dir,
                     )
                     route_bytes = local_ids.numel() * source.size(1) * 4
+                    # TrellisMX adds one FP32 plane. BVT needs two FP16 planes for each prepared call.
+                    planes = 1 if self._part_offsets is None else len(self._bvt_experts())
                     resident = torch.empty(
-                        self.staged.workspace_nbytes + route_bytes, dtype=torch.uint8, device=source.device,
+                        self.staged.workspace_nbytes + planes * route_bytes, dtype=torch.uint8, device=source.device,
                     )
-                    _op_start_p8_routes(
-                        source, local_ids, local_weights, self._layer_w13_base_upload,
-                        self._layer_w2_base, resident, self.staged.plan.handle,
-                    )
+                    if self._part_offsets is None:
+                        _op_start_p8_routes(
+                            source, local_ids, local_weights, self._layer_w13_base_upload,
+                            self._layer_w2_base, resident, self.staged.plan.handle,
+                        )
+                    else:
+                        _op_start_bvt_routes(
+                            source, local_ids, self._layer_w13_base_upload, self._part_offsets,
+                            self._layer_w2_base, resident, [p.plan.handle for p in self._bvt_experts()],
+                        )
                     wait_op = _op_wait_and_bind_p8_late
                     wait_extra = (resident, finish_weights)
                 wait_op(
@@ -1135,10 +1161,17 @@ class PreparedTieredRoutedExperts:
                 if ordered:
                     assert resident is not None
                     output = torch.empty_like(source, memory_format=torch.contiguous_format)
-                    _op_finish_p8_routes(
-                        source, local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
-                        self._layer_w2_base, resident, output, self.staged.plan.handle,
-                    )
+                    if self._part_offsets is None:
+                        _op_finish_p8_routes(
+                            source, local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
+                            self._layer_w2_base, resident, output, self.staged.plan.handle,
+                        )
+                    else:
+                        _op_finish_bvt_routes(
+                            local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
+                            self._part_offsets, self._layer_w2_base, resident, output,
+                            [p.plan.handle for p in self._bvt_experts()],
+                        )
                     return output
                 return self.staged(
                     source, local_ids, local_weights,

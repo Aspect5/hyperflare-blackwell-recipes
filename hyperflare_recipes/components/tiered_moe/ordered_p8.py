@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Keep FP32 expert results across a transfer wait and reduce in the original route order."""
+"""Keep per-route expert results across a transfer wait and reduce in the original route order."""
 
 from __future__ import annotations
 
@@ -33,10 +33,11 @@ def _restore_routes(ready_ids, ready_weights, ready_words, ids, weights, words, 
 def _restore(ready_ids, ready_weights, ready, ids, weights, late):
     if (
         ids.ndim != 2 or ids.dtype != torch.int32 or weights.shape != ids.shape or weights.dtype != torch.float32
-        or late.ndim != 2 or late.shape[0] != ids.numel() or late.dtype != torch.float32
+        or late.ndim != 2 or late.shape[0] != ids.numel() or late.dtype not in (torch.float32, torch.float16)
+        or late.shape[1] * late.element_size() % 4
         or ready_ids.shape != ids.shape or ready_ids.dtype != torch.int32
         or ready_weights.shape != weights.shape or ready_weights.dtype != torch.float32
-        or ready.shape != late.shape or ready.dtype != torch.float32
+        or ready.shape != late.shape or ready.dtype != late.dtype
     ):
         raise ValueError("the two P8 passes require matching route tensors")
     buffers = (ready_ids, ready_weights, ready, ids, weights, late)
@@ -46,9 +47,10 @@ def _restore(ready_ids, ready_weights, ready, ids, weights, late):
     if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
         raise ValueError("P8 route buffers must be disjoint")
     # Copy bits without loading masked ready rows or adding zeros to valid results.
-    hidden = late.size(1)
+    words = [t.view(torch.int32) for t in buffers]
+    hidden = words[-1].size(1)
     grid = (ids.numel() * triton.cdiv(hidden, 1024),)
-    _restore_routes[grid](*(t.view(torch.int32) for t in buffers), hidden, num_warps=4)
+    _restore_routes[grid](*words, hidden, num_warps=4)
 
 
 def ordered_p8_layout(spec, rows):
