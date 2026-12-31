@@ -70,7 +70,9 @@ jobs:
   pytest:
     needs: [resolve-depends-on]
     if: ${{ !cancelled() }}
-    # Two runners keep the suites inside the time limit. Give each new suite one part.
+    # Two runners keep the suites inside the time limit. Steps up to the Depends-On
+    # overrides set up both runners. Every step after that needs an `if:` naming one
+    # part, because a step without one runs in both.
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +118,7 @@ jobs:
             --python .venv/bin/python \
             --workdir "${RUNNER_TEMP}/depends-on-src"
       - name: Verify ignition CLI entrypoint exposes official recipes
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
