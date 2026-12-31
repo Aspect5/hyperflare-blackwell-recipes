@@ -6823,3 +6823,125 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
     finally:
         worker6.stop()
         control6.close()
+
+
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(kernel_mod, int8):
+    """The learned predictor must score and fetch a disk-only expert when a partial variable-rate
+    host tier mirrors device memory, so that the two capacities add up to more than the layer."""
+    from hyperflare_recipes.components.tiered_moe_offload import quantize_rowwise_int8_packed
+
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E, H, D, R_in, E_dim, D_attn = 4, 64, 32, 32, 16, 16, 256
+    s_active = 4
+    rate_list = [4096, 8192]
+    num_rates = len(rate_list)
+    expert_rates = [(layer + e) % 2 for layer in range(L) for e in range(E)]
+    gen = torch.Generator().manual_seed(906)
+    disk_extents = [
+        torch.randint(1, 255, (rate_list[rate],), dtype=torch.uint8, generator=gen) for rate in expert_rates
+    ]
+    # Per layer: 28 device experts, and 40 host slots that mirror them. 28 + 40 > 64, yet 24 are disk-only.
+    host_pool_bytes = 960 * 1024
+    (
+        control, device_pool, status_out, layer_weights, priority_order,
+        vram_slot_byte_off, ram_slot_byte_off, state, canon_meta, _active,
+    ) = _alloc_varrate_harness(
+        device=device, L=L, E=E, num_rates=num_rates,
+        device_pool_bytes=s_active * max(rate_list) + 672 * 1024, s_active=s_active,
+    )
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    worker = _VarRateHostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_extents=disk_extents, host_pool_bytes=host_pool_bytes,
+    )
+    worker.start()
+    try:
+        compute_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, rate_bytes,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:], status_out,
+                L, E, num_rates, L * E, L * E, s_active, s_active,
+                *canon_meta,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert status_out.item() == 0
+
+        target_layer = 1
+        assert int(state[2][16 + 4 * target_layer + 1].item()) == 28
+        assert int(state[2][16 + 4 * target_layer + 3].item()) == 40
+        vram = state[3].cpu().tolist()
+        ram = state[4].cpu().tolist()
+        disk_only = [e for e in range(E) if vram[E + e] < 0 and ram[E + e] < 0]
+        mirrored = [e for e in range(E) if vram[E + e] >= 0 and ram[E + e] >= 0]
+        assert len(disk_only) == 24 and mirrored
+        target, stale = disk_only[:2]
+
+        def zeros(*shape):
+            return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+        def ones(*shape):
+            return torch.ones(shape, dtype=torch.bfloat16, device=device)
+
+        def weight(tensor):
+            return quantize_rowwise_int8_packed(tensor) if int8 else tensor
+
+        shared_w = [
+            zeros(D, H), zeros(D, E_dim), ones(D), ones(D),
+            zeros(D, 2 * D), zeros(D), zeros(D, 2 * D), zeros(D), zeros(D, 2 * D), zeros(D),
+            ones(D), zeros(D_attn, D), zeros(2 * D_attn, D), zeros(D, D_attn),
+        ]
+        for _ in range(5):  # Four recurrent blocks, then the second-horizon block.
+            shared_w.extend([ones(D), zeros(D, D), zeros(D), zeros(D, D), zeros(D), zeros(D, D)])
+        shared_w = [weight(t) if t.ndim == 2 else t for t in shared_w]
+
+        # A resident expert pairs with the target, so the top-2 margin threshold falls below both.
+        q_nvme_b = torch.full((E,), -5.0, dtype=torch.bfloat16, device=device)
+        q_nvme_b[target] = 9.0
+        q_nvme_b[mirrored[0]] = 8.0
+        logits = torch.zeros((2 * 8 * E + 4 * 8 * D + 2 * 8 * 512,), dtype=torch.float32, device=device)
+        # Skipped kernels would leave these behind and send the stale winner to the transfer ring.
+        logits[8 * E + stale] = 10000.0
+        feat = torch.full((2, 8, D), 777.0, dtype=torch.bfloat16, device=device)
+
+        cmds_before = len(worker.commands_seen)
+        compute_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_predict_shadow_recur_and_issue(
+                *state,
+                ones(1, H),
+                torch.tensor([[0, 1]], dtype=torch.int32, device=device),
+                torch.full((1, 2), 0.5, dtype=torch.float32, device=device),
+                torch.tensor([1], dtype=torch.int32, device=device),
+                feat, logits,
+                torch.zeros((8, D), dtype=torch.float32, device=device),
+                torch.zeros((L, 2, 8, D_attn), dtype=torch.float32, device=device),
+                shared_w, weight(zeros(R_in, H)), weight(zeros(D, R_in)), ones(D),
+                weight(zeros(E, E_dim)), zeros(4, D), zeros(4, D),
+                weight(zeros(E, H)), None, weight(zeros(E, D)), zeros(E),
+                0, -1, 0,
+                zeros(D), zeros(D), weight(zeros(E, H)), None, weight(zeros(E, D)), q_nvme_b,
+                target_layer, 2,
+                2, 0, 48, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0, 0.0, 1, 2,
+                *canon_meta,
+                vram_slot_byte_off=vram_slot_byte_off, ram_slot_byte_off=ram_slot_byte_off,
+                expert_rate_all=expert_rate_all, rate_bytes=rate_bytes, num_rates=num_rates,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+
+        assert (feat[1, 0] != 777.0).all(), "second-horizon features were not computed"
+        assert logits[8 * E : 9 * E].argmax().item() == target
+        fetched = [cmd[1] for cmd in worker.commands_seen[cmds_before:] if cmd[0] == OPCODE_DISK_TO_HOST]
+        assert fetched == [target_layer * E + target]
+    finally:
+        worker.stop()
+        control.close()

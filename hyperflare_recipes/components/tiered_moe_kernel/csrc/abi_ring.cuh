@@ -404,8 +404,9 @@ __device__ __forceinline__ bool is_varrate_disjoint_pool(
     const int64_t bypass_cap = dir_meta[6];
     const int64_t total_ram = dir_meta[4];
     if (bypass_base <= 0 || bypass_cap <= 0 || total_ram <= 0) return false;
-    return (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]))
-        || (total_ram < bypass_base);
+    // The control header is host memory, so read it only when device metadata cannot decide.
+    return (total_ram < bypass_base)
+        || (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]));
 }
 
 struct VarrateDisjointFlags {
@@ -490,6 +491,10 @@ __device__ __forceinline__ bool layer_no_second_horizon_needed(
     const int64_t rcap = m_ram_cap(const_cast<int64_t*>(dir_meta), layer);
     // A calibrated second head can still prefetch host hits into device memory.
     if (rcap >= E) return vcap <= 0 || vcap >= E;
+    if (rcap <= 0) return true;
+    // Every block runs this guard. Whether the tiers are disjoint, which can take a host read,
+    // only matters when their capacities would add up to more than the layer.
+    if (vram_slot_byte_off != nullptr && (vcap >= E || vcap + rcap <= E)) return vcap >= E;
     const auto flags = query_varrate_disjoint_flags(
         reinterpret_cast<const ControlHeader*>(control), dir_meta, vram_slot_byte_off, vcap, rcap, E);
     return layer_no_nvme_needed(vcap, rcap, E, vram_slot_byte_off != nullptr, flags.varrate_full_fit);
