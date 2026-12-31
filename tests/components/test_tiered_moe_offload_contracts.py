@@ -1124,6 +1124,38 @@ def test_count_expert_steps_counts_each_expert_once_per_step():
     assert count_expert_steps(_recorded_steps(), num_experts=4).tolist() == [[0, 1, 2, 1], [2, 2, 2, 2]]
 
 
+def test_documented_recorder_counts_decode_routes_of_a_transformers_model():
+    from transformers import Glm4MoeConfig, Glm4MoeForCausalLM
+
+    guide = (Path(__file__).parents[2] / "docs/model-preparation.md").read_text()
+    code = guide.split("### Offload placement from recorded routes")[1].split("```python\n")[1].split("\n\n\ncounts = ")[0]
+    recorder = {}
+    exec(code, recorder)
+    torch.manual_seed(0)
+    # Layer zero is dense, so the table holds the two layers that route.
+    model = Glm4MoeForCausalLM(Glm4MoeConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=32, moe_intermediate_size=16, num_hidden_layers=3,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=16, n_routed_experts=8, num_experts_per_tok=2,
+        first_k_dense_replace=1, eos_token_id=None, pad_token_id=0)).eval()
+    for layer in model.model.layers[1:]:
+        torch.nn.init.normal_(layer.mlp.gate.weight)
+    expected = torch.zeros((2, 8), dtype=torch.int64)
+
+    def count(layer):
+        def hook(_module, args, out):
+            if args[0].shape[-2] == 1:
+                expected[layer] += torch.bincount(out[-1].flatten(), minlength=8)
+        return hook
+
+    for index, layer in enumerate(model.model.layers[1:]):
+        layer.mlp.gate.register_forward_hook(count(index))
+    prompts = [torch.randint(1, 64, (1, 5)) for _ in range(2)]
+    counts = count_expert_steps(recorder["decode_steps"](model, prompts, max_new_tokens=6), num_experts=8)
+    # The prompt pass yields the first new token, which leaves five decode steps for each prompt.
+    assert counts.sum(dim=1).tolist() == [2 * 5 * 2] * 2
+    assert torch.equal(counts, expected)
+
+
 @pytest.mark.parametrize("steps,experts,reason", [
     ([], 4, "at least one valid row"),
     ([(torch.zeros((1, 1, 1), dtype=torch.int32), 0)], 4, "at least one valid row"),

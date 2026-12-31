@@ -385,6 +385,7 @@ def write_offload_placement(
 
     Keeping an expert resident avoids its size in transfers for every step that requests it, so the bytes
     avoided per resident byte are that step count. The ranking therefore holds for experts of any size.
+    Each layer's share of the pool is its share of all counts and does not depend on expert sizes.
     ``predictor`` names a learned predictor checkpoint whose other tensors are copied unchanged.
     """
     from safetensors import safe_open

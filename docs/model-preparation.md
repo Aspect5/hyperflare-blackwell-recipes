@@ -225,19 +225,34 @@ alongside universal `ignition` flags (`--max-concurrency`,
 An offload deployment starts with the experts that its placement table ranks
 first. Without a table, every layer gets an equal share of the pool and lower
 expert IDs load first. To rank experts by a representative workload instead,
-record the routed expert IDs of each step and write a table offline:
+record routed expert IDs from a Transformers model whose routers return them
+last, and write a table offline:
 
 ```python
 import torch
 from hyperflare_recipes.components.expert_placement import count_expert_steps, write_offload_placement
 
-# Each step holds CPU IDs shaped [layers, rows, top_k] and its number of valid rows.
-# Row 3 of the first step is padding.
-steps = [
-    (torch.tensor([[[1, 2], [1, 2], [-1, -1]], [[0, 2], [3, 1], [-1, -1]]]), 2),
-    (torch.tensor([[[2, 3], [2, 3]], [[0, 2], [3, 1]]]), 2),
-]
-write_offload_placement("placement.safetensors", count_expert_steps(steps, num_experts=4))
+
+def decode_steps(model, prompts, max_new_tokens=256):
+    """Yield the routed expert IDs of each decode step, with one sequence per step."""
+    gates = [layer.mlp.gate for layer in model.model.layers if hasattr(layer.mlp, "gate")]
+    routes = []
+    hooks = [gate.register_forward_hook(lambda _m, _args, out: routes.append(out[-1].cpu())) for gate in gates]
+    try:
+        for input_ids in prompts:
+            routes.clear()
+            model.generate(input_ids, max_new_tokens=max_new_tokens)
+            for i in range(0, len(routes), len(gates)):
+                ids = torch.stack(routes[i : i + len(gates)])  # [layers, rows, top_k]
+                if ids.shape[1] == 1:  # A prompt pass has a row for each token.
+                    yield ids, 1
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+counts = count_expert_steps(decode_steps(model, prompts), num_experts=num_experts)
+write_offload_placement("placement.safetensors", counts)
 ```
 
 ```sh
@@ -245,17 +260,22 @@ write_offload_placement("placement.safetensors", count_expert_steps(steps, num_e
   --offload-predictor none --offload-predictor-weights placement.safetensors
 ```
 
-List layers in the model's packed order and exclude shared experts. `steps` can
-be an iterator, so the recording need not fit in memory. The counts here are
-`[[0, 1, 2, 1], [2, 2, 2, 2]]`. The first layer gets a third of the pool and
-ranks experts 2, 1, 3, then 0. Every layer needs at least one request.
+`prompts` holds tokenized prompts of batch size one and more than one token.
+Recordings from another source work too: list layers in the model's packed order,
+exclude shared experts, and give each step's IDs with its number of valid rows.
+A step counts an expert once however many rows use it. A long prompt pass
+requests nearly every expert, so it adds little to the ranking.
+
+Each layer's share of the pool is proportional to its total count, and its
+experts load from the highest count down. Every layer needs at least one
+request. The same table works for any mix of expert sizes and on every rank. It
+sets only the initial contents, and later replacement follows demand.
 
 A table without predictor tensors works with `--offload-predictor none` or
 `direct`. To keep a learned predictor, pass its checkpoint as `predictor=...`;
-the output then holds that checkpoint with its placement replaced. The table
-sets only the initial contents, and later replacement follows demand. It
-applies to any mix of expert sizes and to every rank. Exports record the table
-by path, so `write_offload_placement` refuses to overwrite a file.
+the output then holds that checkpoint with its placement replaced. Exports
+record the table by path, so `write_offload_placement` refuses to overwrite a
+file.
 
 ## Official recipe catalog
 
