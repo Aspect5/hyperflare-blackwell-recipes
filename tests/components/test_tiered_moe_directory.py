@@ -86,6 +86,20 @@ int main() {
             if (ram_inclusive && (admit_score[i] & 2)) assert(admit_score[i] == 3);
         }
     }
+
+    // Equal weights can also fill a layer whose experts are all small. The first
+    // layer needs 32 of its 44 pages and leaves room for six more two-page experts.
+    {
+        float layer_weights[L] = {1, 1};
+        for (int i = 0; i < total_exp; ++i) expert_rate_all[i] = i / E;
+        std::fill_n(dir_meta, sizeof(dir_meta) / sizeof(*dir_meta), 0);
+        int32_t admit_score[total_exp]{};
+        int64_t vram_slot_byte_off[total_exp]{}, ram_slot_byte_off[total_exp]{};
+        const uint64_t persist_vram_bytes = 88 * page, host_pool_bytes = 0;
+""" + variable + r"""
+        assert(m_vram_cap(dir_meta, 0) == E && m_vram_cap(dir_meta, 1) == 28);
+        assert(vram_used_bytes == persist_vram_bytes && total_ram_slots == 0);
+    }
 }
 """
     path = tmp_path / "partition.cpp"
