@@ -196,7 +196,7 @@ class PreparedTieredRoutedExperts:
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
-        self._has_size_classes = bool(getattr(runtime, "has_size_classes", False))
+        self._has_size_classes = bool(getattr(runtime, "has_size_classes", self._is_trellis_p8))
         if self._has_size_classes and not self._is_trellis_p8:
             raise ValueError(f"no tiered expert binding for format {runtime.layout.format_id!r}")
         if self._has_size_classes:
