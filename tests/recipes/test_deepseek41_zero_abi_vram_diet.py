@@ -450,14 +450,16 @@ def test_shared_column_reads_caps_tight_trellismx_to_32mib(monkeypatch) -> None:
     assert tight_loader.load_experts(["mtp.0.experts"], (0, 1152), draft=True) == "loaded_draft_experts"
     assert recorded_shared[-1] is None
 
-    # Standard (non-tight) TrellisMX loader retains full expert staging capacity (> 32 MiB).
+    # A TrellisMX loader with more than 100 GiB for residents retains full expert staging capacity (> 32 MiB).
     tmx_std_loader = ds_weights.DeepSeekWeightLoader.__new__(ds_weights.DeepSeekWeightLoader)
     tmx_std_loader.peers = ("grp", "peer")
     tmx_std_loader.shard = SimpleNamespace(world_size=2)
     tmx_std_loader.shared_columns = None
     tmx_std_loader.config = SimpleNamespace(text=text_cfg)
     tmx_std_loader.trellismx_source = object()
-    tmx_std_loader.policy = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True)
+    tmx_std_loader.policy = DeepSeek41TP3Policy.resolve(
+        world_size=2, trellismx=True, resident_budget_bytes=101 << 30
+    )
     tmx_std_loader.device = torch.device("cpu")
     tmx_std_loader._shared_reads()
     assert captured_caps[-1] > (32 << 20)
