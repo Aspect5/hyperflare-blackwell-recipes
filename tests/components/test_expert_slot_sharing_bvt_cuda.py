@@ -39,12 +39,16 @@ class _BvtHarness(base._Harness):
     two_passes = True
 
     def __init__(self, mod, share: bool, parts: int):
-        self.parts, self.init_args = parts, {"atoms_per_expert": parts, "needs_unpack": 0}
+        # Two parts need a tile count, sizes that split into 4 KiB parts, and one disk extent for each part.
+        self.parts, self.init_args = parts, {"atoms_per_expert": parts, "needs_unpack": 0, "hidden_size": 64}
         device = torch.device("cuda:0")
         part = torch.tensor(base.RATE_BYTES, dtype=torch.int64, device=device) // parts
         self.part_bytes, self.w1_bytes = part, part * 2 // 3
         self.bypassed = self.passes = 0
         super().__init__(mod, share)
+
+    def _extents(self):
+        return [part for w in self.weights for part in w.chunk(self.parts)]
 
     def _tables(self):
         return [torch.full((base.EXPERTS,), -1, dtype=torch.int64, device=self.device) for _ in range(2 * self.parts)]
@@ -174,8 +178,13 @@ class _BvtHarness(base._Harness):
         self._check_idle()
 
 
+def _sizes(parts: int) -> list[int]:
+    return [12288 * parts, 24576 * parts]
+
+
 @pytest.fixture(params=[1, 2], ids=["one_part", "two_parts"])
-def parts(request):
+def parts(request, monkeypatch):
+    monkeypatch.setattr(base, "RATE_BYTES", _sizes(request.param))
     return request.param
 
 
@@ -267,6 +276,7 @@ def test_sharing_copies_less_than_fixed_slots(kernel_mod, parts):
 
 
 def _failed_copy(cache_dir, parts):
+    base.RATE_BYTES = _sizes(parts)  # a fresh process, without the fixture
     h = _BvtHarness(init_tiered_kernel(cache_dir), True, parts)
     missing = next(e for e in range(base.EXPERTS) if e not in h.resident())
     h.worker.fail = True
