@@ -4,7 +4,8 @@
 """Run the tiled TrellisMX kernels with shared slots on the host, with a simulated copy worker.
 
 With early copies, a step also asks for one expert of the next layer, as ``direct-one`` does. The
-code that sends, keeps and publishes that copy is the production code as well.
+code that sends, keeps and publishes that copy is the production code as well. Steps of up to eight rows
+use the demand kernel instead of the tiled ones, and follow the same rules.
 """
 
 from pathlib import Path
@@ -37,7 +38,7 @@ using std::min;
 #define __restrict__
 #define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 constexpr int THREADS = 32;         // stands in for the block's 256 threads
-constexpr int SMEM_CAP = 1024;
+constexpr int SMEM_CAP = 1024, MAX_STAGING_SLOTS = 256;
 constexpr uint32_t PRIO_DEMAND = 0, PRIO_PREFETCH = 1;
 struct Id { int x; };
 thread_local Id threadIdx, blockIdx;
@@ -224,9 +225,70 @@ void set_loan(bool on) {
     std::fill(content + SLOTS, content + CAP, GARBAGE);
     for (int x = 0; x < L * E; ++x) CHECK(vram_slot[x] < SLOTS);
 }
+// The join: copy an early expert to its resident slot, then make it visible.
+void keep_and_publish(int layer) {
+    const early::Record rec = early_state[layer & 1];
+    const bool kept = rec.phase == early::consumed && rec.reserved >= 0;
+    if (kept) {
+        CHECK(!reading.count(rec.reserved) && vram_owner[rec.reserved] == -1);
+        content[rec.reserved] = GARBAGE;
+    }
+    launch([&] { early_keep_kernel(dir_meta, pool, early_state, vram_slot_byte_off, CAP, layer, E); });
+    if (kept) {
+        const auto* bytes = reinterpret_cast<const int32_t*>(pool + rec.destination);
+        CHECK(std::all_of(bytes, bytes + rec.bytes / 4, [&](int32_t x) { return x == rec.index; }));
+        content[rec.reserved] = int(rec.index);
+        if (rec.reserved >= SLOTS) ++kept_on_loan;
+    }
+    const early::Directory directory{dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
+        vram_slot_cookie, ram_slot_cookie, nullptr, nullptr, comp_slot_expected};
+    early_publish_kernel(&control, comp, directory, vram_pin_step, early_state, layer, E, layer == L - 1);
+    check_directory();
+    if (layer == L - 1) CHECK(!early_state[0].phase && !early_state[1].phase && copies.empty());
+}
+void ask(int layer, int guess, CanonicalAtomConfig atoms) {
+    if (guess < 0) return;
+    const int idx = (layer + 1) * E + guess, host = ram_slot[idx];
+    // The two conditions of the kernel's filter that this world can break.
+    if (vram_slot[idx] < 0 && (ram_slot_comp[host] < 0 || comp[ram_slot_comp[host]] >= ram_slot_cookie[host]))
+        send_guess_kernel(&control, comp, layer + 1, guess, atoms);
+}
+// One step of up to eight rows: every copy lands before any expert runs.
+int narrow_step(int layer, const std::vector<int>& routes, int guess) {
+    const int rows = int(routes.size()) / TOP_K, before = sent;
+    CHECK(rows <= 8);
+    std::vector<float> weights(routes.size(), 1.f), w(routes.size());
+    std::vector<int32_t> ids(routes.size());
+    CanonicalAtomConfig atoms{0, 0, 0};
+    const auto& rec = early_state[layer & 1];
+    if (rec.phase && comp[rec.ticket] >= uint64_t(rec.cookie) && std::count(routes.begin(), routes.end(), int(rec.index % E))) ++in_first_pass;
+    for (int e : routes) if (e >= 0 && vram_slot[layer * E + e] >= 0) reading.insert(vram_slot[layer * E + e]);
+    int32_t active_count, active[BYPASS], gather[BYPASS], wait[BYPASS];
+    uint64_t cookies[BYPASS];
+    launch([&] { tiered_moe_demand_and_remap_kernel(
+        reinterpret_cast<uint8_t*>(&control), comp, dir_meta, vram_slot, ram_slot, inflight_slot, inflight_is_bypass, inflight_comp,
+        inflight_cookie, ram_inflight_slot, ram_inflight_comp, ram_inflight_cookie, admit_score, vram_owner, vram_last_use,
+        vram_pin_step, vram_slot_comp, vram_slot_cookie, ram_owner, ram_last_use, ram_slot_comp, ram_slot_cookie,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, comp_slot_expected, routes.data(), weights.data(), nullptr,
+        ids.data(), w.data(), &active_count, active, gather, wait, cookies, nullptr, layer, E, rows, TOP_K, BYPASS, -1, 0, 1,
+        atoms, vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, RATES, 1, early_state); });
+    check_directory();
+    CHECK(ids == routes);
+    CHECK(std::set<int>(active, active + active_count).size() == size_t(active_count));
+    for (int u = 0; u < active_count; ++u) {
+        CHECK(content[gather[u]] == layer * E + active[u] && wait[u] == -1);
+        reading.insert(gather[u]);
+    }
+    for (int e : routes) CHECK(e < 0 || std::count(active, active + active_count, e));
+    ask(layer, guess, atoms);
+    keep_and_publish(layer);
+    reading.clear();
+    return sent - before;
+}
 // One tiled step. Returns the number of copies it sent.
 // With early copies, `guess` is the expert asked for from the next layer.
 int step(int layer, const std::vector<int>& routes, int guess = -1) {
+    if (NARROW) return narrow_step(layer, routes, guess);
     const int rows = int(routes.size()) / TOP_K, before = sent;
     std::vector<float> weights(routes.size(), 1.f), w0(routes.size()), ww(routes.size());
     std::vector<int32_t> p0(routes.size()), wi(routes.size());
@@ -253,12 +315,7 @@ int step(int layer, const std::vector<int>& routes, int guess = -1) {
         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, layer_w13_base_upload, layer_w2_base,
         layer, E, rows, TOP_K, WAVE, atoms, RATES, EARLY ? early_state : nullptr); });
     check_directory();
-    if (guess >= 0) {
-        const int idx = (layer + 1) * E + guess, host = ram_slot[idx];
-        // The two conditions of the kernel's filter that this world can break.
-        if (vram_slot[idx] < 0 && (ram_slot_comp[host] < 0 || comp[ram_slot_comp[host]] >= ram_slot_cookie[host]))
-            send_guess_kernel(&control, comp, layer + 1, guess, atoms);
-    }
+    ask(layer, guess, atoms);
     if (EARLY && early_state[layer & 1].phase == early::consumed) ++in_first_pass;
     use(p0);
     int32_t active_flag, active_count, active_ids[WAVE], gather[WAVE];
@@ -275,26 +332,7 @@ int step(int layer, const std::vector<int>& routes, int guess = -1) {
         for (auto it = reading.begin(); it != reading.end();) it = *it >= SLOTS - BYPASS && *it < SLOTS ? reading.erase(it) : std::next(it);
         use(wi);
     }
-    if (EARLY) {
-        const early::Record rec = early_state[layer & 1];
-        const bool kept = rec.phase == early::consumed && rec.reserved >= 0;
-        if (kept) {
-            CHECK(!reading.count(rec.reserved) && vram_owner[rec.reserved] == -1);
-            content[rec.reserved] = GARBAGE;
-        }
-        launch([&] { early_keep_kernel(dir_meta, pool, early_state, vram_slot_byte_off, CAP, layer, E); });
-        if (kept) {
-            const auto* bytes = reinterpret_cast<const int32_t*>(pool + rec.destination);
-            CHECK(std::all_of(bytes, bytes + rec.bytes / 4, [&](int32_t x) { return x == rec.index; }));
-            content[rec.reserved] = int(rec.index);
-            if (rec.reserved >= SLOTS) ++kept_on_loan;
-        }
-        const early::Directory directory{dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
-            vram_slot_cookie, ram_slot_cookie, nullptr, nullptr, comp_slot_expected};
-        early_publish_kernel(&control, comp, directory, vram_pin_step, early_state, layer, E, layer == L - 1);
-        check_directory();
-        if (layer == L - 1) CHECK(!early_state[0].phase && !early_state[1].phase && copies.empty());
-    }
+    if (EARLY) keep_and_publish(layer);
     for (size_t i = 0; i < routes.size(); ++i) CHECK(seen[i] == (routes[i] >= 0));
     reading.clear();
     return sent - before;
@@ -383,11 +421,12 @@ def _between(text: str, start: str, end: str) -> str:
     return text[text.index(start):text.index(end, text.index(start))]
 
 
-@pytest.mark.parametrize("layers,wave_cap,early,lent", [
-    (3, 8, 0, 0), (3, 16, 0, 0), (1, 8, 0, 0), (1, 16, 0, 0), (3, 12, 1, 0), (4, 12, 1, 0),
-    (3, 8, 0, 1), (3, 12, 1, 1), (4, 12, 1, 1),
+@pytest.mark.parametrize("layers,wave_cap,early,lent,narrow", [
+    (3, 8, 0, 0, 0), (3, 16, 0, 0, 0), (1, 8, 0, 0, 0), (1, 16, 0, 0, 0), (3, 12, 1, 0, 0), (4, 12, 1, 0, 0),
+    (3, 8, 0, 1, 0), (3, 12, 1, 1, 0), (4, 12, 1, 1, 0),
+    (3, 12, 1, 0, 1), (3, 12, 1, 1, 1), (4, 12, 1, 1, 1),
 ])
-def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path, layers, wave_cap, early, lent):
+def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path, layers, wave_cap, early, lent, narrow):
     cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         pytest.skip("C++ compiler unavailable")
@@ -399,6 +438,10 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     kernels = _between(planner, "// ==================== TrellisMX P8 Resident-First",
                        "__global__ void tiered_moe_add_bf16_if_active_kernel(")
     demand, predictor = (csrc / "demand_and_wait.cu").read_text(), (csrc / "predictor_int8.cu").read_text()
+    # Shared slots return before the per-layer replacement code. The all-resident shortcut doesn't apply either.
+    start = _between(demand, "__global__ void tiered_moe_demand_and_remap_kernel(", "    // Phase 2: Parallel Pass 1")
+    shortcut = _between(start, "    // Zero-SMEM, single-warp fast path", "    __shared__ int16_t s_exp_to_loc[")
+    kernels += start.replace(shortcut, "") + "}\n"
     kernels += _between(demand, "__global__ void early_keep_kernel(", "void tiered_moe_early_keep(")
     guess = _between(predictor, "        const int parity = target_layer & 1;", "    const int64_t slab_bytes = dir_meta[2];\n    const uint64_t epoch")
     kernels += GUESS.replace("BODY", guess)
@@ -414,6 +457,6 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     program = tmp_path / "shared_overlap.cpp"
     program.write_text(PREAMBLE + directory + atoms + pool + WORLD + kernels + DRIVER)
     binary = tmp_path / "shared_overlap"
-    subprocess.run([cxx, "-std=c++20", "-O1", "-pthread", "-w", f"-DLAYERS={layers}", f"-DWAVE_CAP={wave_cap}", f"-DEARLY={early}", f"-DLENT={lent}", str(program), "-o", str(binary)], check=True)
+    subprocess.run([cxx, "-std=c++20", "-O1", "-pthread", "-w", f"-DLAYERS={layers}", f"-DWAVE_CAP={wave_cap}", f"-DEARLY={early}", f"-DLENT={lent}", f"-DNARROW={narrow}", str(program), "-o", str(binary)], check=True)
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
