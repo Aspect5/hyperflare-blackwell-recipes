@@ -60,9 +60,15 @@ __device__ __forceinline__ void invalidate_failed_transfer(
     }
 }
 
-// Shared slots have a complete, immutable host mirror. Even for two atoms the
-// transfer is one contiguous HOST_TO_DEV command. Retire it in demand or in
-// the BVT33 binder, never both. A retained slot changes owner only on success.
+// Few-row demand has exclusive use of the ring until the binder returns.
+// Keep W2b outside the published range until the prefix receipt arrives so
+// the host's 16 MiB H2D batches cannot combine the two copies.
+constexpr int split_last_slab = 2;
+constexpr int bind_miss_w1 = 2;
+constexpr int bind_miss_w2 = 3;
+
+// A prefix permits W1 reads only. Keep both tickets and the reservation
+// live until the complete copy has succeeded.
 __device__ __forceinline__ void finish_shared_copy(
     ControlHeader* hdr, uint64_t* comp, uint32_t comp_slots, bool is_dev,
     const int64_t* meta, int idx, int e, int u, int s, int64_t expected,
@@ -72,20 +78,24 @@ __device__ __forceinline__ void finish_shared_copy(
     int32_t* ram_slot_comp, const uint64_t* ram_slot_cookie,
     uint8_t* vram_slot_n_cmds, uint8_t* ram_slot_n_cmds,
     int32_t* wait_comp_slots, uint64_t* wait_cookies, uint8_t* wait_n_cmds,
-    early::Record* claim
+    early::Record* claim, bool prefix_only = false
 ) {
     const int r = ram_slot[idx];
     const int cs = wait_comp_slots[u];
     const uint64_t ck = wait_cookies[u];
+    const uint8_t commands = wait_n_cmds ? wait_n_cmds[u] : 1;
     if (s < 0 || s >= meta[3] || r < 0 || r >= meta[4] ||
         vram_owner[s] != -1 || vram_slot[idx] >= 0 || ram_owner[r] != e ||
         !expert_pool::matches(s, expected, meta[3], r, meta[4], ram_slot[idx],
             cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
             ram_slot_comp[r], ram_slot_cookie[r]) ||
-        (wait_n_cmds && wait_n_cmds[u] != 1) ||
-        (vram_slot_n_cmds && vram_slot_n_cmds[s] != 1) ||
-        (ram_slot_n_cmds && ram_slot_n_cmds[r] != 1) ||
-        !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs), 1, ck, is_dev)) __trap();
+        (commands != 1 && commands != 2) ||
+        (commands == 2 && (claim || uint32_t(cs) >= comp_slots / 2 || comp_slots < 4 ||
+                           !vram_slot_n_cmds || !ram_slot_n_cmds)) ||
+        (vram_slot_n_cmds && vram_slot_n_cmds[s] != commands) ||
+        (ram_slot_n_cmds && ram_slot_n_cmds[r] != commands) ||
+        !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs), prefix_only ? 1 : commands, ck, is_dev)) __trap();
+    if (prefix_only) return;
     if (claim) {
         // Demand verified the ring state before forking the predictor.
         // Its cursor and expected cookies may now be changing on the
@@ -255,8 +265,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ int32_t s_U;
     __shared__ uint64_t s_step_clock;
     __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
-    // Shared slots never consult per-layer eviction scores. Use the
-    // same storage to prepare one contiguous copy per demand miss.
+    // Keep one descriptor per miss even when the producer splits the last slab.
+    // Shared slots never consult per-layer eviction scores.
     __shared__ union {
         struct { uint64_t vram[SMEM_CAP], ram[SMEM_CAP]; } scores;
         TransferCommand commands[MAX_STAGING_SLOTS];
@@ -269,6 +279,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ uint64_t s_ring_cap;
     __shared__ uint32_t s_comp_slots;
     __shared__ uint64_t s_start_tail, s_cached_head;
+    __shared__ uint64_t s_prefix_bytes;
     __shared__ int s_claim;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
@@ -404,7 +415,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
         s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
         s_comp_slots = hdr->completion_slots;
-        s_claim = shared_misses;
+        // Keep the no-claim sentinel past the optional W2 ticket at shared_misses.
+        s_claim = shared_misses + 1;
     }
     if (shared_slots) {
         // Only this block produces commands. The consumer can only advance
@@ -425,8 +437,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
     if (shared_slots) {
         const int first = layer * E;
-        if (shared_misses > dir_meta[6] - (early_state ? 2 : 0) || !comp_slot_expected ||
-            static_cast<uint32_t>(shared_misses) > comp_slots / 2) __trap();
+        if (shared_misses > dir_meta[6] - (early_state ? 2 : 0) || !comp_slot_expected) __trap();
         expert_pool::reserve(s_miss_u, shared_misses, first, dir_meta, step_clock, vram_last_use,
                              vram_owner, vram_slot, vram_pin_step, vram_slot_comp, admit_score,
                              expert_rate_all, rate_bytes, vram_slot_byte_off);
@@ -475,6 +486,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         // partition. Every previous owner was published before this launch.
         const expert_pool::DemandBatch batch{uint64_t(dir_meta[11]), comp_slots / 2, s_claim};
         const int submitted = batch.rank(shared_misses);
+        if (uint32_t(submitted) > batch.capacity) __trap();
+        // A prediction keeps its background ticket. Only the last remaining
+        // demand may take a second ticket, with the same cookie as its prefix.
+        const bool split = shared_defer == split_last_slab && submitted && uint32_t(submitted) < batch.capacity;
         if (tid < shared_misses && tid != batch.claim) {
             const int rank = batch.rank(tid);
             const uint32_t ticket = batch.ticket(tid);
@@ -483,34 +498,54 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             const uint64_t prev = prior_cookie(issued, comp_slot_expected[ticket]);
             if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING ||
                 !wait_cookie(hdr, comp, ticket, prev, is_dev)) __trap();
-            scratch.commands[rank] = host_to_dev_command(
+            const bool last = split && rank == submitted - 1;
+            const int rate = last ? expert_rate_all[idx] : 0;
+            if (last && (rate < 0 || rate >= num_rates)) __trap();
+            const auto cmd = host_to_dev_command(
                 idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], ticket, cookie,
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
+            if (last) {
+                // Row zero contains whole slabs. Row one ends after W1b.
+                const uint64_t prefix = rate_bytes[num_rates + rate];
+                const uint32_t second = batch.ticket(shared_misses);
+                const uint64_t prior = prior_cookie(issued, comp_slot_expected[second]);
+                if (prefix <= cmd.nbytes / 2 || !valid_host_to_dev_prefix(cmd, prefix) ||
+                    !wait_cookie(hdr, comp, second, prior, is_dev)) __trap();
+                s_prefix_bytes = prefix;
+                comp_slot_expected[second] = cookie;
+            }
+            scratch.commands[rank] = cmd;
             comp_slot_expected[ticket] = cookie;
             gather_src_slots[u] = s;
             if (shared_defer) inflight_slot[idx] = s;
             wait_comp_slots[u] = ticket;
             wait_cookies[u] = cookie;
-            if (wait_n_cmds) wait_n_cmds[u] = 1;
+            const uint8_t commands = last ? 2 : 1;
+            if (wait_n_cmds) wait_n_cmds[u] = commands;
             vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
             vram_slot_comp[s] = ram_slot_comp[r] = ticket;
-            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 1;
-            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 1;
+            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
+            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
         }
         __syncthreads();
         // One producer owns every mapped store, flush and doorbell.
         if (tid == 0 && submitted) {
             uint64_t tail = s_start_tail, head = s_cached_head;
-            for (int i = 0; i < submitted; ++i) {
+            for (int i = 0; i < submitted - split; ++i) {
                 if (!stage_cmd(hdr, s_ring_cap, tail, head, scratch.commands[i], true)) __trap();
             }
+            if (split) {
+                if (!ring_ensure_space(hdr, s_ring_cap, tail, head, 2, true) ||
+                    !stage_host_to_dev(hdr, s_ring_cap, tail, head, scratch.commands[submitted - 1],
+                                       comp_slots, s_prefix_bytes, true)) __trap();
+            }
             dir_meta[9] += submitted;
-            dir_meta[11] = batch.advance(shared_misses);
+            dir_meta[11] = batch.advance(shared_misses + split);
             dir_meta[14] += submitted;
-            commit_ring_tail(hdr, s_ring_cap, tail);
+            commit_ring_tail(hdr, s_ring_cap, tail - split);
         }
-        // Pass 1 reads only entries with a negative ticket. The binder runs
-        // on the same stream and consumes the live tickets before pass 2.
+        // The resident pass reads only entries with a negative ticket.
+        // The same stream binds misses before their projections.
         if (shared_defer) return;
         __syncthreads();
         if (tid < shared_misses) {
@@ -1800,9 +1835,17 @@ void tiered_moe_demand_and_remap(
     int shared_defer,
     c10::optional<torch::Tensor> early_state
 ) {
-    TORCH_CHECK(shared_defer == 0 || (shared_defer == 1 && direct_p8_mode &&
+    TORCH_CHECK(shared_defer == 0 || ((shared_defer == 1 || shared_defer == split_last_slab) && direct_p8_mode &&
                 vram_slot_byte_off && ram_slot_byte_off && expert_rate_all && rate_bytes),
                 "shared_defer requires direct variable-rate BVT33 demand");
+    if (shared_defer == split_last_slab) {
+        TORCH_CHECK(atoms_per_expert == 2 && route_ids.size(0) <= 4 && tile_start < 0 &&
+                    vram_slot_n_cmds && ram_slot_n_cmds && wait_n_cmds && comp_slot_expected &&
+                    num_rates > 0 && rate_bytes->dim() == 2 && rate_bytes->size(0) == 2 &&
+                    rate_bytes->size(1) == num_rates && rate_bytes->is_contiguous() &&
+                    rate_bytes->device() == dir_meta.device(),
+                    "split BVT33 demand requires two atoms, at most four rows and [slab, prefix] sizes");
+    }
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
         vram_slot, ram_slot,
@@ -2773,9 +2816,8 @@ __global__ void tiered_moe_bind_bvt33_hits_kernel(
 // Zero-unpack BVT33 wait + 64-bit byte-offset binder.
 // Waits on any pending DEMAND cookies, retires inflight directory state, and binds
 // int64 byte offsets directly into DEVICE_POOL for atom 0 (and atom 1 when C=2).
-// When misses_only != 0 (Pass 2 after tiered_moe_bind_bvt33_hits), binds valid >= 0
-// offsets strictly for newly arrived misses (wait_comp_slots[u] >= 0) and writes -1
-// for already-computed hits (and failed transfers).
+// The W1 pass binds whole misses and only the W1 offsets of a split slab.
+// The W2 pass finishes that slab without disturbing the other bindings.
 __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -2836,6 +2878,7 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
 
     const bool full_res = (dir_meta[12] != 0);
     const bool shared_slots = vram_last_use && expert_pool::active(dir_meta, vram_last_use);
+    if (misses_only == bind_miss_w2 && !shared_slots) return;
     const int64_t slab_bytes = dir_meta[2];
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     const bool is_dev = full_res ? false : is_dev_completions(hdr, dev_comp);
@@ -2852,15 +2895,41 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
         if (shared_slots) {
             if (waited_miss) {
                 const bool claimed = early_state && gather_src_slots[u] == early::staging(dir_meta, layer);
+                const bool split = wait_n_cmds && wait_n_cmds[u] == 2;
+                const bool prefix_only = split && misses_only == bind_miss_w1;
+                if (misses_only == bind_miss_w2) {
+                    // An out-of-order W2 wait would spin on an unpublished command.
+                    if (!split || w1_offsets_0[e] < 0 || w1_offsets_1[e] < 0 ||
+                        w2_offsets_0[e] >= 0 || w2_offsets_1[e] >= 0) __trap();
+                } else if (split && !prefix_only) __trap();
                 finish_shared_copy(hdr, comp, comp_slots, is_dev, dir_meta,
                     idx, e, u, gather_src_slots[u], inflight_slot[idx], vram_slot, ram_slot,
                     vram_owner, ram_owner, vram_slot_comp, vram_slot_cookie,
                     ram_slot_comp, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds,
                     wait_comp_slots, wait_cookies, wait_n_cmds,
-                    claimed ? &early_state[layer & 1] : nullptr);
+                    claimed ? &early_state[layer & 1] : nullptr, prefix_only);
+                if (prefix_only) {
+                    const int64_t off = vram_slot_byte_off[gather_src_slots[u]];
+                    const int rate = expert_rate_all[idx];
+                    const int64_t atom = rate_atom_bytes[rate], w1 = rate_w1_bytes[rate];
+                    const uint64_t tail = ld_acquire_sys_u64(&hdr->cmd_tail);
+                    const auto& cmd = ring_ptr(hdr)[tail & (hdr->ring_capacity - 1)];
+                    if (cmd.opcode != OPCODE_HOST_TO_DEV || cmd.priority != PRIO_DEMAND ||
+                        cmd.signal_value != wait_cookies[u] || cmd.extent_id != uint32_t(idx) ||
+                        cmd.completion_slot != comp_group_slot(comp_slots, cs, 1) ||
+                        cmd.device_offset != uint64_t(off + atom + w1) ||
+                        cmd.nbytes != uint64_t(atom - w1)) __trap();
+                    commit_ring_tail(hdr, hdr->ring_capacity, tail + 1);
+                    w1_offsets_0[e] = off;
+                    w1_offsets_1[e] = off + atom;
+                    w2_offsets_0[e] = w2_offsets_1[e] = -1;
+                    continue;
+                }
                 inflight_slot[idx] = -1;
             } else if (inflight_slot[idx] >= 0) {
                 __trap();  // A pending copy cannot be treated as a hit.
+            } else if (misses_only == bind_miss_w2) {
+                continue;
             }
         } else if (waited_miss) {
             if (!wait_cookie_group(
@@ -3001,6 +3070,10 @@ void tiered_moe_wait_and_bind_bvt33(
 ) {
     TORCH_CHECK(!early_state || vram_last_use,
                 "tiered_moe_wait_and_bind_bvt33: early_state requires shared directory tensors");
+    TORCH_CHECK(misses_only >= 0 && misses_only <= bind_miss_w2 &&
+                (misses_only < bind_miss_w1 ||
+                 (w1_offsets_1 && vram_last_use && wait_n_cmds && vram_slot_n_cmds && ram_slot_n_cmds)),
+                "split BVT33 binding requires both atom tables and shared copy counts");
     TORCH_CHECK(vram_last_use.has_value() == vram_slot_cookie.has_value() &&
                 vram_last_use.has_value() == ram_slot_cookie.has_value(),
                 "tiered_moe_wait_and_bind_bvt33: pass the shared directory and both slot cookies together");

@@ -12,15 +12,21 @@ import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession, PreparedCall
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.ops import (
+    BIND_MISS_W1,
+    BIND_MISS_W2,
     FEW_ROW_MAX_TOKENS,
+    SPLIT_LAST_SLAB,
     _op_add_bf16_if_active,
     _op_bind_bvt33_hits,
+    _op_bvt33_few,
     _op_bvt33_tiled_plan,
     _op_bvt33_tiled_wave_prepare,
     _op_demand_and_remap,
@@ -89,10 +95,7 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
 
 
 def _shared_defer(is_bvt33: bool, config: Any) -> int:
-    """1 when the demand kernel leaves shared-slot copies for the bind kernel to wait on and publish.
-
-    The bind kernel completes all pending copies, including when decode runs a single expert pass.
-    """
+    """Leave shared BVT33 copies for the binder to wait on and publish."""
     return int(is_bvt33 and getattr(config, "share_expert_slots", False))
 
 
@@ -889,6 +892,16 @@ class PreparedTieredRoutedExperts:
         self._bound_atom_routes = None
         if self.staged is not None:
             self.staged.functional(session=session)
+            if self._shared_defer and self._joined_atoms and self.tokens <= FEW_ROW_MAX_TOKENS:
+                # No lookahead producer can append to the ring between demand and W1.
+                # Every layer and capacity uses the same two rows of byte counts.
+                rt = self.runtime
+                if not hasattr(rt, "bvt33_demand_bytes"):
+                    rt.bvt33_demand_bytes = persistent_copy(
+                        torch.stack((rt.rate_bytes, rt.rate_atom_bytes + rt.rate_w1_bytes))
+                    )
+                    record_numeric_tensor(rt.bvt33_demand_bytes)
+                self._shared_defer = SPLIT_LAST_SLAB
         elif self._use_direct_pool_decode or self._use_direct_pool_w4a8_decode or self._use_direct_pool_prefill:
             register_finalizer(
                 session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
@@ -917,7 +930,7 @@ class PreparedTieredRoutedExperts:
             rt.vram_slot_byte_off,
             rt.ram_slot_byte_off,
             rt.expert_rate_all,
-            rt.rate_bytes,
+            rt.bvt33_demand_bytes if self._shared_defer == SPLIT_LAST_SLAB else rt.rate_bytes,
             rt.num_rates,
             1,
             self._shared_defer,
@@ -960,8 +973,20 @@ class PreparedTieredRoutedExperts:
             and rt.rate_atom_bytes is not None
         )
         E = rt.config.num_experts
-        # The few-row plan binds hits and misses together before its only expert pass.
-        if (
+
+        def wait_and_bind(ids: torch.Tensor, dep: torch.Tensor, mode: int) -> None:
+            # The wait reads the preceding result and mutates the IDs consumed
+            # by the next projection. Joined routes have their own ID tensor.
+            _op_wait_and_bind_bvt33(
+                rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_w1_bytes, rt.rate_atom_bytes,
+                self._bvt33_w1_offsets_0, self._bvt33_w2_offsets_0, ids, dep,
+                self._layer_handle, E, rt.cache_dir, self._bvt33_w1_offsets_1, self._bvt33_w2_offsets_1,
+                mode, early_state,
+            )
+
+        split = self._shared_defer == SPLIT_LAST_SLAB
+        if split or (
             self._is_functional
             and self.tokens > FEW_ROW_MAX_TOKENS
             and not self.is_tiled_prefill
@@ -989,36 +1014,24 @@ class PreparedTieredRoutedExperts:
             # The binders read physical experts from the active list. Both
             # compute passes use the same routes, expanded for joined atoms.
             stage_ids, stage_weights = self._bvt33_routes(local_ids, local_weights)
+            if split:
+                scratch = torch.empty(self.staged.workspace_nbytes, dtype=torch.uint8, device=source.device)
+                routes = torch.empty((*stage_ids.shape, self._hidden_size), dtype=torch.float16, device=source.device)
+                output = torch.empty_like(source)
+                args = (source, stage_ids, stage_weights, routes, scratch, self.plan.handle)
+                _op_bvt33_few(*args, "resident")
+                wait_and_bind(stage_ids, routes, BIND_MISS_W1)
+                _op_bvt33_few(*args, "w1")
+                wait_and_bind(stage_ids, scratch, BIND_MISS_W2)
+                _op_bvt33_few(*args, "w2", output)
+                return output
             out_hits = self.staged(
                 source,
                 stage_ids,
                 stage_weights,
                 skip_zero_scatter=False,
             )
-            # The wait declares a read of out_hits and a write to the IDs
-            # the miss pass consumes. Joined atoms use a separate ID tensor,
-            # so a dependency on local_ids alone would miss that edge.
-            _op_wait_and_bind_bvt33(
-                rt.dir_meta,
-                rt._state_reads,
-                rt.active_count,
-                rt._active_reads,
-                rt.vram_slot_byte_off,
-                rt.expert_rate_all,
-                rt.rate_w1_bytes,
-                rt.rate_atom_bytes,
-                self._bvt33_w1_offsets_0,
-                self._bvt33_w2_offsets_0,
-                stage_ids,
-                out_hits,
-                self._layer_handle,
-                E,
-                rt.cache_dir,
-                self._bvt33_w1_offsets_1,
-                self._bvt33_w2_offsets_1,
-                1,
-                early_state,
-            )
+            wait_and_bind(stage_ids, out_hits, 1)
             if early_state is not None and early_stream is not None:
                 self._keep_early(early_state, stage_ids, auxiliary_stream=early_stream, wait_main=1)
             _sync_eager_cuda_stream(source)
@@ -1031,27 +1044,7 @@ class PreparedTieredRoutedExperts:
                 output=out_hits,
                 skip_zero_scatter=True,
             )
-        _op_wait_and_bind_bvt33(
-            rt.dir_meta,
-            rt._state_reads,
-            rt.active_count,
-            rt._active_reads,
-            rt.vram_slot_byte_off,
-            rt.expert_rate_all,
-            rt.rate_w1_bytes,
-            rt.rate_atom_bytes,
-            self._bvt33_w1_offsets_0,
-            self._bvt33_w2_offsets_0,
-            local_ids,
-            pred_order_dep,
-            self._layer_handle,
-            E,
-            rt.cache_dir,
-            self._bvt33_w1_offsets_1,
-            self._bvt33_w2_offsets_1,
-            0,
-            early_state,
-        )
+        wait_and_bind(local_ids, pred_order_dep, 0)
         if early_state is not None and early_stream is not None:
             self._keep_early(early_state, local_ids, auxiliary_stream=early_stream, wait_main=1)
         _sync_eager_cuda_stream(source)
@@ -1333,7 +1326,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_bytes,
                 rt.num_rates,
             )
-            demand_extra: tuple[Any, ...] = (*var_args, 1, self._shared_defer, *early_args)
+            demand_extra: tuple[Any, ...] = (*self._varrate_demand_extra(), *early_args)
             if self._is_trellis_p8:
                 p8_unpack_args: tuple[Any, ...] = (
                     (
