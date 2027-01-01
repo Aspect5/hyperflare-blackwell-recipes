@@ -223,10 +223,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     when changing placement.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
-    atoms across offloaded and resident deployments, apply the same host-staging
-    placement (`embed_host`, `vision_host`, `vision_arena_host`,
-    `markov_embed_host`, `engram_staging_host`, `admission_histogram_host`)
-    across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
+    atoms across offloaded and resident deployments. TP1, TP2, and TP3 share
+    the same host-staging settings (`embed_host`, `vision_host`,
+    `vision_arena_host`, `engram_staging_host`, `admission_histogram_host`).
+    Only TP2 and TP3 place the DSpark Markov embedding in host memory
+    (`markov_embed_host`). These exports thin redundant prefill and
     terminal-prefill graph capacities, omit unused `wo_a.values_tiled`
     copies (`tiled=False`) on TP2 resident CuTe-megakernel layers, use compact
     SM oneshot peer buffers (`compact_oneshot=True`) with reduce-scatter-only
