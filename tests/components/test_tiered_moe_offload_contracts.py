@@ -4293,10 +4293,11 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     assert _build("learned", 8).is_tiled_prefill is False
     assert _build("learned", 9).is_tiled_prefill is True
 
-    # With shared slots, wider decode steps compute resident experts while the misses are copied.
+    # With shared slots, every step but a one-row one computes resident experts while the misses are copied.
     for mode in ("none", "learned"):
-        assert _build(mode, 8, share_expert_slots=True).is_tiled_prefill is False
-        assert _build(mode, 9, share_expert_slots=True).is_tiled_prefill is True
+        assert _build(mode, 1, share_expert_slots=True).is_tiled_prefill is False
+        for rows in (2, 3, 8, 9):
+            assert _build(mode, rows, share_expert_slots=True).is_tiled_prefill is True
         assert _build(mode, 21, share_expert_slots=True).is_tiled_prefill is True
 
 

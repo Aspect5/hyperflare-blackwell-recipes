@@ -179,7 +179,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--offload-predictor direct-one`, so `--offload-predictor auto` selects
   `none`. It supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
-  can use; startup prints the reason. Steps of nine or more rows compute
+  can use; startup prints the reason. Steps of two or more rows compute
   the experts already on the GPU while missing ones are copied, then add a
   second pass for the rest in BF16, so the last bits of an answer can depend
   on which experts were already there. Incompatible with `--mixed-prefill` and
@@ -206,9 +206,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   one for the next. A right guess is used from its temporary slot. If the
   layer's replacement rule also gives that expert a resident slot, the bytes
   are copied there on the GPU, so they cross the host link once. A guess never
-  evicts a resident expert. Steps of 9 to 16 rows are tiled in this mode: the
+  evicts a resident expert. Steps of 2 to 16 rows are tiled in this mode: the
   guess is sent before the resident experts run, and one later pass runs the
-  experts that were still being copied. A wrong guess keeps its temporary slot until its
+  experts that were still being copied. A one-row step waits for its copies first. A wrong guess keeps its temporary slot until its
   copy lands, and the last layer waits for any that are left. An export with
   an offloaded draft layer is refused.
 
