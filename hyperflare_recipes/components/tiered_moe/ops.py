@@ -19,6 +19,7 @@ _PRED_PARAMS: dict[int, tuple[float, float, float, float, float, float, float, i
 _PRED_PARAM_HANDLES = itertools.count(1)
 _BVT33_RUNTIMES: dict[int, Any] = {}
 _BVT33_RUNTIME_HANDLES = itertools.count(1)
+FEW_ROW_MAX_TOKENS = 4
 
 
 def register_bvt33_runtime(runtime: Any) -> int:

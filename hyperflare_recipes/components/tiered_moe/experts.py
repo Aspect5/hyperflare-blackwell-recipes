@@ -18,6 +18,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.ops import (
+    FEW_ROW_MAX_TOKENS,
     _op_add_bf16_if_active,
     _op_bind_bvt33_hits,
     _op_bvt33_tiled_plan,
@@ -89,7 +90,7 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
 def _shared_defer(is_bvt33: bool, config: Any) -> int:
     """1 when the demand kernel leaves shared-slot copies for the bind kernel to wait on and publish.
 
-    BVT33 decode computes resident experts while its misses copy. Waiting in the demand kernel would end that overlap.
+    The bind kernel completes all pending copies, including when decode runs a single expert pass.
     """
     return int(is_bvt33 and getattr(config, "share_expert_slots", False))
 
@@ -279,16 +280,18 @@ class PreparedTieredRoutedExperts:
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
-        max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        # The lookahead predictor's scratch holds at most this many rows.
-        self._predictor_fits = self.tokens <= max_dec_toks
-        if self._is_varrate:
-            # Any TrellisMX P8 or BVT33 batch whose worst-case active experts fit within s_active_decode
-            # runs in a single pass, which keeps its misses resident. Multi-wave tiled prefill drops them.
-            # Batches too wide for the predictor scratch skip lookahead, as tiled prefill does.
-            max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
-        self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
-        self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
+        self._predictor_fits = self.tokens <= getattr(runtime.config, "max_decode_tokens", 8)
+        decode_slots = runtime.config.s_active_decode
+        routes = self.tokens * self.top_k
+        if self._is_varrate and self.tokens <= FEW_ROW_MAX_TOKENS:
+            # P8 and BVT33 bind the pool directly. The shared active list has s_active_max
+            # slots and demand deduplicates physical experts before expanding atom routes.
+            routes = min(routes, runtime.config.num_experts)
+            if decode_slots < routes <= runtime.config.s_active_max:
+                decode_slots = routes
+        # A direct pool can retain misses even on batches too wide for predictor scratch.
+        self.is_tiled_prefill = routes > decode_slots or (not self._is_varrate and not self._predictor_fits)
+        self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else decode_slots
         self.reduces_into_shared = False
         # An early copy must be joined before this layer publishes its slot.
         self._supports_defer_join = getattr(runtime, "early_state", None) is None
@@ -816,7 +819,12 @@ class PreparedTieredRoutedExperts:
                 staged_weights = runtime.trellis_layer_experts[layer]
             elif self._is_bvt33:
                 joined = runtime.bvt33_joined_experts[layer]
-                self._joined_atoms = joined is not None and self.tokens <= 16
+                if joined is not None:
+                    atom = bvt_rt.atoms[0]
+                    self._joined_atoms = atom.joined_decode_mode(
+                        self.tokens, experts=atom.experts, top_k=self.top_k, hidden=atom.hidden,
+                        intermediate=atom.intermediate, tiled=self.is_tiled_prefill,
+                    ) is not None
                 staged_weights = joined if self._joined_atoms else runtime.bvt33_layer_experts[layer]
             else:
                 staged_weights = (
@@ -951,8 +959,10 @@ class PreparedTieredRoutedExperts:
             and rt.rate_atom_bytes is not None
         )
         E = rt.config.num_experts
+        # The few-row plan binds hits and misses together before its only expert pass.
         if (
             self._is_functional
+            and self.tokens > FEW_ROW_MAX_TOKENS
             and not self.is_tiled_prefill
             and getattr(self.staged, "supports_preinit_scatter", False)
         ):

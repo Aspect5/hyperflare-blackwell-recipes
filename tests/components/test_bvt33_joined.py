@@ -10,18 +10,21 @@ import torch
 from b12x.moe import fused_moe
 from b12x.preparation import DeviceIdentity
 from hyperflare_recipes.components.bvt_moe import get_bvt33_external_runtime_classes
+from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.experts import _bvt33_atom_routes
 from hyperflare_recipes.components.tiered_moe.packer import (
     BVT33_N32K64_RATE_IDS,
     BVT33_N32K64_RATE_K_STEP,
     Bvt33SlabLayout,
     OffloadedBvt33Layer,
+    TieredMoeConfig,
     bvt33_rate_w1_w2_bytes,
 )
-from hyperflare_recipes.components.tiered_moe.runtime import _bvt33_pool_tables
+from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime, _bvt33_pool_tables
+from ignition.preparation.tuning import RecordedPreparationSession
 
 
-def _pool(n, device, atoms=2):
+def _pool_tables(n, device, atoms=2):
     hidden, inter = 512, 128
     one, two = bvt33_rate_w1_w2_bytes(hidden, inter, 3, 3, gated=True)
     atom_size = one + two
@@ -58,7 +61,11 @@ def _pool(n, device, atoms=2):
         starts = torch.arange(n, dtype=torch.int64, device=device) * size + index * atom_size
         atom.w1_expert_offsets.copy_(starts)
         atom.w2_expert_offsets.copy_(starts + one)
-    return separate, both
+    return separate, both, layer, layout
+
+
+def _pool(n, device, atoms=2):
+    return _pool_tables(n, device, atoms)[:2]
 
 
 def _inputs(n, rows, device):
@@ -112,12 +119,56 @@ def test_bvt33_joined_precision_at_preparation():
             ),
         )
         assert plan.query.regime0_max_r == 96 and plan.query.num_experts == 768
+        assert plan.query.joined_half_topk == 6
         arms = {config.arm for _, config in plan.contract.choices(plan.query, card)}
         assert plan.contract.default_config(plan.query, card).arm in arms
         if rows <= 8:
             assert arms == {"dec_n16"}
         else:
             assert arms <= {"m16_8w", "m16_4w"}
+
+
+def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
+    atoms, joined, layer, layout = _pool_tables(32, torch.device("cpu"))
+    _, multi, attach = get_bvt33_external_runtime_classes()
+    physical = multi(atoms=atoms, tp_rank=0, world_size=1)
+    physical.bind_external_stream_pool(atoms[0].w1_codes)
+    layer.bind_bvt33_runtime(physical, {})
+    rt = TieredMoeRuntime.__new__(TieredMoeRuntime)
+    rt.stream_handle = 0
+    rt.layout, rt.layer_scales = layout, (layer,)
+    rt.is_bvt33 = True
+    rt.k_dma, rt.k_nvme = 2, 4
+    rt.router_weights = rt.router_biases = ()
+    rt.bvt33_layer_experts = (attach(physical, top_k=6, global_intermediate_size=256),)
+    rt.bvt33_joined_experts = (
+        attach(joined, top_k=12, global_intermediate_size=256) if joined is not None else None,
+    )
+    layer.bind_runtime(rt)
+    session = RecordedPreparationSession(
+        device="cpu", checkpoint="synthetic", workload_schema="bvt33", numerical_policy="bf16",
+    )
+    # The small graph needs six physical slots per row even when the expert plan
+    # addresses twelve atom routes. Wider graphs keep the decode capacity.
+    for rows, decode, prefill, tiled in (
+        (1, 6, 6, False), (2, 6, 12, False), (3, 6, 18, False), (4, 6, 24, False),
+        (4, 6, 23, True), (5, 6, 32, True), (5, 32, 32, False), (8, 48, 48, False),
+    ):
+        rt.config = TieredMoeConfig(1, 32, 512, 256, 6, tmp_path, s_active_decode=decode, s_active_prefill=prefill)
+        x, ids, weights = _inputs(32, rows, "cpu")
+        op = PreparedRoutedExperts(
+            x, layer, ids, weights, torch.empty_like(x), session=session, name=f"experts.{rows}.{decode}.{prefill}",
+        )
+        assert op.is_tiled_prefill is tiled
+        assert op.s_active <= rt.config.s_active_max
+        if not tiled:
+            assert op.s_active >= min(32, 6 * rows)
+        use_both = joined is not None and rows <= 4 and not tiled
+        assert op.plan.query.top_k == (12 if use_both else 6)
+        assert op.plan.query.num_experts == (64 if use_both else 32)
+        assert op.staged.experts is (rt.bvt33_joined_experts if use_both else rt.bvt33_layer_experts)[0]
+        if use_both:
+            assert op.plan.query.joined_half_topk == 6
 
 
 def _require_sm120():

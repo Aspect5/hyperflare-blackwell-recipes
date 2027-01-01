@@ -84,6 +84,7 @@ def _bvt33_pool_tables(
         and 2 * n <= getattr(native, "max_joined_experts", 0)
         and isinstance(lay.w1_row_scales_atoms, torch.Tensor)
         and isinstance(lay.w2_row_scales_atoms, torch.Tensor)
+        and callable(getattr(native, "joined_decode_mode", None))
     )
     w1, w2 = (
         persistent_zeros((atoms, n), dtype=torch.int64, device=pool.device) for _ in range(2)
@@ -128,6 +129,8 @@ def _bvt33_pool_tables(
             activation=str(bmeta.get("activation", "silu")),
             swiglu_limit=float(lay.swiglu_limit),
             external_stream_pool=True,
+            # Each atom's weighted sum rounds independently before the final addition.
+            **({"joined_half_topk": int(lay.top_k)} if count == 2 else {}),
         )
         rt_atom.sidecar_manifest_sha256 = str(bmeta.get("sidecar_manifest_sha256", ""))
         for attr in ("pair8k_lut_u8", "gate_up_suh", "down_svh"):

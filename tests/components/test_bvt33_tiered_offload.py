@@ -965,8 +965,8 @@ def test_release_ckpt_scan_bvt_rate_classes() -> None:
 @pytest.mark.parametrize("mode", ("learned", "direct", "none"))
 @pytest.mark.parametrize("splittable", (True, False))
 @pytest.mark.parametrize("share", (False, True))
-def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: str, splittable: bool, share: bool) -> None:
-    """Every predictor mode computes resident experts before it waits for this layer's copies."""
+def test_bvt33_decode_passes(monkeypatch, mode: str, splittable: bool, share: bool) -> None:
+    """Small batches bind every route once. Larger batches can overlap the resident pass with copies."""
     from hyperflare_recipes.components.tiered_moe import experts as experts_mod
     from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
 
@@ -983,12 +983,12 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
             return value
 
     rt = AnyField(
-        config=SimpleNamespace(num_experts=8, predictor_mode=mode, router_score_code=0, max_bg_inflight=4),
+        config=SimpleNamespace(num_experts=16, predictor_mode=mode, router_score_code=0, max_bg_inflight=4),
         step_shadow_params=None,
         early_state=None,
         join_pending_predict=lambda *a, **kw: None,
     )
-    offsets = [torch.zeros(8, dtype=torch.int64) for _ in range(4)]
+    offsets = [torch.zeros(rt.config.num_experts, dtype=torch.int64) for _ in range(4)]
 
     class Staged:
         supports_preinit_scatter = splittable
@@ -1012,17 +1012,31 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
         _bvt33_w1_offsets_0=offsets[0], _bvt33_w2_offsets_0=offsets[1],
         _bvt33_w1_offsets_1=offsets[2], _bvt33_w2_offsets_1=offsets[3],
     )
-    experts(
-        torch.zeros((2, 64), dtype=torch.bfloat16), torch.zeros((2, 2), dtype=torch.int32), torch.full((2, 2), 0.5),
-        defer_join=True,
-    )
+
+    def run():
+        calls.clear()
+        rows = experts.tokens
+        _, pending = experts(
+            torch.zeros((rows, 64), dtype=torch.bfloat16), torch.zeros((rows, 2), dtype=torch.int32),
+            torch.full((rows, 2), 0.5), defer_join=True,
+        )
+        # Shared slots leave copies for the bind kernel in both schedules.
+        assert next(args for name, args in calls if name == "demand_and_remap")[-1] == int(share)
+        wait, = (args for name, args in calls if name == "wait")
+        runs = [args for name, args in calls if name == "experts"]
+        return [name for name, _ in calls], wait, runs, pending
 
     fork = {"learned": ["fork_predict_shadow_recur_handle"], "direct": ["fork_direct_prefetch"], "none": []}[mode]
-    names = [name for name, _ in calls]
-    wait, = (args for name, args in calls if name == "wait")
-    runs = [args for name, args in calls if name == "experts"]
-    # With shared slots the demand kernel must leave the copies to this wait.
-    assert next(args for name, args in calls if name == "demand_and_remap")[-1] == int(share)
+    names, wait, runs, pending = run()
+    assert (pending is not None) == bool(fork)
+    assert names == ["demand_and_remap", *fork, "wait", "experts"]
+    assert wait[11] is rt.feat_scratch and wait[17] == 0
+    assert runs == [(None, False)]
+
+    experts.tokens = 5
+    experts.s_active = experts.tokens * experts.top_k
+    names, wait, runs, pending = run()
+    assert (pending is not None) == bool(fork)
     if splittable:
         assert names == ["demand_and_remap", *fork, "bind_bvt33_hits", "experts", "wait", "experts"]
         # The wait depends on the first pass, binds only the misses, and the second pass adds to its output.
