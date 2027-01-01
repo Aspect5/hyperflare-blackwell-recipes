@@ -71,7 +71,7 @@ jobs:
     needs: [resolve-depends-on]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Fail if Depends-On resolution failed
         if: ${{ needs.resolve-depends-on.result != 'success' }}
