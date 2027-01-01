@@ -152,21 +152,17 @@ def _b12x_p8_supports_reserve_sms() -> bool:
     return isinstance(caps_fields, dict) and "reserve_sms" in caps_fields
 
 
-def _p8_state_supports_skip_zero_scatter(variant, state) -> bool:
-    """Return True when a prepared TrellisMX P8 state supports ``skip_zero_scatter``."""
+def _p8_state_supports_skip_zero_scatter(variant, state, *, per_call: bool = False) -> bool:
+    """Check whether the prepared P8 state accepts a preinitialized output."""
+    # External BVT33 binds skip_zero_scatter per call. Its capacity defaults to
+    # False so that the resident pass initializes the output before misses add to it.
     for obj in (variant, state):
-        if obj is None:
-            continue
-        for attr in ("supports_skip_zero_scatter", "skip_zero_scatter"):
-            val = getattr(obj, attr, None)
-            if val is not None:
-                return bool(val)
-        cfg = getattr(obj, "config", None)
-        if cfg is not None:
-            for attr in ("supports_skip_zero_scatter", "skip_zero_scatter"):
-                val = getattr(cfg, attr, None)
-                if val is not None:
-                    return bool(val)
+        for source in (obj, getattr(obj, "config", None)):
+            supported = getattr(source, "supports_skip_zero_scatter", None)
+            if supported is None and not per_call:
+                supported = getattr(source, "skip_zero_scatter", None)
+            if supported is not None:
+                return bool(supported)
     return _b12x_p8_supports_skip_zero_scatter()
 
 
@@ -1011,15 +1007,17 @@ class PreparedRoutedExperts:
             launch_plan = getattr(scratch_plan, "launch_plan", None)
             caps = getattr(scratch_plan, "caps", None)
             if getattr(self, "_is_trellismx_p8", False):
-                if (
-                    (
-                        getattr(self, "_capacity_skip_zero_scatter", False)
-                        or _is_bvt33_external_experts(self.experts)
-                    )
+                requested = getattr(self, "_capacity_skip_zero_scatter", False)
+                per_call = (
+                    not requested
+                    and getattr(self, "_op_accepts_preinit_kwargs", False)
+                    and _is_bvt33_external_experts(self.experts)
+                )
+                self.supports_preinit_scatter = (
+                    (requested or per_call)
                     and not self.grouped_output
-                    and _p8_state_supports_skip_zero_scatter(variant, state)
-                ):
-                    self.supports_preinit_scatter = True
+                    and _p8_state_supports_skip_zero_scatter(variant, state, per_call=per_call)
+                )
             elif launch_plan is not None and caps is not None:
                 is_dynamic = getattr(launch_plan, "implementation", None) == "dynamic"
                 qualifies_dynamic = (

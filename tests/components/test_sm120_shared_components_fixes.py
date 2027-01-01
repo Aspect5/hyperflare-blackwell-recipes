@@ -3166,6 +3166,15 @@ def test_moe_trellismx_p8_supports_preinit_scatter_with_launch_plan_and_caps(mon
     ) is False
     assert moe._p8_state_supports_skip_zero_scatter(SimpleNamespace(), SimpleNamespace()) is True
 
+    # External BVT33 can override the capacity default, but an explicit
+    # capability on the selected variant or its configuration still wins.
+    default = fm.ExecutionCapacity(max_tokens=16, top_k=12)
+    assert not moe._p8_state_supports_skip_zero_scatter(default, default)
+    assert moe._p8_state_supports_skip_zero_scatter(default, default, per_call=True)
+    disabled = SimpleNamespace(supports_skip_zero_scatter=False)
+    assert not moe._p8_state_supports_skip_zero_scatter(disabled, default, per_call=True)
+    assert not moe._p8_state_supports_skip_zero_scatter(default, SimpleNamespace(config=disabled), per_call=True)
+
 
 def test_moe_bound_mode_rejects_skip_zero_scatter_plan(monkeypatch):
     """Bound-mode PreparedRoutedExperts rejects plans prepared with skip_zero_scatter=True."""
