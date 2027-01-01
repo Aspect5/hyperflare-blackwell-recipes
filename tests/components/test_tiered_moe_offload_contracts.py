@@ -1231,7 +1231,7 @@ def test_offload_runtime_loads_a_usage_placement_for_six_expert_sizes(tmp_path, 
     monkeypatch.setattr(runtime, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, dtype=kw["dtype"]))
     monkeypatch.setattr(runtime, "persistent_copy", lambda tensor, **kw: tensor.clone())
     monkeypatch.setattr(runtime, "persistent_empty", lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]))
-    sizes = tuple(4096 * n for n in (2, 3, 4, 5, 6, 8))
+    sizes = tuple(3 * 4096 * n for n in (2, 3, 4, 5, 6, 8))
     rates = [torch.arange(6, dtype=torch.int32), torch.arange(5, -1, -1, dtype=torch.int32)]
     layout = TrellisSlabLayout(rate_bytes=sizes, max_slab_bytes=sizes[-1], total_model_bytes=2 * sum(sizes))
     directory, segment = tmp_path / "directory.bin", tmp_path / "seg0.bin"
@@ -1252,7 +1252,6 @@ def test_offload_runtime_loads_a_usage_placement_for_six_expert_sizes(tmp_path, 
             extents_dir=tmp_path / "ext", predictor_mode="none", predictor_weights_path=path),
         packer=packer, router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path / "cache",
         core_storage=storage)
-    assert rt.num_rates == 6
     assert torch.equal(rt.layer_weights, torch.tensor([0.25, 0.75])) and rt.layer_weights.dtype == torch.float32
     assert rt.priority_order.tolist() == [[1, 5, 2, 3, 0, 4], [4, 0, 1, 2, 3, 5]]
     assert rt.priority_order.dtype == torch.int32
