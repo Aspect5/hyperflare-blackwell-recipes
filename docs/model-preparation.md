@@ -248,8 +248,8 @@ alongside universal `ignition` flags (`--max-concurrency`,
   Both calls run even when every route is resident. Tiled steps of up to 16
   rows use the same two calls when one wave holds all of their possible
   misses, so the pass that computes a route doesn't affect the result. With
-  `--offload-share-expert-slots`, steps of up to eight rows use one call,
-  because their copies finish first. Other plans, one-row decode, larger
+  `--offload-share-expert-slots`, steps of two to eight rows are tiled as
+  well. Other plans, one-row decode, larger
   batches and tiled prefill keep the schedule for their shape.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
