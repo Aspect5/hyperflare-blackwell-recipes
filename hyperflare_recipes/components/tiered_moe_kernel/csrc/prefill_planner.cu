@@ -60,6 +60,8 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
     uint32_t wave_slots_used = 0;
     int wave_drain_start = 0;
     const uint32_t half_comp = comp_slots >> 1;
+    // With shared slots, this array holds the slot directory, so a use must not overwrite it.
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
 
     for (int i = 0; i < w_cnt; ++i) {
         const int e = cold_experts[w_start + i];
@@ -152,7 +154,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
         }
         vram_owner[dst_slot] = -1;
         vram_pin_step[dst_slot] = step_clock;
-        vram_last_use[dst_slot] = step_clock;
+        if (!pooled) vram_last_use[dst_slot] = step_clock;
 
         if (rslot >= 0) {
             ram_last_use[rslot] = step_clock;
@@ -273,6 +275,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
     const uint64_t step_clock = s_step_clock;
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
     const uint32_t comp_slots = s_comp_slots;
 
     for (int e = tid; e < E; e += 256) {
@@ -315,7 +318,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
         int32_t vs = vram_slot[idx];
         if (vs >= 0) {
             vram_pin_step[vs] = step_clock;
-            vram_last_use[vs] = step_clock;
+            if (!pooled) vram_last_use[vs] = step_clock;
             int32_t rs_hit = ram_slot[idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             slot_map[e] = vs;
@@ -579,6 +582,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
     const int64_t slab_bytes = dir_meta[2];
     const uint64_t cur_step = static_cast<uint64_t>(dir_meta[7]);
     const uint64_t next_step = cur_step + 1;
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
 
     uint64_t start_tail = hdr->cmd_tail;
@@ -660,7 +664,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
         }
         vram_owner[dst_vram] = idx;
         vram_pin_step[dst_vram] = next_step;
-        vram_last_use[dst_vram] = next_step;
+        if (!pooled) vram_last_use[dst_vram] = next_step;
 
         if (rslot >= 0) {
             ram_last_use[rslot] = next_step;
