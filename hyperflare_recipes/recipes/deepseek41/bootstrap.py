@@ -1194,6 +1194,9 @@ class PreparationConfig(BasePreparationConfig):
             supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
         )
         ladder = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
+        if self.sm103 is not None and alignment is None and self.prefill_chunk_size == 8192:
+            # Include 128 for small terminal prompt tails and 1024-step mid buckets up to 8192.
+            ladder = (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
         policy = getattr(self, "policy", None)
         kept = None if policy is None else policy.prefill.prefill_graphs
         if kept is None:
@@ -2121,6 +2124,8 @@ def _seed_reference_deepgemm_workspaces(
                     _dg.get_sparse_mqa_logits_metadata(
                         _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
                     )
+                if hasattr(_dg, "get_mqa_logits_metadata"):
+                    _dg.get_mqa_logits_metadata(_ks, _ke, 128, 32)
         _seed_stream.synchronize()
     for _seed_stream in cublaslt_streams:
         with torch.cuda.stream(_seed_stream):
@@ -2271,7 +2276,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 kernel_cache=config.kernel_cache, session=session,
                 host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
                 dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
-                inline_csf=config.sm103.inline_csf)
+                inline_csf=config.sm103.inline_csf, tiled_weights=config.sm103.tiled_weights)
             model.attach_experts(experts)
         gc.collect()
         release_unused()
@@ -2322,6 +2327,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     target_small_rows = sorted({
         *(r for r in config.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in getattr(config, "prefill_capacities", ()) if r <= LOW_LATENCY_FP8_MAX_ROWS),
         *(b for b, _ in config.speculative_shapes if b <= LOW_LATENCY_FP8_MAX_ROWS),
         *(t for _, _, t in config.packed_speculative_depth_shapes if t <= LOW_LATENCY_FP8_MAX_ROWS),
     })
@@ -2336,7 +2342,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     sm103_decode_resources = model.bind_sm103_decode_optimizations(
         target_rows=target_small_rows, draft_rows=draft_small_rows,
         kernel_cache=config.kernel_cache, session=session,
-        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count)
+        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count,
+        dynamic_mover=None if config.sm103 is None else config.sm103.dynamic_mover)
     with phase(progress, "Allocate reference model state"):
         verification_width = max(config.speculative_widths) if dspark_loaded else 1
         geometry = ReferenceCacheLayout.from_config(model.cfg, verification_width=verification_width,
@@ -2662,6 +2669,27 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     for stager in expert_stagers.values():
         stager.decision.zero_()
+    zero_trim_layers = []
+    zero_trimmed_hbm_tensors = []
+    if (
+        config.sm103 is not None
+        and config.sm103.zero_trim_hbm_cache
+        and experts.mover is not None
+    ):
+        for name, w in experts.weights.items():
+            if not name.startswith("layers.") or w.host_tier is None:
+                continue
+            tier = w.host_tier
+            # Only zero-trim dynamic layers where every canonical expert is backed in Grace host RAM.
+            if int(tier.rows) != int(tier.experts):
+                continue
+            tier.live_slot_map.fill_(-1)
+            tier.slot_owner.fill_(-1)
+            tier.control[16 : 16 + int(tier.experts)].fill_(-1)
+            zero_trim_layers.append(name)
+            for plane in (*w.routed.gate_up, *w.routed.down):
+                if plane.numel() > 0:
+                    zero_trimmed_hbm_tensors.append(plane)
     if experts.mover is not None:
         experts.mover.reset_runtime_state()
     torch.cuda.synchronize(device)
@@ -2698,6 +2726,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,
         "expert_tier_bytes": tier_bytes,
+        "zero_trimmed_hbm_layers": len(zero_trim_layers),
+        "zero_trimmed_hbm_bytes": sum(t.nbytes for t in zero_trimmed_hbm_tensors),
         "expert_staging_scratch_estimate": staging_estimate,
         "megamoe_workspace_bytes": workspace_bytes,
         "expert_scale_compression": None,
@@ -2730,11 +2760,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
-    disposable = [delivery.buffers()]
+    disposable = [delivery.buffers(), *zero_trimmed_hbm_tensors]
     if vision_state is not None:
         disposable.append(vision_state.arena)
     worker_kwargs = {"persistent_workers": (persistent_worker,)} if persistent_worker is not None else {}
-    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model),
+    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model, zero_trim_layers=zero_trim_layers),
         device=config.devices[0], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges(),
