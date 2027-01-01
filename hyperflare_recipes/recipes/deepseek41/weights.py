@@ -22,7 +22,6 @@ from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from hyperflare_recipes.components.moe import mark_host_mapped_experts
 from hyperflare_recipes.components.split_experts import SplitExperts, bank_order
 from ignition.preparation.persistent import (
     active_core_storage,
@@ -965,8 +964,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         resident = prepare(banked[:boundary])
         host = prepare(banked[boundary:], place_weights=lambda name, tensor: _park_on_host(
             self._host_allocator, f"mtp.{layer}.ffn.experts.{name}", tensor))
-        mark_host_mapped_experts(host)
-        return SplitExperts(resident, host)
+        return SplitExperts(resident=resident, host=host)
 
     def _draft_bank_order(self, layer):
         """Return a split DSpark layer's expert order and resident count, or ``(None, 0)`` when unsplit."""

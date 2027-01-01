@@ -86,9 +86,10 @@ class PreparedSplitRoutedExperts:
         self.experts = experts
         self.boundary = experts.resident.num_experts
         self.num_experts = experts.num_experts
-        self.banks = tuple(
-            PreparedRoutedExperts(source, bank, ids, weights, output, name=bank_name, **kwargs)
-            for bank, bank_name in ((experts.resident, name), (experts.host, name + ".host"))
+        self.banks = (
+            PreparedRoutedExperts(source, experts.resident, ids, weights, output, name=name, **kwargs),
+            PreparedRoutedExperts(source, experts.host, ids, weights, output, name=name + ".host",
+                                  host_mapped_weights=True, **kwargs),
         )
 
     @property

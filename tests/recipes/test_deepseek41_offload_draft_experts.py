@@ -178,15 +178,12 @@ def test_loader_builds_two_banks_and_reorders_only_split_layers():
         parked.append(name)
         return SimpleNamespace(device_view=torch.empty(shape, dtype=dtype))
 
-    class Bank(SimpleNamespace):
-        __hash__ = object.__hash__
-
     def load_mxfp4_experts(prefixes, *, place_weights=None, **kwargs):
         calls.append((tuple(prefixes), place_weights is not None))
         if place_weights is not None:
             for name in ("w13", "w2"):
                 assert torch.equal(place_weights(name, torch.ones(2)), torch.ones(2))
-        return Bank(num_experts=len(prefixes), prefixes=tuple(prefixes))
+        return SimpleNamespace(num_experts=len(prefixes), prefixes=tuple(prefixes))
 
     loader = _loader(((1, 4, 6), tuple(range(8))))
     loader._host_allocator = host_allocate

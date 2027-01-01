@@ -10,6 +10,7 @@ import pytest
 import torch
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.persistent import active_core_storage
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.split_experts import SplitExperts, bank_order
@@ -68,8 +69,12 @@ def _check_draft_experts(rank, compression):
                 boundary = split.resident.num_experts
                 assert torch.equal(getattr(split.resident, field).view(torch.uint8), expected[order[:boundary]]), field
                 assert torch.equal(getattr(split.host, field).view(torch.uint8), expected[order[boundary:]]), field
+            assert active_core_storage() is storage
             for rows in (7, 112):
-                _check_replay(split, reference, order, rows)
+                _check_plans(split, reference, order, rows, replay=True)
+        # The mappings outlive the allocation context. Declare fresh plans before closing the owner.
+        assert active_core_storage() is None
+        _check_plans(split, reference, order, rows=7, replay=False)
     finally:
         storage.close()
         for region in storage.host_regions:
@@ -95,7 +100,7 @@ def _assert_bf16_parity(actual, expected):
     assert 0.99 <= norm_ratio <= 1.01
 
 
-def _check_replay(split, reference, order, rows):
+def _check_plans(split, reference, order, rows, *, replay):
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
 
@@ -124,6 +129,10 @@ def _check_replay(split, reference, order, rows):
         assert "host_mapped_weights" not in resident_bank.plan.invocation
         assert host_bank.plan.invocation.get("host_mapped_weights") is True
         assert "host_mapped_weights" not in prepared_ops[1].plan.invocation
+        if host_bank.scale_plan is not None:
+            assert "host_mapped_weights" not in host_bank.scale_plan.invocation
+        if not replay:
+            return
         ops = [op.functional(session=session) for op in prepared_ops]
         session.tune(show_progress=False)
         arena.release_preparation()

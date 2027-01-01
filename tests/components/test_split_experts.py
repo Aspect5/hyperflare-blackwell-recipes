@@ -62,6 +62,47 @@ def test_bank_order_puts_resident_experts_first():
             bank_order(resident, 5)
 
 
+def test_equal_size_banks_have_distinct_tuning_invocations_without_active_storage(monkeypatch):
+    from ignition.preparation.persistent import active_core_storage
+
+    api = moe.fused_moe
+    plan = api.plan_weights(
+        source=api.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=api.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=api.MoEGeometry(num_experts=4, hidden_size=256, intermediate_size=256),
+    )
+
+    def prepare_bank():
+        packed = api.PackedWeights(
+            w13=torch.zeros((4, 512, 128), dtype=torch.uint8),
+            w2=torch.zeros((4, 256, 128), dtype=torch.uint8),
+            w13_block_scales=torch.full((4, 512, 8), 127, dtype=torch.uint8),
+            w2_block_scales=torch.full((4, 256, 8), 127, dtype=torch.uint8),
+            w13_global_scales=torch.ones(4), w2_global_scales=torch.ones(4),
+        )
+        return api.prepare_weights(plan=plan, weights=packed)
+
+    split = SplitExperts(resident=prepare_bank(), host=prepare_bank())
+    source = torch.empty((7, 256), dtype=torch.bfloat16)
+    ids = torch.empty((7, 3), dtype=torch.int32)
+    scores = torch.empty((7, 3), dtype=torch.float32)
+    requests = []
+    session = SimpleNamespace(prepare=requests.extend)
+    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
+
+    assert active_core_storage() is None
+    op = moe.PreparedRoutedExperts(
+        source, split, ids, scores, torch.empty_like(source), session=session, name="draft",
+        routing=api.RoutingSpec(deterministic_output=False),
+    )
+    resident, mapped = (bank.plan for bank in op.banks)
+    assert [request.plan for request in requests] == [resident, mapped]
+    assert mapped.query == resident.query
+    assert "host_mapped_weights" not in resident.invocation
+    assert mapped.invocation.get("host_mapped_weights") is True
+    assert dict(mapped.invocation) == {**resident.invocation, "host_mapped_weights": True}
+
+
 class _Bank:
     """Weighted sum of per-expert matrices that skips IDs outside the bank, as the kernel does."""
 
@@ -106,7 +147,8 @@ def test_split_layer_matches_the_unsplit_layer(monkeypatch):
         source, split, split_ids, split_weights, torch.empty_like(source), name="layer", reserve_sms=2,
     )
     assert [bank.name for bank in operator.banks] == ["layer", "layer.host"]
-    assert all(bank.options == {"reserve_sms": 2} for bank in operator.banks)
+    assert operator.banks[0].options == {"reserve_sms": 2}
+    assert operator.banks[1].options == {"reserve_sms": 2, "host_mapped_weights": True}
     assert operator.bank_plans == tuple(bank.plan for bank in operator.banks)
     assert operator.num_experts == split.num_experts == 8
     with pytest.raises(RuntimeError, match="functional"):
