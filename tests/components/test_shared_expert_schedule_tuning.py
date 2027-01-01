@@ -1731,6 +1731,9 @@ def test_reference_repeatability_does_not_depend_on_which_sample_came_first():
         with pytest.raises(AssertionError, match="max_abs=0.046875 exceeds hard cap 0.040000"):
             measure(samples)
 
+    with pytest.raises(ValueError, match="exactly three samples, got 2"):
+        measure((base, middle))
+
 
 def test_schedule_plans_include_experts_scale_plan_and_projection_quantizer_plans(monkeypatch):
     """Should Fix 1 & Simplify 2: _schedule_plans collects scale_plan & quantizer_plan, uses bound method, clears _schedule_handle."""

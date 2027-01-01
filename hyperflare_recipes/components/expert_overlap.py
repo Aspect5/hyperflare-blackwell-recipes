@@ -1892,6 +1892,8 @@ def measure_reference_repeatability(
     closed if reference self-variance exceeds hard absolute or relative-L2 bounds so noisy
     references cannot widen candidate acceptance gates arbitrarily.
     """
+    if len(samples) != 3:
+        raise ValueError(f"reference repeatability needs exactly three samples, got {len(samples)}")
     first, second, third = samples
     reference = torch.maximum(
         torch.minimum(first, second), torch.minimum(torch.maximum(first, second), third)
