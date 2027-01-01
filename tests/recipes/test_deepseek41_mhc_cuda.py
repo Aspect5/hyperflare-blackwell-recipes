@@ -153,3 +153,29 @@ def test_post_uses_prepared_candidate_and_local_output(tokens):
                 torch.testing.assert_close(output, expected, rtol=2e-5, atol=.008)
         finally:
             graph.reset()
+
+
+@torch.no_grad()
+def test_in_place_post_replays_the_separate_output_bits():
+    device, tokens = torch.device("cuda:0"), 4096
+    source, branch, *_ = make_inputs(tokens=tokens, hidden_size=5120, seed=4102, device=device)
+    post = torch.rand((tokens, 4), device=device)
+    comb = torch.rand((tokens, 4, 4), device=device)
+    residual, output = source.clone(), torch.empty_like(source)
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
+        prepared = PreparedMHCPost(branch, source, post, comb, output,
+                                   session=session, name="post").functional()
+        forward = compile_forward(lambda: prepared(branch, residual, post, comb, in_place=True))
+        forward()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            forward()
+        try:
+            residual.copy_(source)
+            expected = prepared(branch, source, post, comb)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert not torch.equal(residual, source)
+            assert torch.equal(residual, expected)
+        finally:
+            graph.reset()

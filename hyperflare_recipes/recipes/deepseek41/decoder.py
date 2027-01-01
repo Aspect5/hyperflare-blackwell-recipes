@@ -3464,6 +3464,23 @@ class _DeepSeekMoEScheduleRunner:
         return torch.add(routed, shared) if combine_output else (routed, shared)
 
 
+def _finish_residual(layer, output, residual, post, comb, *, keep_residual=False):
+    """Mix the MLP output into the four streams.
+
+    A prompt step is done with its residual here, so it is overwritten, from the same row count
+    as the in-place ``post_pre`` calls between layers. A second copy would add 40 KiB per prompt
+    token to the graph pool. Decode keeps separate storage.
+    """
+    if (
+        getattr(layer, "mode", None) == "prefill"
+        and not keep_residual
+        and residual.shape[0] >= POST_PRE_INPLACE_MIN_TOKENS
+        and residual.is_contiguous()
+    ):
+        return layer.post(output, residual, post, comb, in_place=True)
+    return layer.post(output, residual, post, comb)
+
+
 class PreparedLayer:
     hot_map = None
     steering = None
@@ -11774,7 +11791,11 @@ class PreparedLayer:
                     )
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
-        incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
+        incoming = (
+            (_finish_residual(self, output, residual, post, comb, keep_residual=residual_handoff is not None),)
+            if self.post is not None
+            else (output, residual, post, comb)
+        )
         observations = {"attention." + key: value for key, value in observations.items()}
         observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
         return incoming, next_mix, records, selection, observations

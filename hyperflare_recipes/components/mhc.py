@@ -682,6 +682,23 @@ class PreparedMHC:
         return output, post, comb, normalized
 
 
+@torch.library.custom_op("flare::mhc_post_inplace", mutates_args=("residual",))
+def _mhc_post_inplace(
+    source: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor, plan_handle: int
+) -> None:
+    """Write the mixed streams over ``residual``.
+
+    The post-only kernel loads all four streams of one token and column before it stores them,
+    and no other thread reads that column, so the output may replace the input.
+    """
+    mhc.post_op(source, residual, post, comb, residual, plan_handle)
+
+
+@_mhc_post_inplace.register_fake
+def _fake_mhc_post_inplace(source, residual, post, comb, plan_handle):
+    pass
+
+
 class PreparedMHCPost:
     def __init__(self, source, residual, post, comb, output, *, session, name):
         self.output = output
@@ -706,7 +723,14 @@ class PreparedMHCPost:
         self.output = None
         return self
 
-    def __call__(self, source, residual, post, comb, out=None):
+    def __call__(self, source, residual, post, comb, out=None, *, in_place=False):
+        if in_place:
+            if out is not None:
+                raise ValueError("an in-place mHC post writes over its residual and takes no output")
+            if not residual.is_contiguous():
+                raise ValueError("an in-place mHC post requires a contiguous residual")
+            _mhc_post_inplace(source, residual, post, comb, self.plan.handle)
+            return residual
         out = torch.empty_like(residual) if out is None else out
         mhc.post_op(source, residual, post, comb, out, self.plan.handle)
         return out
