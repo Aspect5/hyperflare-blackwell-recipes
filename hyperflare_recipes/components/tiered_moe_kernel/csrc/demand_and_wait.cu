@@ -240,8 +240,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
     __shared__ uint64_t s_vscore[SMEM_CAP];
     __shared__ uint64_t s_rscore[SMEM_CAP];
-    __shared__ uint64_t s_red_v[8];
-    __shared__ int32_t s_red_i[8];
+    __shared__ SmemMinScratch s_min;
+    int min_bank = 0;
     __shared__ int32_t s_is_dev;
     __shared__ uint64_t* s_comp;
     __shared__ uint64_t s_ring_cap;
@@ -745,16 +745,16 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         int32_t vic_vi = -1;
         uint64_t vic_vv = UINT64_MAX;
         if (vr_cap > 0) {
-            smem_pick_min_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, best_vi, best_vv);
+            smem_pick_min_u64(s_vscore + vr_off, vr_cap, tid, s_min, min_bank, best_vi, best_vv);
             if (use_excl_d2h && best_vi >= 0 && best_vv == 0ULL) {
-                smem_pick_min_ge1_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, vic_vi, vic_vv);
+                smem_pick_min_ge1_u64(s_vscore + vr_off, vr_cap, tid, s_min, min_bank, vic_vi, vic_vv);
             }
         }
 
         int32_t best_ri = -1;
         uint64_t best_rv = UINT64_MAX;
         if (s_need_ram) {
-            smem_pick_min_u64(s_rscore + rr_off, rr_cap, tid, s_red_v, s_red_i, best_ri, best_rv);
+            smem_pick_min_u64(s_rscore + rr_off, rr_cap, tid, s_min, min_bank, best_ri, best_rv);
         }
 
         if (tid == 0) {
@@ -1092,7 +1092,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, ring_cap, s_tail);
+        // Lane 0 staged the batch with system-scope stores and the block
+        // joined above. Keep the PCIe readback and system release together.
+        publish_ring_tail(hdr, ring_cap, s_tail);
     }
     }  // if (M > 0)
 

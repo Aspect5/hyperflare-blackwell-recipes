@@ -2830,8 +2830,8 @@ __global__ void issue_prefetch_kernel(
     __shared__ int32_t s_top_cnt;
     __shared__ uint64_t s_slot_scores[SMEM_CAP];
     __shared__ uint64_t s_rslot_scores[SMEM_CAP];
-    __shared__ uint64_t s_red_u64[8];
-    __shared__ int32_t s_red_u64_i[8];
+    __shared__ SmemMinScratch s_min;
+    int min_bank = 0;
 
     const float surv[8] = {1.0f, 0.72f, 0.52f, 0.37f, 0.27f, 0.20f, 0.15f, 0.12f};
     __shared__ float s_tok_surv[8];
@@ -3389,13 +3389,13 @@ __global__ void issue_prefetch_kernel(
             uint64_t free_vv = UINT64_MAX, vic_vv = UINT64_MAX, cold_rv = UINT64_MAX;
             if (bucket_excl_d2h) {
                 if (want_promo) {
-                    smem_pick_min_u64(s_slot_scores + vr_off, vr_cap, tid, s_red_u64, s_red_u64_i, free_vi, free_vv);
+                    smem_pick_min_u64(s_slot_scores + vr_off, vr_cap, tid, s_min, min_bank, free_vi, free_vv);
                     if (free_vi >= 0 && free_vv == 0ULL) {
-                        smem_pick_min_ge1_u64(s_slot_scores + vr_off, vr_cap, tid, s_red_u64, s_red_u64_i, vic_vi, vic_vv);
+                        smem_pick_min_ge1_u64(s_slot_scores + vr_off, vr_cap, tid, s_min, min_bank, vic_vi, vic_vv);
                     }
                 }
                 if ((want_promo && free_vi >= 0 && free_vv == 0ULL) || rslot_p < 0) {
-                    smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
+                    smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_min, min_bank, cold_ri, cold_rv);
                 }
             }
 
@@ -3657,7 +3657,7 @@ __global__ void issue_prefetch_kernel(
             if (rr_cap <= 0) continue;
             int32_t cold_ri = -1;
             uint64_t cold_rv = UINT64_MAX;
-            smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_red_u64, s_red_u64_i, cold_ri, cold_rv);
+            smem_pick_min_u64(s_rslot_scores + rr_off, rr_cap, tid, s_min, min_bank, cold_ri, cold_rv);
             if (cold_ri < 0) {
                 if (var_rate_ex) continue;
                 break;
@@ -3798,7 +3798,7 @@ __global__ void issue_prefetch_kernel(
 
         int32_t sub_chosen_i = -1;
         uint64_t chosen_v = UINT64_MAX;
-        smem_pick_min_u64(s_slot_scores + sub_off, sub_len, tid, s_red_u64, s_red_u64_i, sub_chosen_i, chosen_v);
+        smem_pick_min_u64(s_slot_scores + sub_off, sub_len, tid, s_min, min_bank, sub_chosen_i, chosen_v);
         if (sub_chosen_i < 0) {
             if (var_rate) continue;
             break;

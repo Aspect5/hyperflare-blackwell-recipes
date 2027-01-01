@@ -131,7 +131,7 @@ __device__ __forceinline__ bool ring_ensure_space(
 // Stage one command into the ring without flushing the PCIe doorbell yet.
 // Uses system-scope stores (`st.relaxed.sys.global.u64`) for all 8 words of the 64-byte ring
 // entry so the compiler cannot emit weak L2-cached stores to mapped-host PCIe memory.
-// Caller commits a whole batch with ONE `commit_ring_tail(hdr, ring_cap, tail)`.
+// Publish the tail once for the whole batch after staging the last command.
 __device__ __forceinline__ bool stage_cmd(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -159,8 +159,9 @@ __device__ __forceinline__ bool stage_cmd(
     return true;
 }
 
-__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail) {
-    __threadfence_system();
+// The publishing lane must observe every staged word before the readback.
+// The system release orders those writes before the host sees cmd_tail.
+__device__ __forceinline__ void publish_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail) {
     if (new_tail > 0 && ring_cap > 0) {
         const uint64_t mask = ring_cap - 1ULL;
         const TransferCommand* last = ring_ptr(hdr) + ((new_tail - 1ULL) & mask);
@@ -177,6 +178,11 @@ __device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ri
         }
     }
     st_release_sys_u64(&hdr->cmd_tail, new_tail);
+}
+
+__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail) {
+    __threadfence_system();
+    publish_ring_tail(hdr, ring_cap, new_tail);
 }
 
 // Single-thread command ring enqueue (used by startup init).
@@ -218,14 +224,23 @@ __device__ __forceinline__ bool wait_cookie(
     }
 }
 
-// Parallel 256-thread argmin over SMEM u64 array `scores[0..cap)`.
-// Writes winning index (`-1` if all `UINT64_MAX`) and score into `out_idx`, `out_val`.
+// Each of eight warps publishes a score and its matching slot index.
+struct SmemMinScratch {
+    uint64_t s_red_v[2][8];
+    int32_t s_red_i[2][8];
+};
+
+// Return index -1 and UINT64_MAX when no score is eligible.
+// All 256 threads call with the same thread-local bank. Alternate on each
+// actual reduction, including optional victim searches. The intervening
+// reduction's first barrier retires every reader before a bank is reused.
+template <bool SkipFree = false>
 __device__ __forceinline__ void smem_pick_min_u64(
     const uint64_t* s_scores,
     int cap,
     int tid,
-    uint64_t* s_red_v,
-    int32_t* s_red_i,
+    SmemMinScratch& scratch,
+    int& bank,
     int32_t& out_idx,
     uint64_t& out_val
 ) {
@@ -235,6 +250,9 @@ __device__ __forceinline__ void smem_pick_min_u64(
     int32_t bi = -1;
     for (int i = tid; i < cap; i += 256) {
         uint64_t v = s_scores[i];
+        if constexpr (SkipFree) {
+            if (v == 0ULL) v = UINT64_MAX;
+        }
         if (v < bv) { bv = v; bi = i; }
     }
     #pragma unroll
@@ -243,6 +261,8 @@ __device__ __forceinline__ void smem_pick_min_u64(
         int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
         if (ov < bv) { bv = ov; bi = oi; }
     }
+    auto* s_red_v = scratch.s_red_v[bank];
+    auto* s_red_i = scratch.s_red_i[bank];
     if (lane == 0) {
         s_red_v[warp] = bv;
         s_red_i[warp] = bi;
@@ -260,55 +280,20 @@ __device__ __forceinline__ void smem_pick_min_u64(
     __syncthreads();
     out_val = s_red_v[0];
     out_idx = s_red_i[0];
-    // Prevent faster warps from overwriting s_red_v[0]/s_red_i[0] in an immediately
-    // following smem_pick_min_* call before slower warps finish reading out_val/out_idx.
-    __syncthreads();
+    bank ^= 1;
 }
 
-// Parallel 256-thread argmin over SMEM u64 array `scores[0..cap)`, ignoring 0ULL (clean free slots)
-// so only occupied resident slots (`score in [1, UINT64_MAX)`) are eligible as demotion victims.
+// Demotion victims exclude both free slots (zero) and pinned slots (UINT64_MAX).
 __device__ __forceinline__ void smem_pick_min_ge1_u64(
     const uint64_t* s_scores,
     int cap,
     int tid,
-    uint64_t* s_red_v,
-    int32_t* s_red_i,
+    SmemMinScratch& scratch,
+    int& bank,
     int32_t& out_idx,
     uint64_t& out_val
 ) {
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    uint64_t bv = UINT64_MAX;
-    int32_t bi = -1;
-    for (int i = tid; i < cap; i += 256) {
-        uint64_t v = s_scores[i];
-        if (v == 0ULL) v = UINT64_MAX;
-        if (v < bv) { bv = v; bi = i; }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        uint64_t ov = shfl_down_u64(bv, off);
-        int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
-        if (ov < bv) { bv = ov; bi = oi; }
-    }
-    if (lane == 0) {
-        s_red_v[warp] = bv;
-        s_red_i[warp] = bi;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint64_t gv = UINT64_MAX;
-        int32_t gi = -1;
-        for (int w = 0; w < 8; ++w) {
-            if (s_red_v[w] < gv) { gv = s_red_v[w]; gi = s_red_i[w]; }
-        }
-        s_red_v[0] = gv;
-        s_red_i[0] = gi;
-    }
-    __syncthreads();
-    out_val = s_red_v[0];
-    out_idx = s_red_i[0];
-    __syncthreads();
+    smem_pick_min_u64<true>(s_scores, cap, tid, scratch, bank, out_idx, out_val);
 }
 
 // ==================== Persistent Directory Metadata Layout ====================
