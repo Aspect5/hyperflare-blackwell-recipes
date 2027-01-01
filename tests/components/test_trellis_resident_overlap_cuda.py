@@ -167,6 +167,21 @@ def test_ordered_overlap_native_p8(kernel_cache, tmp_path, monkeypatch):
                 h.state[1].fill_(71)
 
         monkeypatch.setattr(dispatch, "_op_start_p8_routes", publish_after_ready)
+        split = dispatch._op_split_p8
+
+        def split_any_rows(*args):
+            """The split kernel takes up to eight rows, so split a wider step in two halves."""
+            routes, flag = args[9:13], args[13]
+            count = routes[0].shape[0]
+            if count <= 8:
+                return split(*args)
+            halves = []
+            for part in (slice(0, count // 2), slice(count // 2, count)):
+                split(*args[:9], *(t[part] for t in routes), *args[13:])
+                halves.append(flag.clone())
+            flag.copy_(torch.maximum(*halves))
+
+        monkeypatch.setattr(dispatch, "_op_split_p8", split_any_rows)
         with RecordedPreparationSession(
             device=device, checkpoint="trellismx-p8-synthetic", workload_schema="ordered-resident",
             numerical_policy="default", autotune_effort="off", compile_workers=1,
