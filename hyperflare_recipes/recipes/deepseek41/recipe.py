@@ -136,6 +136,64 @@ def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
 
 @dataclass(frozen=True)
 class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
+    share_expert_slots: bool = param(
+        False,
+        flag="--offload-share-expert-slots",
+        manifest_key="offload_share_expert_slots",
+        dict_key="offload_share_expert_slots",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
+             "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
+             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies; "
+             "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
+             "fewer than the experts one step can use",
+    )
+
+    def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
+        # Shared slots never start lookahead copies, so a predictor would only cost memory and launches.
+        if self.share_expert_slots and self.predictor_mode == "auto":
+            return "none"
+        return super().resolved_predictor_mode(world_size=world_size)
+
+    def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
+        # The published priorities still place experts when startup falls back to per-layer slots.
+        if self.share_expert_slots and self.predictor_mode == "auto":
+            return self.default_predictor_model is not None
+        return super().uses_default_knapsack(world_size=world_size)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.share_expert_slots:
+            return
+        if not self.enabled:
+            raise UsageError("--offload-share-expert-slots requires --enable-offload")
+        if any(size > 1 for size in (context.world_size or 1, *(getattr(context, "tp_sizes", None) or ()))):
+            raise UsageError("--offload-share-expert-slots supports one GPU")
+        if (
+            context.checkpoint is not None
+            and _trellismx_sidecar_bytes(context.checkpoint) is None
+            and _bvt_tp_degree(context.checkpoint) is None
+        ):
+            raise UsageError("--offload-share-expert-slots requires a TrellisMX or BVT checkpoint")
+
+    def unified_export_variants(self, context: ParameterContext, **kwargs):
+        variants = super().unified_export_variants(context, **kwargs)
+        if variants is None or not self.share_expert_slots:
+            return variants
+        return tuple(
+            variant if variant.group.enabled else replace(
+                variant,
+                group=replace(variant.group, share_expert_slots=False),
+                strip_flags=(*variant.strip_flags, "--offload-share-expert-slots"),
+            )
+            for variant in variants
+        )
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        args = super().reproduction_args(context)
+        return [*args, "--offload-share-expert-slots"] if self.enabled and self.share_expert_slots else args
+
     def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
         return (
             context.root is not None
@@ -150,7 +208,8 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
             and _trellismx_sidecar_bytes(context.checkpoint) is not None
         ):
             return replace(self, default_multi_gpu_predictor="none").status_parts(context)
-        return super().status_parts(context)
+        parts = super().status_parts(context)
+        return [*parts, "shared expert slots"] if self.enabled and self.share_expert_slots else parts
 
 
 @dataclass(frozen=True)
@@ -1370,6 +1429,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
         model_tag = trellismx_predictor_model_tag(tmx_source)
         offload_params = plan.parameters.tiered_moe_offload
+        if offload_params.share_expert_slots and tmx_source is None and bvt_tp_degree is None:
+            raise UsageError("--offload-share-expert-slots requires a TrellisMX or BVT checkpoint")
         if tmx_source is not None or bvt_tp_degree is not None:
             offload_params = replace(
                 offload_params,

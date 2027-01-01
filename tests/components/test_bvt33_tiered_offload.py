@@ -921,13 +921,15 @@ def test_release_ckpt_scan_bvt_rate_classes() -> None:
 
 @pytest.mark.parametrize("mode", ("learned", "direct", "none"))
 @pytest.mark.parametrize("splittable", (True, False))
-def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: str, splittable: bool) -> None:
+@pytest.mark.parametrize("share", (False, True))
+def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: str, splittable: bool, share: bool) -> None:
     """Every predictor mode computes resident experts before it waits for this layer's copies."""
     from hyperflare_recipes.components.tiered_moe import experts as experts_mod
     from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
 
     calls: list[tuple[str, object]] = []
-    for name in ("demand_and_remap", "fork_predict_shadow_recur_handle", "fork_direct_prefetch", "bind_bvt33_hits"):
+    monkeypatch.setattr(experts_mod, "_op_demand_and_remap", lambda *a: calls.append(("demand_and_remap", a)))
+    for name in ("fork_predict_shadow_recur_handle", "fork_direct_prefetch", "bind_bvt33_hits"):
         monkeypatch.setattr(experts_mod, f"_op_{name}", lambda *a, _n=name, **kw: calls.append((_n, None)))
     monkeypatch.setattr(experts_mod, "_op_wait_and_bind_bvt33", lambda *a: calls.append(("wait", a)))
 
@@ -960,6 +962,7 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
         setattr(experts, name, object())
     experts.__dict__.update(
         runtime=rt, staged=Staged(), _is_trellis_p8=False, _is_bvt33=True, _atoms_per_expert=2, _hidden_size=64,
+        _shared_defer=int(share),
         is_tiled_prefill=False, _predictor_fits=True, _use_direct_pool_decode=False, tokens=2, top_k=2,
         _has_tl_dma=True, _is_layer_zero=False, _layer_handle=0, s_active=4,
         _bvt33_w1_offsets_0=offsets[0], _bvt33_w2_offsets_0=offsets[1],
@@ -974,6 +977,8 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
     names = [name for name, _ in calls]
     wait, = (args for name, args in calls if name == "wait")
     runs = [args for name, args in calls if name == "experts"]
+    # With shared slots the demand kernel must leave the copies to this wait.
+    assert next(args for name, args in calls if name == "demand_and_remap")[-1] == int(share)
     if splittable:
         assert names == ["demand_and_remap", *fork, "bind_bvt33_hits", "experts", "wait", "experts"]
         # The wait depends on the first pass, binds only the misses, and the second pass adds to its output.

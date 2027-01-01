@@ -415,6 +415,8 @@ class TieredMoeRuntime:
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
         self.is_bvt33 = isinstance(self.layout, Bvt33SlabLayout)
         self.is_varrate = self.is_trellis_p8 or self.is_bvt33
+        if config.share_expert_slots and not self.is_bvt33 and (not self.is_trellis_p8 or self.layout.atoms_per_expert):
+            raise ValueError("share_expert_slots requires experts that need no unpacking on the device")
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer, ...] = (
             tuple(packer.bvt33_layers)
             if self.is_bvt33
@@ -1275,6 +1277,7 @@ class TieredMoeRuntime:
                     atoms_per_expert, self.config.hidden_size, 0 if self.is_bvt33 else 1,
                     self.comp_slot_expected,
                     needs_unpack,
+                    int(self.config.share_expert_slots),
                 )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
@@ -1981,6 +1984,10 @@ class TieredMoeAttachment:
             else Path(kernel_cache) / "tiered-moe-extents" / default_subdir
         )
         extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
+        share_expert_slots = bool(getattr(params, "share_expert_slots", False))
+        # BVT33 kernels read both halves of a canonical expert in place, so its parts move as one slot.
+        if share_expert_slots and (world_size > 1 or ((lcm_shards or 1) > 1 and bvt_rate_classes is None)):
+            raise ValueError("share_expert_slots requires one GPU and experts that need no unpacking on the device")
         cfg = TieredMoeConfig(
             num_layers=num_layers,
             num_experts=num_experts,
@@ -2004,6 +2011,7 @@ class TieredMoeAttachment:
             model_tag=effective_tag,
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
+            share_expert_slots=share_expert_slots,
         )
         return cls(
             params,
@@ -2046,6 +2054,8 @@ class TieredMoeAttachment:
         }
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if getattr(params, "share_expert_slots", False):
+            fields["tiered_moe_share_expert_slots"] = "1"
         return fields
 
     def identity_fields(self) -> dict[str, str]:

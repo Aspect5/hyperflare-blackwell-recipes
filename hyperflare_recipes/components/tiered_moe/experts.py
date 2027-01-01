@@ -81,6 +81,14 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
     return int(specs[0].nbytes)
 
 
+def _shared_defer(is_bvt33: bool, config: Any) -> int:
+    """1 when the demand kernel leaves shared-slot copies for the bind kernel to wait on and publish.
+
+    BVT33 decode computes resident experts while its misses copy. Waiting in the demand kernel would end that overlap.
+    """
+    return int(is_bvt33 and getattr(config, "share_expert_slots", False))
+
+
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime."""
 
@@ -250,6 +258,7 @@ class PreparedTieredRoutedExperts:
                 )
         self.w4a8_weight_pack = actual_weight_pack
         self._canonical_presplit = int(actual_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT)
+        self._shared_defer = _shared_defer(self._is_bvt33, runtime.config)
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
@@ -875,6 +884,7 @@ class PreparedTieredRoutedExperts:
             rt.rate_bytes,
             rt.num_rates,
             1,
+            self._shared_defer,
         )
 
     def _run_bvt33_overlapped_hit_miss(
@@ -1196,7 +1206,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_bytes,
                 rt.num_rates,
             )
-            demand_extra: tuple[Any, ...] = (*var_args, 1)
+            demand_extra: tuple[Any, ...] = (*var_args, 1, self._shared_defer)
             if self._is_trellis_p8:
                 p8_unpack_args: tuple[Any, ...] = (
                     (
