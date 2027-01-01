@@ -175,8 +175,10 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
   TrellisMX only, default off) lets resident slots of equal size move
   between layers by the recent rounds that used them and turns off lookahead
-  copies, so `--offload-predictor auto` selects `none`. It supports one GPU.
-  Slots stay per layer when host RAM cannot hold
+  copies, so `--offload-predictor auto` selects `none`. An explicit `learned`
+  or `direct` still runs its kernels, and `learned` still takes memory, but
+  neither copies early unless startup falls back to per-layer slots. Sharing
+  supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
   can use; startup prints the reason. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
