@@ -171,7 +171,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
   while still loading published knapsack placement priorities, whereas standard
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
-  performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
+  performs no network fetch; a file whose `rate_sha256` metadata names other
+  expert sizes than the checkpoint's is rejected), `--offload-max-concurrency
+  N|TP:N,...`, and
   `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
   TrellisMX only, default off, for experts stored whole in size classes) lets
   resident slots of equal size move between layers by the recent rounds that
