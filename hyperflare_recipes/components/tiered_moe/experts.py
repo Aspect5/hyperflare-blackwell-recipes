@@ -22,6 +22,8 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_bvt33_tiled_wave_prepare,
     _op_demand_and_remap,
     _op_demand_and_wait,
+    _op_early_keep,
+    _op_early_publish,
     _op_expand_csf_scales,
     _op_fork_direct_prefetch,
     _op_fork_predict_shadow_recur_handle,
@@ -93,8 +95,10 @@ def _bvt33_atom_routes(
     ids: torch.Tensor, weights: torch.Tensor, experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Repeat every route weight for the second atom and preserve inactive IDs."""
-    second = torch.where(ids >= 0, ids + experts, ids)
-    return torch.cat((ids, second), dim=1), torch.cat((weights, weights), dim=1)
+    # A positive padding ID could otherwise select a real expert in the second atom.
+    first = ids.masked_fill(ids >= experts, -1)
+    second = torch.where(first >= 0, first + experts, first)
+    return torch.cat((first, second), dim=1), torch.cat((weights, weights), dim=1)
 
 
 class PreparedTieredRoutedExperts:
@@ -283,7 +287,8 @@ class PreparedTieredRoutedExperts:
         self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
         self.reduces_into_shared = False
-        self._supports_defer_join = True
+        # An early copy must be joined before this layer publishes its slot.
+        self._supports_defer_join = getattr(runtime, "early_state", None) is None
 
         # Snapshot immutable tensor lists for clean AOT compilation.
         lay = runtime.layer_scales[layer]
@@ -363,6 +368,8 @@ class PreparedTieredRoutedExperts:
         nvme_hi = 36 if runtime.config.num_experts >= 512 else 18
         self._m_dma = max(8, min(dma_hi, int(round(self.top_k * (0.90 + 0.35 * (w_eff - 1))))))
         self._m_nvme = max(10, min(nvme_hi, int(round(self.top_k * (1.05 + 0.35 * (w_eff - 1))))))
+        if runtime.config.predictor_mode == "direct-one":
+            self._m_dma, self._m_nvme = 1, 0
 
         # Evaluate zero-copy SM120 NVFP4 direct-pool eligibility before allocating any staging buffer.
         hidden = int(source.shape[1])
@@ -922,8 +929,15 @@ class PreparedTieredRoutedExperts:
         local_ids: torch.Tensor,
         local_weights: torch.Tensor,
         pred_order_dep: torch.Tensor,
+        *,
+        early_state: torch.Tensor | None = None,
+        early_stream: int | None = None,
     ) -> torch.Tensor:
-        """Execute BVT33 decode with 2-pass hit/miss PCIe Gen5 overlap (or single-pass fallback)."""
+        """Execute BVT33 decode with 2-pass hit/miss PCIe Gen5 overlap (or single-pass fallback).
+
+        The bind kernel accepts an early copy, so keeping that expert starts behind it. On ``early_stream``
+        it then runs beside the second pass. Without a stream the caller keeps it after this returns.
+        """
         assert self.staged is not None
         assert self._bvt33_w1_offsets_0 is not None and self._bvt33_w2_offsets_0 is not None
         rt = self.runtime
@@ -988,7 +1002,10 @@ class PreparedTieredRoutedExperts:
                 self._bvt33_w1_offsets_1,
                 self._bvt33_w2_offsets_1,
                 1,
+                early_state,
             )
+            if early_state is not None and early_stream is not None:
+                self._keep_early(early_state, local_ids, auxiliary_stream=early_stream, wait_main=1)
             _sync_eager_cuda_stream(source)
             # Pass 2 (AFTER DMA wait): accumulate cold misses into out_hits (< 1 us exit when 0 misses).
             return self.staged(
@@ -1017,7 +1034,10 @@ class PreparedTieredRoutedExperts:
             self._bvt33_w1_offsets_1,
             self._bvt33_w2_offsets_1,
             0,
+            early_state,
         )
+        if early_state is not None and early_stream is not None:
+            self._keep_early(early_state, local_ids, auxiliary_stream=early_stream, wait_main=1)
         _sync_eager_cuda_stream(source)
         stage_ids, stage_weights = self._bvt33_routes(local_ids, local_weights)
         if not self._is_functional:
@@ -1160,6 +1180,25 @@ class PreparedTieredRoutedExperts:
             prequant_a_scales=prequant_a_scales,
         )
 
+    def _keep_early(
+        self, early_state: torch.Tensor, dep: torch.Tensor, *, auxiliary_stream: int, wait_main: int = 0,
+    ) -> None:
+        rt = self.runtime
+        assert rt.vram_slot_byte_off is not None
+        _op_early_keep(
+            rt.dir_meta, rt.device_pool, early_state, rt.vram_slot_byte_off, dep,
+            self._layer_handle, rt.config.num_experts, auxiliary_stream, rt.cache_dir, wait_main,
+        )
+
+    def _publish_early(self, early_state: torch.Tensor, out: torch.Tensor) -> None:
+        """Runs once the experts and the kept copy are done, before the next layer plans its demand."""
+        rt = self.runtime
+        _op_early_publish(
+            rt.dir_meta, rt._state_reads, early_state, out,
+            self._layer_handle, rt.config.num_experts,
+            int(self.layer == rt.config.num_layers - 1), rt.cache_dir,
+        )
+
     def _finalize_direct_pool_functional(self) -> None:
         self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
         self.scratch = None
@@ -1231,6 +1270,10 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
+        early_state = getattr(rt, "early_state", None)
+        early_args: tuple[Any, ...] = () if early_state is None else (early_state,)
+        if early_state is not None and defer_join:
+            raise ValueError("early copies with shared slots require joining the predictor inside the layer")
         if self._is_varrate:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
@@ -1239,7 +1282,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_bytes,
                 rt.num_rates,
             )
-            demand_extra: tuple[Any, ...] = (*var_args, 1, self._shared_defer)
+            demand_extra: tuple[Any, ...] = (*var_args, 1, self._shared_defer, *early_args)
             if self._is_trellis_p8:
                 p8_unpack_args: tuple[Any, ...] = (
                     (
@@ -1363,6 +1406,10 @@ class PreparedTieredRoutedExperts:
                         prequant_a_values=prequant_a_values,
                         prequant_a_scales=prequant_a_scales,
                     )
+                    if early_state is not None:
+                        # The last layer predicts nothing, but may have received an early copy.
+                        self._keep_early(early_state, out, auxiliary_stream=0)
+                        self._publish_early(early_state, out)
                 elif self._is_bvt33:
                     _op_demand_and_remap(
                         rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
@@ -1373,8 +1420,11 @@ class PreparedTieredRoutedExperts:
                         *demand_extra,
                     )
                     out = self._run_bvt33_overlapped_hit_miss(
-                        source, local_ids, local_weights, rt.feat_scratch,
+                        source, local_ids, local_weights, rt.feat_scratch, early_state=early_state,
                     )
+                    if early_state is not None:
+                        self._keep_early(early_state, out, auxiliary_stream=0)
+                        self._publish_early(early_state, out)
                 else:
                     assert self.staged is not None
                     _op_tile_prepare(
@@ -1454,7 +1504,12 @@ class PreparedTieredRoutedExperts:
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     *var_args,
+                    *early_args,
                 )
+                if early_state is not None and not self._shared_defer:
+                    # The next layer's request is already queued. Keep this layer's early arrival
+                    # while the experts read the same bytes from the early slot.
+                    self._keep_early(early_state, local_ids, auxiliary_stream=self.stream_handle)
 
             if use_direct_pool:
                 # 3. Wait for any Layer l misses without copying slabs into staging.
@@ -1505,6 +1560,11 @@ class PreparedTieredRoutedExperts:
                     prequant_a_values=prequant_a_values,
                     prequant_a_scales=prequant_a_scales,
                 )
+            elif self._is_bvt33 and early_state is not None:
+                out = self._run_bvt33_overlapped_hit_miss(
+                    source, local_ids, local_weights, rt.feat_scratch,
+                    early_state=early_state, early_stream=self.stream_handle,
+                )
             elif self._is_bvt33:
                 # 3. Run the resident experts while this layer's misses land, then wait, bind and add them.
                 #    The lookahead stream never writes the offsets or the slots of active experts.
@@ -1539,6 +1599,8 @@ class PreparedTieredRoutedExperts:
             #    Pass pred_source, ids, and weights so Inductor keeps their transient buffers
             #    alive across the asynchronous auxiliary-stream window (pred_num_valid is persistent).
             rt.join_pending_predict(pending, out)
+            if early_state is not None:
+                self._publish_early(early_state, out)
             return out
 
         if self._use_direct_pool_prefill:

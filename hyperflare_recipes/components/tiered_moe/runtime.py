@@ -76,14 +76,12 @@ def _bvt33_pool_tables(
     The cache still owns one slot per physical expert. Each binder writes its own row
     of the offset tables. The flat view sees those writes even when a slot is reused.
     """
-    from b12x.moe._shared.p8.bvt32.kernels_decode import Bvt32RouteGroupKernel
-
     n = lay.num_experts
     atoms = lay.atoms_per_expert
     joined = (
         atoms == 2
         and meta["tile_layout"] == "hyb_n32k64"
-        and 2 * n <= getattr(Bvt32RouteGroupKernel, "MAX_EXPERTS", 0)
+        and 2 * n <= getattr(native, "max_joined_experts", 0)
         and isinstance(lay.w1_row_scales_atoms, torch.Tensor)
         and isinstance(lay.w2_row_scales_atoms, torch.Tensor)
     )
@@ -470,6 +468,11 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
                 yield child
 
 
+# int64 words in one early-copy record: phase, step, cookie, expert index, early slot, host slot, ticket,
+# reserved resident slot, bytes. The rest are spare and stay zero.
+EARLY_STATE_WORDS = 16
+
+
 class TieredMoeRuntime:
     """Owns Helios AsyncTransfer pools, 3-tier GPU directory, predictors, and optional staging."""
 
@@ -512,7 +515,7 @@ class TieredMoeRuntime:
         )
         self.pred_hidden = pred_hidden
         use_int8_router = (
-            config.predictor_mode in ("learned", "direct")
+            config.predictor_mode in ("learned", "direct", "direct-one")
             and pred_hidden >= 64
             and (pred_hidden % 32) == 0
             and all(w.ndim == 2 and w.dtype == torch.bfloat16 for w in self.router_weights)
@@ -560,7 +563,7 @@ class TieredMoeRuntime:
             max_units = (self.layout.total_model_bytes + unit_bytes - 1) // unit_bytes
             prep_bytes = min(
                 self.layout.total_model_bytes,
-                max(config.s_active_max, 64) * self.layout.max_slab_bytes,
+                max(config.startup_slots[1], 64) * self.layout.max_slab_bytes,
             )
             min_dummy_bytes = (
                 bvt33_min_dummy_pool_bytes(self.layout.rate_bytes)
@@ -722,7 +725,13 @@ class TieredMoeRuntime:
         self._state_reads: list[torch.Tensor] = [
             t for i, t in enumerate(self.state_tensors) if i != 2
         ]
-        for t in self.state_tensors[1:]:
+        # One record per early slot. All zero means that no early copy is outstanding.
+        self.early_state: torch.Tensor | None = (
+            persistent_zeros((config.early_slots, EARLY_STATE_WORDS), dtype=torch.int64, device=self.device)
+            if config.early_slots
+            else None
+        )
+        for t in (*self.state_tensors[1:], *(() if self.early_state is None else (self.early_state,))):
             record_numeric_tensor(t)
 
         # Validate and load optional knapsack priorities and ShadowRecurDepthAttn / Embed-Reshaper weights
@@ -791,8 +800,9 @@ class TieredMoeRuntime:
             )
             self.shadow_state = persistent_zeros((8, d_model), dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((L + 1, 2, 8, SHADOW_ATTN_DIM), dtype=torch.float32, device=self.device)
-        elif config.predictor_mode == "direct":
+        elif config.predictor_mode in ("direct", "direct-one"):
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
+            # Two eight-row horizons, or one sixteen-row horizon for direct-one.
             self.logits_scratch = persistent_zeros((2 * 8 * E,), dtype=torch.float32, device=self.device)
             self.shadow_state = persistent_zeros((1,), dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((1,), dtype=torch.float32, device=self.device)
@@ -1288,7 +1298,7 @@ class TieredMoeRuntime:
     ) -> tuple[dict[str, TuningGraph], dict[str, tuple[TunedBinding, ...]]]:
         """Capture tiered_moe_init into a startup TuningGraph executed after Helios maps pools."""
         L, E = self.config.num_layers, self.config.num_experts
-        min_bypass = max(self.config.s_active_max, self.config.top_k * 8)
+        min_bypass, s_active_max = self.config.startup_slots
         atoms_per_expert = self.atoms_per_expert
         atom_bytes = self.atom_bytes
         sfb_bytes = self.sfb_bytes
@@ -1315,7 +1325,7 @@ class TieredMoeRuntime:
                     self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
                     self.init_status,
                     L, E, self.num_rates, self.max_vram_slots, self.max_ram_slots,
-                    min_bypass, self.config.s_active_max,
+                    min_bypass, s_active_max,
                     self.vram_slot_n_cmds, self.ram_slot_n_cmds,
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,
@@ -1338,7 +1348,7 @@ class TieredMoeRuntime:
                     self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
                     self.init_status,
                     L, E, self.layout.slab_bytes, self.max_vram_slots, self.max_ram_slots,
-                    min_bypass, self.config.s_active_max,
+                    min_bypass, s_active_max,
                     self.vram_slot_n_cmds, self.ram_slot_n_cmds,
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,
@@ -1594,6 +1604,9 @@ class TieredMoeRuntime:
 
     def horizons_for_layer(self, layer: int) -> tuple[int, int]:
         L = self.config.num_layers
+        if self.config.predictor_mode == "direct-one":
+            # A placement checkpoint may also carry longer learned horizons.
+            return (layer + 1 if layer + 1 < L else -1), -1
         tl_dma = (layer + self.k_dma) if (layer + self.k_dma < L) else ((layer + 1) if (layer + 1 < L) else -1)
         tl_nvme = (layer + self.k_nvme) if (layer + self.k_nvme < L) else -1
         return tl_dma, tl_nvme
@@ -2035,6 +2048,9 @@ class TieredMoeAttachment:
         # BVT33 kernels read both halves of a canonical expert in place, so its parts move as one slot.
         if share_expert_slots and (world_size > 1 or ((lcm_shards or 1) > 1 and bvt_rate_classes is None)):
             raise ValueError("share_expert_slots requires one GPU and experts that need no unpacking on the device")
+        if mode == "direct-one":
+            # The single horizon can score both halves of the prepared scratch.
+            max_decode_tokens = 16
         cfg = TieredMoeConfig(
             num_layers=num_layers,
             num_experts=num_experts,

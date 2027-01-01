@@ -100,16 +100,17 @@ class _Harness:
     def _extents(self):
         return self.weights
 
-    def __init__(self, mod, share: bool):
+    def __init__(self, mod, share: bool, layers: int = LAYERS, early_slots: int = 0):
         self.mod, self.share, self.device = mod, share, torch.device("cuda:0")
+        self.layers, temporary = layers, ACTIVE + early_slots
         self.stream = torch.cuda.Stream(device=self.device)
         gen = torch.Generator().manual_seed(20261229)
-        rates = [e % len(RATE_BYTES) for e in range(EXPERTS)] * LAYERS
+        rates = [e % len(RATE_BYTES) for e in range(EXPERTS)] * layers
         self.weights = [torch.randint(1, 255, (RATE_BYTES[r],), dtype=torch.uint8, generator=gen) for r in rates]
-        pool_bytes = ACTIVE * max(RATE_BYTES) + SLOTS * sum(RATE_BYTES)
+        pool_bytes = temporary * max(RATE_BYTES) + SLOTS * sum(RATE_BYTES)
         (self.control, self.pool, status, layer_weights, order, self.vram_off, self.ram_off,
          self.state, self.canon, self.active) = _alloc_varrate_harness(
-            device=self.device, L=LAYERS, E=EXPERTS, num_rates=len(RATE_BYTES),
+            device=self.device, L=layers, E=EXPERTS, num_rates=len(RATE_BYTES),
             device_pool_bytes=pool_bytes, s_active=ACTIVE)
         self.rates = torch.tensor(rates, dtype=torch.int32, device=self.device)
         self.rate_bytes = torch.tensor(RATE_BYTES, dtype=torch.int64, device=self.device)
@@ -128,8 +129,8 @@ class _Harness:
         with torch.cuda.stream(self.stream):
             mod.tiered_moe_init_varrate(
                 *self.state[:3], layer_weights, order, self.rates, self.rate_bytes, self.vram_off, self.ram_off,
-                *self.state[3:], status, LAYERS, EXPERTS, len(RATE_BYTES),
-                LAYERS * EXPERTS, LAYERS * EXPERTS, ACTIVE, ACTIVE,
+                *self.state[3:], status, layers, EXPERTS, len(RATE_BYTES),
+                layers * EXPERTS, layers * EXPERTS, temporary, temporary,
                 *self.canon, comp_slot_expected=self.expected, share_expert_slots=int(share), **self.init_args)
         self.stream.synchronize()
         self.worker.wait_idle()
@@ -147,7 +148,7 @@ class _Harness:
         return {i: s for i, s in enumerate(self.state[3].cpu().tolist()) if s >= 0}
 
     def layer_counts(self) -> list[int]:
-        return [sum(i // EXPERTS == layer for i in self.resident()) for layer in range(LAYERS)]
+        return [sum(i // EXPERTS == layer for i in self.resident()) for layer in range(self.layers)]
 
     def _bind(self, layer: int, tables):
         s, a = self.state, self.active

@@ -942,6 +942,7 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
     rt = AnyField(
         config=SimpleNamespace(num_experts=8, predictor_mode=mode, router_score_code=0, max_bg_inflight=4),
         step_shadow_params=None,
+        early_state=None,
         join_pending_predict=lambda *a, **kw: None,
     )
     offsets = [torch.zeros(8, dtype=torch.int64) for _ in range(4)]
@@ -962,7 +963,7 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
         setattr(experts, name, object())
     experts.__dict__.update(
         runtime=rt, staged=Staged(), _is_trellis_p8=False, _is_bvt33=True, _atoms_per_expert=2, _hidden_size=64,
-        _shared_defer=int(share),
+        _shared_defer=int(share), _joined_atoms=False,
         is_tiled_prefill=False, _predictor_fits=True, _use_direct_pool_decode=False, tokens=2, top_k=2,
         _has_tl_dma=True, _is_layer_zero=False, _layer_handle=0, s_active=4,
         _bvt33_w1_offsets_0=offsets[0], _bvt33_w2_offsets_0=offsets[1],
@@ -985,7 +986,7 @@ def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: st
         first, second = runs
         assert first == (None, False)
         assert second[0] is not None and second[1] is True
-        assert wait[11] is second[0] and wait[-1] == 1
+        assert wait[11] is second[0] and wait[-2:] == (1, None)
     else:
         assert names == ["demand_and_remap", *fork, "wait", "experts"]
-        assert wait[11] is rt.feat_scratch and wait[-1] == 0
+        assert wait[11] is rt.feat_scratch and wait[-2:] == (0, None)

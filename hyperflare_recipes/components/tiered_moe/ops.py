@@ -148,8 +148,10 @@ def _op_demand_and_remap(
     num_rates: int = 1,
     direct_p8_mode: int = 0,
     shared_defer: int = 0,
+    early_state: torch.Tensor | None = None,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    early = {} if early_state is None else {"early_state": early_state}
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -165,7 +167,7 @@ def _op_demand_and_remap(
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
         atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
-        num_rates, direct_p8_mode, shared_defer,
+        num_rates, direct_p8_mode, shared_defer, **early,
     )
 
 
@@ -175,7 +177,89 @@ def _fake_demand_and_remap(
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1, direct_p8_mode=0, shared_defer=0,
+    num_rates=1, direct_p8_mode=0, shared_defer=0, early_state=None,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_early_keep",
+    mutates_args=("dir_meta", "device_pool"),
+)
+def _op_early_keep(
+    dir_meta: torch.Tensor,
+    device_pool: torch.Tensor,
+    early_state: torch.Tensor,
+    vram_slot_byte_off: torch.Tensor,
+    order_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    auxiliary_stream: int,
+    cache_dir: str,
+    wait_main: int = 0,
+) -> None:
+    """Copy an expert that arrived early into the resident slot the demand step reserved for it.
+
+    Reads the early slot, which the running layer may be reading too, and writes a slot that no
+    consumer can see yet. ``_op_early_publish`` makes it visible. Pass ``auxiliary_stream=0`` to
+    stay on the current stream, and ``wait_main=1`` if work on the current stream accepts the copy.
+    """
+    del order_dep
+    kernels = _kernel_mod(cache_dir)
+    args = (dir_meta, device_pool, early_state, vram_slot_byte_off, layer, num_experts)
+    if not auxiliary_stream:
+        kernels.tiered_moe_early_keep(*args)
+        return
+    # Runs behind the prefetch that _op_fork_direct_prefetch queued on this stream.
+    main = torch.cuda.current_stream(dir_meta.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=dir_meta.device)
+    if wait_main:
+        auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        kernels.tiered_moe_early_keep(*args)
+
+
+@_op_early_keep.register_fake
+def _fake_early_keep(
+    dir_meta, device_pool, early_state, vram_slot_byte_off, order_dep, layer, num_experts, auxiliary_stream, cache_dir,
+    wait_main=0,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_early_publish",
+    mutates_args=("dir_meta", "early_state"),
+)
+def _op_early_publish(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    early_state: torch.Tensor,
+    routed_out: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    drain: int,
+    cache_dir: str,
+) -> None:
+    """Publish the kept expert after its last reader and its copy have finished.
+
+    ``drain`` waits for every outstanding early copy, so none crosses the end of a round.
+    """
+    del routed_out
+    v_ncmds, r_ncmds, _inf_ncmds, _rinf_ncmds, _r_fmt, _v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    _kernel_mod(cache_dir).tiered_moe_early_publish(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3],
+        state_reads[12], state_reads[14], state_reads[15], state_reads[16],
+        state_reads[17], state_reads[19], state_reads[20],
+        v_ncmds, r_ncmds, comp_expected, early_state,
+        layer, num_experts, drain,
+    )
+
+
+@_op_early_publish.register_fake
+def _fake_early_publish(
+    dir_meta, state_reads, early_state, routed_out, layer, num_experts, drain, cache_dir,
 ) -> None:
     pass
 
@@ -375,7 +459,12 @@ def _op_fork_direct_prefetch(
     expert_rate_all: torch.Tensor | None = None,
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
+    early_state: torch.Tensor | None = None,
 ) -> None:
+    # The dependency is the remapped [rows, top_k] route matrix. Only its
+    # shape is needed, so no transient storage crosses onto the auxiliary stream.
+    one_expert_top_k = order_dep.shape[1] if m_dma == 1 and m_nvme == 0 else 0
+    early = {} if early_state is None else {"early_state": early_state}
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
@@ -406,6 +495,8 @@ def _op_fork_direct_prefetch(
             atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
             pred_reads[4] if len(pred_reads) >= 5 else None,
+            one_expert_top_k,
+            **early,
         )
 
 
@@ -417,7 +508,7 @@ def _fake_fork_direct_prefetch(
     auxiliary_stream, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1,
+    num_rates=1, early_state=None,
 ) -> None:
     pass
 
@@ -1370,8 +1461,10 @@ def _op_wait_and_bind_bvt33(
     w1_offsets_1: torch.Tensor | None = None,
     w2_offsets_1: torch.Tensor | None = None,
     misses_only: int = 0,
+    early_state: torch.Tensor | None = None,
 ) -> None:
     del local_ids_dep, pred_order_dep
+    early = {} if early_state is None else {"early_state": early_state}
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_wait_and_bind_bvt33(
         state_reads[0], state_reads[1], dir_meta,
@@ -1385,7 +1478,7 @@ def _op_wait_and_bind_bvt33(
         w1_offsets_1, w2_offsets_1,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _wait_n_cmds_read(active_reads),
         misses_only,
-        state_reads[13], state_reads[16], state_reads[20],
+        state_reads[13], state_reads[16], state_reads[20], **early,
     )
 
 
@@ -1408,7 +1501,7 @@ def _fake_wait_and_bind_bvt33(
     cache_dir,
     w1_offsets_1=None,
     w2_offsets_1=None,
-    misses_only=0,
+    misses_only=0, early_state=None,
 ) -> None:
     pass
 
