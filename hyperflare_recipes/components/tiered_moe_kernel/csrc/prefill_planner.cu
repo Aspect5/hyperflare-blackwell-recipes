@@ -4,7 +4,7 @@
 // Resident-first direct-pool prefill planner, double-buffered cold-wave DMA
 // pipelining, and legacy staged-tile prefill prefetch.
 #include "abi_ring.cuh"
-#include "expert_pool.cuh"
+#include "early_copy.cuh"
 #include "kernels_decl.cuh"
 
 namespace tiered_moe {
@@ -888,7 +888,8 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     int32_t* wave_rslots,
     uint8_t* wave_n_cmds,
     int layer, int E, int w_start, int w_cnt, int buf_idx, int wave_cap, uint64_t step_clock,
-    CanonicalAtomConfig atom_cfg
+    CanonicalAtomConfig atom_cfg,
+    const early::Record* arriving = nullptr
 ) {
     if (w_cnt <= 0) return;
     const bool pooled = expert_pool::active(dir_meta, vram_last_use);
@@ -914,6 +915,16 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
         const int reserved = expert_pool::reserved(entry, SMEM_CAP);
         if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || reserved >= bypass_base))) __trap();
         const int idx = layer * E + e;
+
+        if (arriving && arriving->index == idx) {
+            // An earlier layer already sent this expert. Wait for that copy with the wave.
+            wave_slots[base_off + i] = int32_t(arriving->slot);
+            wave_comp[base_off + i] = int32_t(arriving->ticket);
+            wave_cookies[base_off + i] = uint64_t(arriving->cookie);
+            wave_rslots[base_off + i] = int32_t(arriving->host);
+            if (wave_n_cmds != nullptr) wave_n_cmds[base_off + i] = 1;
+            continue;
+        }
 
         // Rare multi-atom TP=1 case: expert is already in persistent VRAM but needs in-place unpack.
         const int32_t existing_vs = vram_slot[idx];
@@ -1076,7 +1087,9 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
     int layer, int E, int T_cap, int top_k, int wave_cap,
-    CanonicalAtomConfig atom_cfg
+    CanonicalAtomConfig atom_cfg,
+    int num_rates = 1,
+    early::Record* early_state = nullptr
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -1175,9 +1188,17 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
     if (pooled) {
-        // Tiled demand borrows the full bypass area after the last decode join.
-        if (tid == 0 && (vram_slot_comp[dir_meta[3] - 1] >= 0 ||
-                         vram_slot_comp[dir_meta[3] - 2] >= 0)) __trap();
+        if (tid == 0 && early_state) {
+            // The guess for the next layer is sent while this layer's wave runs. That leaves room
+            // for one wave, below the two early slots, and for no later wave that would send copies.
+            early::check_layout(dir_meta, layer, E);
+            if (wave_cap > dir_meta[6] - 2 || min(E, T_cap * top_k) > wave_cap ||
+                (layer == 0 && (early_state[0].phase || early_state[1].phase))) __trap();
+        } else if (tid == 0 && (vram_slot_comp[dir_meta[3] - 1] >= 0 ||
+                                vram_slot_comp[dir_meta[3] - 2] >= 0)) {
+            // Without early copies, tiled demand borrows the full bypass area.
+            __trap();
+        }
         expert_pool::begin_step(step_clock, dir_meta, admit_score);
     }
 
@@ -1292,6 +1313,33 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         __syncthreads();
     }
     if (tid == 0) {
+        const early::Record* arriving = nullptr;
+        if (pooled && early_state) {
+            auto& rec = early_state[layer & 1];
+            const int e = rec.phase && rec.index / E == layer ? int(rec.index % E) : -1;
+            if (e >= 0 && s_active[e] != 0) {
+                const early::Directory directory{
+                    dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
+                    vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
+                directory.check_demand(rec, layer, E, comp_slots, expert_rate_all, rate_bytes,
+                                       num_rates, vram_slot_byte_off, hdr->device_pool_bytes);
+                if (slot_group_done(comp, comp_slots, int32_t(rec.ticket), 1, uint64_t(rec.cookie), is_dev)) {
+                    // It has landed, so it runs with the resident experts and leaves the wave.
+                    int m = 0;
+                    while (m < *cold_count && cold_experts[m] % SMEM_CAP != e) ++m;
+                    if (m == *cold_count) __trap();
+                    early::claim(rec, expert_pool::reserved(cold_experts[m], SMEM_CAP), vram_slot_byte_off);
+                    for (--*cold_count; m < *cold_count; ++m) cold_experts[m] = cold_experts[m + 1];
+                    const int64_t base_u32 = rec.source >> 2, proj_u32 = rec.bytes / 12;
+                    layer_w13_base_upload[2 * e + 0] = base_u32;
+                    layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
+                    layer_w2_base[e] = base_u32 + 2 * proj_u32;
+                    s_is_hit[e] = 1;
+                } else {
+                    arriving = &rec;
+                }
+            }
+        }
         const int w0_cnt = min(*cold_count, wave_cap);
         if (w0_cnt > 0) {
             issue_trellis_wave_dma(
@@ -1303,7 +1351,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
                 comp_slot_expected,
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
                 cold_experts, wave_slots, wave_comp, wave_cookies, wave_rslots, wave_n_cmds,
-                layer, E, 0, w0_cnt, 0, wave_cap, step_clock, atom_cfg);
+                layer, E, 0, w0_cnt, 0, wave_cap, step_clock, atom_cfg, arriving);
         }
     }
     __syncthreads();
@@ -1367,7 +1415,8 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
     int layer, int E, int T_cap, int top_k, int wave_idx, int wave_cap,
-    CanonicalAtomConfig atom_cfg
+    CanonicalAtomConfig atom_cfg,
+    early::Record* early_state = nullptr
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -1443,8 +1492,10 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
         const int32_t cs = wave_comp[base_off + u];
         const uint64_t ck = wave_cookies[base_off + u];
         const int32_t rs = wave_rslots[base_off + u];
+        const bool claimed = pooled && early_state && s == early::staging(dir_meta, layer);
         if (pooled) {
-            const int64_t expected = reserved >= 0 ? reserved : dir_meta[5] + base_off + u;
+            const int64_t expected = claimed ? early::staging(dir_meta, layer)
+                : reserved >= 0 ? reserved : dir_meta[5] + base_off + u;
             if (s < 0 || s >= dir_meta[3] || rs < 0 || rs >= dir_meta[4] ||
                 vram_owner[s] != -1 || vram_slot[idx] >= 0 ||
                 !expert_pool::matches(s, expected, dir_meta[3], rs, dir_meta[4], ram_slot[idx],
@@ -1459,11 +1510,17 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
             // Publish a retained binding only after every command has
             // completed. A failed read cannot turn into an omitted expert.
             if (pooled && !ok) __trap();
-            if (reserved >= 0) {
+            if (reserved >= 0 && !claimed) {
                 vram_owner[s] = idx;
                 vram_slot[idx] = s;
             }
-            if (ok) {
+            if (claimed) {
+                // The early slot stays taken until the resident copy has been made.
+                auto& rec = early_state[layer & 1];
+                if (rec.phase != early::submitted || rec.index != idx || rec.slot != s ||
+                    rec.ticket != cs || uint64_t(rec.cookie) != ck) __trap();
+                early::claim(rec, reserved, vram_slot_byte_off);
+            } else if (ok) {
                 vram_slot_comp[s] = -1;
                 if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
                 if (rs >= 0 && ram_slot_comp[rs] == cs) {
@@ -1596,7 +1653,8 @@ void tiered_moe_trellis_tiled_plan(
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wave_n_cmds,
     int atoms_per_expert,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    c10::optional<torch::Tensor> early_state
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, 0, 0, "tiered_moe_trellis_tiled_plan", true);
@@ -1638,7 +1696,8 @@ void tiered_moe_trellis_tiled_plan(
         vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
-        layer, E, T_cap, top_k, wave_cap, atom_cfg);
+        layer, E, T_cap, top_k, wave_cap, atom_cfg, static_cast<int>(rate_bytes.numel()),
+        early_state ? early::records(*early_state, dir_meta, layer, E) : nullptr);
 }
 
 void tiered_moe_trellis_tiled_wave_prepare(
@@ -1671,7 +1730,8 @@ void tiered_moe_trellis_tiled_wave_prepare(
     int atoms_per_expert,
     int hidden_size,
     int enable_ram_writeback,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    c10::optional<torch::Tensor> early_state
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, 0, 0, "tiered_moe_trellis_tiled_wave_prepare", true);
@@ -1715,7 +1775,8 @@ void tiered_moe_trellis_tiled_wave_prepare(
         vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
-        layer, E, T_cap, top_k, wave_idx, wave_cap, atom_cfg);
+        layer, E, T_cap, top_k, wave_idx, wave_cap, atom_cfg,
+        early_state ? early::records(*early_state, dir_meta, layer, E) : nullptr);
 
     if (atoms_per_expert > 1) {
         launch_trellis_unpack_active(

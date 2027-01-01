@@ -238,6 +238,8 @@ class PreparedTieredRoutedExperts:
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
         # Shared slots keep repeated misses on the tiled path as well. That path computes the
         # resident experts while the misses are copied, so wider decode steps stay on it.
+        if getattr(runtime.config, "early_slots", 0):
+            max_dec_toks = min(max_dec_toks, 8)
         if (
             runtime.config.predictor_mode == "none"
             and self._is_trellis_p8
@@ -962,12 +964,15 @@ class PreparedTieredRoutedExperts:
             prequant_a_scales=prequant_a_scales,
         )
 
-    def _keep_early(self, early_state: torch.Tensor, dep: torch.Tensor, *, auxiliary_stream: int) -> None:
+    def _keep_early(
+        self, early_state: torch.Tensor, dep: torch.Tensor, *, auxiliary_stream: int, after_current_stream: int = 0
+    ) -> None:
         rt = self.runtime
         assert rt.vram_slot_byte_off is not None
         _op_early_keep(
             rt.dir_meta, rt.device_pool, early_state, rt.vram_slot_byte_off, dep,
             self._layer_handle, rt.config.num_experts, auxiliary_stream, rt.cache_dir,
+            *((1,) if after_current_stream else ()),
         )
 
     def _publish_early(self, early_state: torch.Tensor, out: torch.Tensor) -> None:
@@ -1485,6 +1490,10 @@ class PreparedTieredRoutedExperts:
             wave_ids = torch.empty_like(ids)
             wave_weights = torch.empty_like(weights)
             wave_n_cmds = getattr(rt, "prefill_wave_n_cmds", None)
+            # Early copies need one wave: later waves would send copies beside the next guess.
+            # Every layer of a round has the same rows, so a round uses them in all layers or none.
+            tiled_early = early_state if self.tokens <= 16 and k_max == 1 else None
+            tiled_args = () if tiled_early is None else (tiled_early,)
             _op_trellis_tiled_plan(
                 rt.dir_meta,
                 rt._state_reads,
@@ -1511,7 +1520,23 @@ class PreparedTieredRoutedExperts:
                 rt.cache_dir,
                 wave_n_cmds,
                 self._atoms_per_expert,
+                *tiled_args,
             )
+            guess_next = tiled_early is not None and self._has_tl_dma
+            if guess_next:
+                # This layer's misses are queued. Ask for the next layer's expert before any expert runs.
+                _op_fork_direct_prefetch(
+                    rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
+                    pred_source, num_valid_tokens, pass0_ids,
+                    self._w_router_dma, self._bias_dma,
+                    self._w_router_nvme, self._bias_nvme,
+                    self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
+                    self._w_eff, rt.config.router_score_code,
+                    rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
+                    tiled_early,
+                )
             out = self.staged(
                 source,
                 pass0_ids,
@@ -1558,7 +1583,13 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert,
                     self._hidden_size,
                     wave_writeback,
+                    *tiled_args,
                 )
+                if guess_next:
+                    # The early expert has now arrived. Keep it while the wave reads the same bytes.
+                    self._keep_early(
+                        tiled_early, wave_ids, auxiliary_stream=self.stream_handle, after_current_stream=1
+                    )
                 part = self.staged(
                     source,
                     wave_ids,
@@ -1567,6 +1598,12 @@ class PreparedTieredRoutedExperts:
                     prequant_a_scales=prequant_a_scales,
                 )
                 _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
+            if tiled_early is not None:
+                if guess_next:
+                    rt.join_pending_predict((pred_source, ids, weights, None), out)
+                else:
+                    self._keep_early(tiled_early, out, auxiliary_stream=0)
+                self._publish_early(tiled_early, out)
             return (out, None) if defer_join else out
 
         # Staged prefill chunk-tiled path (non-direct-pool formats such as MXFP4 or a4_prefill).

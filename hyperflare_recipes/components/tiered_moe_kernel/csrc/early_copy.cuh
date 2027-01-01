@@ -55,6 +55,15 @@ __device__ __forceinline__ void check_claim(
         rec.reservation != rec.reserved + 2) __trap();
 }
 
+// The consumer of an early copy records where the resident copy goes, if
+// replacement reserved a slot for it. The copy itself must have finished.
+__device__ __forceinline__ void claim(Record& rec, int reserved, const int64_t* offsets) {
+    rec.reserved = reserved;
+    rec.reservation = reserved + 2;
+    rec.destination = reserved < 0 ? 0 : offsets[reserved];
+    rec.phase = consumed;
+}
+
 struct Directory {
     const int64_t* meta;
     int32_t *slots, *hosts, *owners, *host_owners;
@@ -83,6 +92,19 @@ struct Directory {
         if (counts) counts[rec.slot] = 0;
         if (host_counts) host_counts[rec.host] = 0;
         rec = {};
+    }
+
+    // The guess for this layer, once the layer asks for that expert.
+    __device__ __forceinline__ void check_demand(
+        const Record& rec, int layer, int experts, uint32_t count,
+        const int32_t* rates, const int64_t* sizes, int num_rates, const int64_t* offsets, uint64_t pool
+    ) const {
+        check(rec, layer & 1, experts, count);
+        const int rate = rates[rec.index];
+        if (rec.phase != submitted || rec.step != meta[7] - 1 || rec.index / experts != layer ||
+            rec.reserved != -1 || rec.reservation || rate < 0 || rate >= num_rates ||
+            rec.bytes != sizes[rate] || rec.source != offsets[rec.slot] ||
+            !fits(rec.source, rec.bytes, pool)) __trap();
     }
 
     // A miss on an earlier layer can still be in flight. Neither the
