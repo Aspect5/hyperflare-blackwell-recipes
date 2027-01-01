@@ -893,7 +893,7 @@ class PreparedTieredRoutedExperts:
         if self.staged is not None:
             self.staged.functional(session=session)
             if self._shared_defer and self._joined_atoms and self.tokens <= FEW_ROW_MAX_TOKENS:
-                # No lookahead producer can append to the ring between demand and W1.
+                # The W1 binder publishes the final W2 transfer before lookahead can append to the ring.
                 # Every layer and capacity uses the same two rows of byte counts.
                 rt = self.runtime
                 if not hasattr(rt, "bvt33_demand_bytes"):
@@ -957,6 +957,7 @@ class PreparedTieredRoutedExperts:
         *,
         early_state: torch.Tensor | None = None,
         early_stream: int | None = None,
+        after_w1_bind: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Execute BVT33 decode with 2-pass hit/miss PCIe Gen5 overlap (or single-pass fallback).
 
@@ -1021,6 +1022,12 @@ class PreparedTieredRoutedExperts:
                 args = (source, stage_ids, stage_weights, routes, scratch, self.plan.handle)
                 _op_bvt33_few(*args, "resident")
                 wait_and_bind(stage_ids, routes, BIND_MISS_W1)
+                if after_w1_bind is not None:
+                    # The fork waits for the binder. A claimed prediction is
+                    # complete here because only unclaimed slabs split at W1.
+                    after_w1_bind()
+                    assert early_state is not None and early_stream is not None
+                    self._keep_early(early_state, stage_ids, auxiliary_stream=early_stream)
                 _op_bvt33_few(*args, "w1")
                 wait_and_bind(stage_ids, scratch, BIND_MISS_W2)
                 _op_bvt33_few(*args, "w2", output)
@@ -1408,7 +1415,9 @@ class PreparedTieredRoutedExperts:
             do_pred = (
                 rt.config.predictor_mode != "none"
                 and self._predictor_fits
-                and not skip_few_row_lookahead(self.tokens, is_varrate=self._is_varrate)
+                and not skip_few_row_lookahead(
+                    self.tokens, is_varrate=self._is_varrate, shared_prefix=early_state is not None,
+                )
                 and not skip_single_tok_pred
                 and self._has_tl_dma
             )
@@ -1516,9 +1525,8 @@ class PreparedTieredRoutedExperts:
             if after_demand is not None:
                 after_demand(local_ids)
 
-            # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
-            #    overlaps with Layer l's wait + Routed Experts compute (and optional
-            #    post-MoE projections/collectives when defer_join is enabled).
+            # 2. Fork lookahead once the demand producer has published its last command.
+            after_w1_bind = None
             if rt.config.predictor_mode == "learned":
                 step_fn = getattr(rt, "step_shadow_params", None)
                 if step_fn is not None:
@@ -1548,18 +1556,25 @@ class PreparedTieredRoutedExperts:
                     # Queue demand first. Mixing waits only for the FFN coefficients,
                     # then issuing the next request waits for the directory mutation.
                     pred_source = early_forecast()
-                _op_fork_direct_prefetch(
-                    rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
-                    pred_source, num_valid_tokens, local_ids,
-                    self._w_router_dma, self._bias_dma,
-                    self._w_router_nvme, self._bias_nvme,
-                    self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
-                    self._w_eff, rt.config.router_score_code,
-                    rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
-                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
-                    *var_args,
-                    *early_args,
-                )
+
+                def fork_direct() -> None:
+                    _op_fork_direct_prefetch(
+                        rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
+                        pred_source, num_valid_tokens, local_ids,
+                        self._w_router_dma, self._bias_dma,
+                        self._w_router_nvme, self._bias_nvme,
+                        self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
+                        self._w_eff, rt.config.router_score_code,
+                        rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                        *var_args,
+                        *early_args,
+                    )
+
+                if self._shared_defer == SPLIT_LAST_SLAB:
+                    after_w1_bind = fork_direct
+                else:
+                    fork_direct()
                 if early_state is not None and not self._shared_defer:
                     # The next layer's request is already queued. Keep this layer's early arrival
                     # while the experts read the same bytes from the early slot.
@@ -1618,6 +1633,7 @@ class PreparedTieredRoutedExperts:
                 out = self._run_bvt33_overlapped_hit_miss(
                     source, local_ids, local_weights, rt.feat_scratch,
                     early_state=early_state, early_stream=self.stream_handle,
+                    after_w1_bind=after_w1_bind,
                 )
             elif self._is_bvt33:
                 # 3. Run the resident experts while this layer's misses land, then wait, bind and add them.

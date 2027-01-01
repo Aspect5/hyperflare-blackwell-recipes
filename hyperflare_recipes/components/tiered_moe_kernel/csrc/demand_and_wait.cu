@@ -60,15 +60,15 @@ __device__ __forceinline__ void invalidate_failed_transfer(
     }
 }
 
-// Few-row demand has exclusive use of the ring until the binder returns.
+// Split demand owns the ring through the W1 binder.
 // Keep W2b outside the published range until the prefix receipt arrives so
 // the host's 16 MiB H2D batches cannot combine the two copies.
 constexpr int split_last_slab = 2;
 constexpr int bind_miss_w1 = 2;
 constexpr int bind_miss_w2 = 3;
 
-// A prefix permits W1 reads only. Keep both tickets and the reservation
-// live until the complete copy has succeeded.
+// Only the W1-aligned split permits reads before the whole slab arrives.
+// A bounded prediction can stop inside either projection.
 __device__ __forceinline__ void finish_shared_copy(
     ControlHeader* hdr, uint64_t* comp, uint32_t comp_slots, bool is_dev,
     const int64_t* meta, int idx, int e, int u, int s, int64_t expected,
@@ -81,8 +81,11 @@ __device__ __forceinline__ void finish_shared_copy(
     early::Record* claim, bool prefix_only = false
 ) {
     const int r = ram_slot[idx];
-    const int cs = wait_comp_slots[u];
-    const uint64_t ck = wait_cookies[u];
+    // The slot pair keeps the prediction's ticket. For a partial hit the
+    // active list holds the suffix ticket, which may complete first.
+    const bool suffix = claim && claim->needs_suffix();
+    const int cs = suffix ? claim->ticket : wait_comp_slots[u];
+    const uint64_t ck = suffix ? claim->cookie : wait_cookies[u];
     const uint8_t commands = wait_n_cmds ? wait_n_cmds[u] : 1;
     if (s < 0 || s >= meta[3] || r < 0 || r >= meta[4] ||
         vram_owner[s] != -1 || vram_slot[idx] >= 0 || ram_owner[r] != e ||
@@ -103,8 +106,13 @@ __device__ __forceinline__ void finish_shared_copy(
         if (claim->phase != early::submitted || claim->step != meta[7] - 1 ||
             claim->index != idx || claim->slot != s || claim->host != r ||
             claim->ticket != cs || uint64_t(claim->cookie) != ck ||
+            claim->prefix != early::prefix_bytes(claim->bytes) ||
             claim->reserved < -1 || claim->reserved >= meta[5] ||
             claim->reservation != claim->reserved + 2) __trap();
+        if (suffix && (!claim->valid_suffix_ticket(comp_slots) ||
+                       claim->suffix_ticket != wait_comp_slots[u] ||
+                       uint64_t(claim->suffix_cookie) != wait_cookies[u] ||
+                       !wait_cookie(hdr, comp, claim->suffix_ticket, claim->suffix_cookie, is_dev))) __trap();
         // Keep the staging tickets live. Only the stream join may publish
         // the retained copy and release these two slots.
         claim->phase = early::consumed;
@@ -280,7 +288,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ uint32_t s_comp_slots;
     __shared__ uint64_t s_start_tail, s_cached_head;
     __shared__ uint64_t s_prefix_bytes;
-    __shared__ int s_claim;
+    __shared__ int s_full_claim, s_partial_claim;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
 
@@ -416,7 +424,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
         s_comp_slots = hdr->completion_slots;
         // Keep the no-claim sentinel past the optional W2 ticket at shared_misses.
-        s_claim = shared_misses + 1;
+        s_full_claim = shared_misses + 1;
+        s_partial_claim = -1;
     }
     if (shared_slots) {
         // Only this block produces commands. The consumer can only advance
@@ -446,7 +455,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int e = entry % SMEM_CAP;
         const int idx = first + e;
         const int reserved = expert_pool::reserved(entry, SMEM_CAP);
-        const int s = reserved >= 0 ? reserved : int(dir_meta[5]) + tid;
+        int s = reserved >= 0 ? reserved : int(dir_meta[5]) + tid;
         const int u = tid < shared_misses ? s_exp_to_loc[e] : -1;
         const int r = tid < shared_misses ? ram_slot[idx] : -1;
         if (tid < shared_misses) {
@@ -463,6 +472,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 if (rec->phase != early::submitted || rec->step != dir_meta[7] - 1 ||
                     rec->reserved != -1 || rec->reservation || rate < 0 || rate >= num_rates ||
                     rec->bytes != rate_bytes[rate] || rec->source != vram_slot_byte_off[rec->slot] ||
+                    rec->host_offset != ram_slot_byte_off[r] ||
+                    !early::fits(rec->host_offset, rec->bytes, hdr->host_pool_bytes) ||
                     !early::fits(rec->source, rec->bytes, hdr->device_pool_bytes)) __trap();
                 // Only demand sees the slot selected by reserve(). Preserve
                 // it until the binder retires the prediction. Even an
@@ -470,12 +481,17 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 rec->reserved = reserved;
                 rec->reservation = reserved + 2;
                 rec->destination = reserved < 0 ? 0 : vram_slot_byte_off[reserved];
-                if (shared_defer) inflight_slot[idx] = rec->slot;
-                gather_src_slots[u] = rec->slot;
-                wait_comp_slots[u] = rec->ticket;
-                wait_cookies[u] = rec->cookie;
-                if (wait_n_cmds) wait_n_cmds[u] = 1;
-                s_claim = tid;
+                s = rec->slot;
+                if (rec->needs_suffix()) {
+                    s_partial_claim = tid;
+                } else {
+                    if (shared_defer) inflight_slot[idx] = s;
+                    gather_src_slots[u] = s;
+                    wait_comp_slots[u] = rec->ticket;
+                    wait_cookies[u] = rec->cookie;
+                    if (wait_n_cmds) wait_n_cmds[u] = 1;
+                    s_full_claim = tid;
+                }
             } else if (ram_slot_comp[r] >= 0) {
                 __trap();
             }
@@ -484,15 +500,19 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
         // The miss list is unique and fits one pass through the demand
         // partition. Every previous owner was published before this launch.
-        const expert_pool::DemandBatch batch{uint64_t(dir_meta[11]), comp_slots / 2, s_claim};
+        const expert_pool::DemandBatch batch{uint64_t(dir_meta[11]), comp_slots / 2, s_full_claim};
         const int submitted = batch.rank(shared_misses);
         if (uint32_t(submitted) > batch.capacity) __trap();
-        // A prediction keeps its background ticket. Only the last remaining
-        // demand may take a second ticket, with the same cookie as its prefix.
-        const bool split = shared_defer == split_last_slab && submitted && uint32_t(submitted) < batch.capacity;
+        // A complete prediction skips demand. Move a partial hit to the
+        // front so only a whole slab can take the two W1/W2 tickets.
+        const bool suffix = tid == s_partial_claim;
+        const int unclaimed = submitted - (s_partial_claim >= 0);
+        const bool split = shared_defer == split_last_slab && unclaimed > 0 &&
+                           uint32_t(submitted) < batch.capacity;
         if (tid < shared_misses && tid != batch.claim) {
-            const int rank = batch.rank(tid);
-            const uint32_t ticket = batch.ticket(tid);
+            const int position = suffix ? 0 : tid + (tid < s_partial_claim);
+            const int rank = batch.rank(position);
+            const uint32_t ticket = batch.ticket(position);
             const uint64_t issued = uint64_t(dir_meta[9]) + rank;
             const uint64_t cookie = issued + 1;
             const uint64_t prev = prior_cookie(issued, comp_slot_expected[ticket]);
@@ -501,10 +521,16 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             const bool last = split && rank == submitted - 1;
             const int rate = last ? expert_rate_all[idx] : 0;
             if (last && (rate < 0 || rate >= num_rates)) __trap();
-            const auto cmd = host_to_dev_command(
+            auto cmd = host_to_dev_command(
                 idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], ticket, cookie,
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
-            if (last) {
+            if (suffix) {
+                auto& rec = early_state[layer & 1];
+                if (!valid_host_to_dev_prefix(cmd, rec.prefix)) __trap();
+                skip_host_to_dev_prefix(cmd, rec.prefix);
+                rec.suffix_ticket = ticket;
+                rec.suffix_cookie = cookie;
+            } else if (last) {
                 // Row zero contains whole slabs. Row one ends after W1b.
                 const uint64_t prefix = rate_bytes[num_rates + rate];
                 const uint32_t second = batch.ticket(shared_misses);
@@ -522,10 +548,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             wait_cookies[u] = cookie;
             const uint8_t commands = last ? 2 : 1;
             if (wait_n_cmds) wait_n_cmds[u] = commands;
-            vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
-            vram_slot_comp[s] = ram_slot_comp[r] = ticket;
-            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
-            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
+            if (!suffix) {
+                vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
+                vram_slot_comp[s] = ram_slot_comp[r] = ticket;
+                if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
+                if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
+            }
         }
         __syncthreads();
         // One producer owns every mapped store, flush and doorbell.
@@ -549,7 +577,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         if (shared_defer) return;
         __syncthreads();
         if (tid < shared_misses) {
-            const bool claimed = tid == batch.claim;
+            const bool claimed = tid == batch.claim || suffix;
             const int64_t expected = claimed ? early::staging(dir_meta, layer) : s;
             finish_shared_copy(hdr, comp, comp_slots, is_dev, dir_meta,
                 idx, e, u, gather_src_slots[u], expected, vram_slot, ram_slot,
@@ -1667,6 +1695,8 @@ __global__ void early_publish_kernel(
         }
         early::check_claim(rec, meta, layer, experts);
         if (!slot_group_done(comp, hdr->completion_slots, rec.ticket, 1, rec.cookie, is_dev)) __trap();
+        if (rec.needs_suffix() && !slot_group_done(
+                comp, hdr->completion_slots, rec.suffix_ticket, 1, rec.suffix_cookie, is_dev)) __trap();
         const int s = rec.reserved;
         if (s >= 0) {
             if (pins[s] != uint64_t(meta[7]) || directory.owners[s] != -1 || directory.tickets[s] >= 0) __trap();

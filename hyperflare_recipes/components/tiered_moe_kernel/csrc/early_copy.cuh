@@ -12,10 +12,25 @@ namespace tiered_moe::early {
 // and publishes a resident copy, if replacement gave it a destination.
 enum Phase : int64_t { empty, submitted, consumed };
 
+constexpr int64_t prefix_limit = 10LL << 20;
+static_assert(prefix_limit % MIN_ALIGNMENT == 0);
+
+__device__ __forceinline__ int64_t prefix_bytes(int64_t bytes) {
+    return min(bytes, prefix_limit);
+}
+
 struct Record {
     int64_t phase, step, cookie, index, slot, host, ticket, reserved, bytes;
     int64_t reservation, source, destination;
-    int64_t unused[4];
+    // The slot directory tracks the background ticket until release. A
+    // partial hit also needs an independent, demand-priority completion.
+    int64_t prefix, host_offset, suffix_ticket, suffix_cookie;
+
+    __device__ __forceinline__ bool needs_suffix() const { return prefix < bytes; }
+
+    __device__ __forceinline__ bool valid_suffix_ticket(uint32_t count) const {
+        return suffix_ticket >= 0 && suffix_ticket < count / 2 && suffix_cookie > cookie;
+    }
 };
 static_assert(sizeof(Record) == 16 * sizeof(int64_t));
 
@@ -67,6 +82,7 @@ struct Directory {
         const int64_t s = rec.slot, h = rec.host, i = rec.index;
         if (i < 0 || i >= meta[4] || ((i / experts) & 1) != parity ||
             s != staging(meta, parity) || h < 0 || h >= meta[4] ||
+            rec.bytes <= 0 || rec.prefix != prefix_bytes(rec.bytes) ||
             rec.step <= 0 || rec.step > meta[7] || rec.cookie <= 0 || rec.cookie > meta[9] ||
             rec.ticket < count / 2 || rec.ticket >= count || !expected ||
             expected[rec.ticket] < uint64_t(rec.cookie) || expected[rec.ticket] > uint64_t(meta[9]) ||
@@ -75,6 +91,10 @@ struct Directory {
             !expert_pool::matches(s, staging(meta, parity), meta[3], h, meta[4], hosts[i],
                                   rec.ticket, count, rec.cookie, tickets[s], cookies[s],
                                   host_tickets[h], host_cookies[h])) __trap();
+        if (rec.phase == consumed && rec.needs_suffix()) {
+            if (!rec.valid_suffix_ticket(count) || rec.suffix_cookie > meta[9] ||
+                expected[rec.suffix_ticket] != uint64_t(rec.suffix_cookie)) __trap();
+        } else if (rec.suffix_ticket != -1 || rec.suffix_cookie) __trap();
     }
 
     __device__ __forceinline__ void release(Record& rec) const {
@@ -85,12 +105,12 @@ struct Directory {
         rec = {};
     }
 
-    // A miss on an earlier layer can still be in flight. Neither the
-    // predictor nor ordinary retirement waits for it before the final join.
+    // A wrong prediction owns only its prefix. Leave a busy parity slot
+    // untouched until its completion arrives or the final layer drains it.
     __device__ __forceinline__ bool discard(
         Record& rec, ControlHeader* hdr, uint64_t* comp, bool is_dev, bool drain
     ) const {
-        if (rec.phase != submitted || rec.reserved != -1 || rec.reservation) __trap();
+        if (rec.phase != submitted || rec.reserved != -1 || rec.reservation || rec.suffix_cookie) __trap();
         const uint64_t value = ld_comp_u64(comp + rec.ticket, is_dev);
         if (comp_is_error(value)) __trap();
         if (value < uint64_t(rec.cookie)) {

@@ -1036,8 +1036,14 @@ __device__ __forceinline__ TransferCommand host_to_dev_command(
 }
 
 __device__ __forceinline__ bool valid_host_to_dev_prefix(const TransferCommand& cmd, uint64_t prefix) {
-    return prefix < cmd.nbytes &&
+    return prefix > 0 && prefix < cmd.nbytes &&
            ((cmd.host_offset | cmd.device_offset | prefix | cmd.nbytes) & (MIN_ALIGNMENT - 1)) == 0;
+}
+
+__device__ __forceinline__ void skip_host_to_dev_prefix(TransferCommand& cmd, uint64_t prefix) {
+    cmd.host_offset += prefix;
+    cmd.device_offset += prefix;
+    cmd.nbytes -= prefix;
 }
 
 // The producer reserves both ring entries and tickets before staging a split.
@@ -1047,18 +1053,17 @@ __device__ __forceinline__ bool stage_host_to_dev(
     TransferCommand cmd, uint32_t comp_slots, uint64_t prefix, bool blocking
 ) {
     if (prefix) {
-        const uint64_t total = cmd.nbytes;
-        cmd.nbytes = prefix;
-        if (!stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking)) return false;
+        auto first = cmd;
+        first.nbytes = prefix;
+        if (!stage_cmd(hdr, ring_cap, tail, cached_head, first, blocking)) return false;
         cmd.completion_slot = comp_group_slot(comp_slots, cmd.completion_slot, 1);
-        cmd.host_offset += prefix;
-        cmd.device_offset += prefix;
-        cmd.nbytes = total - prefix;
+        skip_host_to_dev_prefix(cmd, prefix);
     }
     return stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
 }
 
-// Stage one host extent and propagate its unpack requirement to the device slot.
+// A bounded prediction owns just one command. Only demand can request the
+// remaining range and assign it a ticket in the demand partition.
 __device__ __forceinline__ bool submit_expert_host_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -1086,7 +1091,7 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
     const int64_t* ram_slot_byte_off = nullptr,
     const int32_t* expert_rate_all = nullptr,
     const int64_t* rate_bytes = nullptr,
-    uint64_t prefix_bytes = 0
+    uint64_t byte_limit = UINT64_MAX
 ) {
     if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
         return false;
@@ -1094,22 +1099,22 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
     auto cmd = host_to_dev_command(
         expert_idx, src_rslot, dst_vram, slab_bytes, priority, epoch, 0, 0,
         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
-    const uint8_t commands = prefix_bytes ? 2 : 1;
-    if ((prefix_bytes && !valid_host_to_dev_prefix(cmd, prefix_bytes)) ||
-        !ring_ensure_space(hdr, ring_cap, tail, cached_head, commands, blocking)) {
-        return false;
+    if (byte_limit < cmd.nbytes) {
+        if (!valid_host_to_dev_prefix(cmd, byte_limit)) return false;
+        cmd.nbytes = byte_limit;
     }
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, blocking)) return false;
     uint32_t cslot = 0;
     uint64_t cookie = 0;
     if (!acquire_cookie_group(
             hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
-            commands, priority, blocking, cslot, cookie)) {
+            1, priority, blocking, cslot, cookie)) {
         return false;
     }
 
     cmd.completion_slot = cslot;
     cmd.signal_value = cookie;
-    if (!stage_host_to_dev(hdr, ring_cap, tail, cached_head, cmd, comp_slots, prefix_bytes, blocking)) return false;
+    if (!stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking)) return false;
 
     if (vram_slot_needs_unpack != nullptr) {
         if (canonical_needs_unpack(cfg)) {
@@ -1122,7 +1127,7 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
 
     out_cslot_base = cslot;
     out_cookie = cookie;
-    out_n_cmds = commands;
+    out_n_cmds = 1;
     return true;
 }
 

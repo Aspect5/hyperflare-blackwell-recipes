@@ -28,9 +28,9 @@ BIND_MISS_W1 = 2
 BIND_MISS_W2 = 3
 
 
-def skip_few_row_lookahead(num_tokens: int, *, is_varrate: bool) -> bool:
-    """Use demand alone for small P8 and BVT33 graphs, including any padding rows."""
-    return is_varrate and num_tokens <= FEW_ROW_MAX_TOKENS
+def skip_few_row_lookahead(num_tokens: int, *, is_varrate: bool, shared_prefix: bool = False) -> bool:
+    """Small P8 and BVT33 graphs allow only the following layer's shared-slot prefix."""
+    return is_varrate and num_tokens <= FEW_ROW_MAX_TOKENS and not shared_prefix
 
 
 def register_bvt33_runtime(runtime: Any) -> int:
@@ -521,7 +521,10 @@ def _op_fork_direct_prefetch(
         early["same_layer"] = True
     del pred_tok, order_dep
     # A direct forecast can also start before routing, outside the layer's lookahead branch.
-    if skip_few_row_lookahead(source.shape[0], is_varrate=vram_slot_byte_off is not None):
+    if skip_few_row_lookahead(
+        source.shape[0], is_varrate=vram_slot_byte_off is not None,
+        shared_prefix=early_state is not None and one_expert_top_k > 0 and not forecast_top_k,
+    ):
         return
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)

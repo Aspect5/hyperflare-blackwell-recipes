@@ -2717,9 +2717,9 @@ __global__ void issue_prefetch_kernel(
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const bool pooled = expert_pool::active(dir_meta, vram_last_use);
-    // The ordinary per-layer directory already has its own lookahead policy.
-    // Only shared slots can accept a second forecast for the same target.
-    if (same_layer && !pooled) return;
+    // Startup can fall back to per-layer slots. A prefix needs both
+    // dedicated staging slots and a full host mirror.
+    if (!pooled && (early_state || same_layer)) return;
     if (pooled) {
         if (!early_state || !one_expert) return;
         early::check_layout(dir_meta, target_layer, E);
@@ -2928,9 +2928,9 @@ __global__ void issue_prefetch_kernel(
                         : surv[(spec_width > 1) ? (t % min(spec_width, 8)) : 0];
                     float sc_m = logits_in[t * E + e] - s_thresh[t];
                     float p_te = 1.0f / (1.0f + __expf(-(cal_alpha * sc_m + cal_beta)));
-                    // Suppress low-probability per-token noise before multi-token unioning so
-                    // speculative widths W=2..8 never amplify background noise across thresholds.
-                    if (p_te < 0.12f) p_te = 0.0f;
+                    // A shared-slot prediction pools every live row, including
+                    // small probabilities that can change the winning expert.
+                    if (!pooled && p_te < 0.12f) p_te = 0.0f;
                     u_prod *= (1.0f - sw * p_te);
                 }
                 s_union[e] = 1.0f - u_prod;
@@ -2980,7 +2980,7 @@ __global__ void issue_prefetch_kernel(
                 for (int e = tid; e < E; e += 256) {
                     float sc_m = row[e] - thresh;
                     float p_te = 1.0f / (1.0f + expf(-(cal_alpha * sc_m + cal_beta)));
-                    if (p_te < 0.12f) p_te = 0.0f;
+                    if (!pooled && p_te < 0.12f) p_te = 0.0f;
                     s_union[e] *= (1.0f - sw * p_te);
                 }
                 __syncthreads();
@@ -2998,7 +2998,7 @@ __global__ void issue_prefetch_kernel(
         //   * NVMe->RAM warm (partial RAM): 0.58 when RAM >= 60% else 0.78; 2-tier: 0.78.
         // - Small slabs (< 8 MiB, E < 512): aggressive prefetching (0.22 / 0.30 / 0.38 / 0.55 far).
         if (one_expert) {
-            min_prob = 0.85f;
+            min_prob = pooled ? 0.0f : 0.85f;
         } else if (E >= 512 && !large_slab) {
             if (do_nvme_to_ram) {
                 const float base_p = exclusive_ram ? ((n_tok == 1) ? 0.78f : 0.56f) : 0.30f;
@@ -3134,6 +3134,13 @@ __global__ void issue_prefetch_kernel(
                     comp, comp_slots_u32, ram_slot_comp[rs], read_n_cmds(ram_slot_n_cmds, rs),
                     ram_slot_cookie[rs], is_dev))) {
                 s_union[e] = -1.0f;
+            } else if (pooled) {
+                // Rank by expected bytes saved. Apply the probability gate
+                // only to the winner, even if a smaller expert is more likely.
+                const int rate = expert_rate_all[idx];
+                if (rate < 0 || rate >= num_rates || rate_bytes[rate] <= 0) __trap();
+                s_tmp[e] = s_union[e];
+                s_union[e] *= float(early::prefix_bytes(rate_bytes[rate]));
             }
             continue;
         }
@@ -3219,7 +3226,7 @@ __global__ void issue_prefetch_kernel(
             }
             if (gi >= 0) {
                 s_top_ids[s_top_cnt] = gi;
-                s_top_prob[s_top_cnt] = gv;
+                s_top_prob[s_top_cnt] = pooled ? s_tmp[gi] : gv;
                 s_top_cnt += 1;
                 s_union[gi] = -1.0f;
                 s_pick_done = 0;
@@ -3235,7 +3242,7 @@ __global__ void issue_prefetch_kernel(
     if (top_cnt <= 0) return;
 
     if (pooled) {
-        if (tid != 0) return;
+        if (tid != 0 || !(s_top_prob[0] > 0.5f)) return;
         const int parity = target_layer & 1;
         auto& rec = early_state[parity];
         if (rec.phase != early::empty) {
@@ -3252,6 +3259,7 @@ __global__ void issue_prefetch_kernel(
         if (vram_owner[s] != -1 || vram_slot_comp[s] >= 0 || ram_slot_comp[h] >= 0 ||
             rate < 0 || rate >= num_rates) __trap();
         const int64_t bytes = rate_bytes[rate], src = vram_slot_byte_off[s];
+        const int64_t prefix = early::prefix_bytes(bytes);
         if (!early::fits(src, bytes, hdr->device_pool_bytes) ||
             !early::fits(ram_slot_byte_off[h], bytes, hdr->host_pool_bytes) ||
             bytes > vram_slot_byte_off[dir_meta[3] - 1] - vram_slot_byte_off[dir_meta[3] - 2]) __trap();
@@ -3264,12 +3272,13 @@ __global__ void issue_prefetch_kernel(
                 hdr, s_ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                 tail, head, dir_meta, atom_cfg, idx, h, s, dir_meta[2], PRIO_PREFETCH,
                 dir_meta[10], false, ram_slot_format, nullptr, ticket, cookie, commands,
-                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) return;
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, prefix)) return;
         vram_slot_comp[s] = ram_slot_comp[h] = ticket;
         vram_slot_cookie[s] = ram_slot_cookie[h] = cookie;
         if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
         if (ram_slot_n_cmds) ram_slot_n_cmds[h] = commands;
-        rec = {early::submitted, dir_meta[7], int64_t(cookie), idx, s, h, ticket, -1, bytes, 0, src, 0, {}};
+        rec = {early::submitted, dir_meta[7], int64_t(cookie), idx, s, h, ticket, -1, bytes,
+               0, src, 0, prefix, ram_slot_byte_off[h], -1, 0};
         commit_ring_tail(hdr, s_ring_cap, tail);
         return;
     }
@@ -3295,7 +3304,6 @@ __global__ void issue_prefetch_kernel(
     const bool var_rate_ex = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
                               && vram_slot_byte_off != nullptr && ram_slot_byte_off != nullptr);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
-    const float direct_nv_thr = (use_calibrated != 0) ? 0.72f : 2.10f;
 
     if (use_bypass_prefetch) {
         // Exclusive 2-level bypass + direct persistent-VRAM promotion via clean-ring DEV_TO_HOST
