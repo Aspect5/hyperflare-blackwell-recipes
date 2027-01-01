@@ -4166,7 +4166,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     )
     lay.bind_p8_runtime(p8_rt, {})
 
-    def _build(predictor_mode: str, tokens: int) -> PreparedTieredRoutedExperts:
+    def _build(predictor_mode: str, tokens: int, **config) -> PreparedTieredRoutedExperts:
         cfg = TieredMoeConfig(
             num_layers=1,
             num_experts=E,
@@ -4179,6 +4179,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
             s_active_decode=128,
             s_active_prefill=128,
             max_decode_tokens=8,
+            **config,
         )
         rt = SimpleNamespace(
             stream_handle=0,
@@ -4209,6 +4210,12 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
     assert _build("learned", 8).is_tiled_prefill is False
     assert _build("learned", 9).is_tiled_prefill is True
+
+    # With shared slots, wider decode steps compute resident experts while the misses are copied.
+    for mode in ("none", "learned"):
+        assert _build(mode, 8, share_expert_slots=True).is_tiled_prefill is False
+        assert _build(mode, 9, share_expert_slots=True).is_tiled_prefill is True
+        assert _build(mode, 21, share_expert_slots=True).is_tiled_prefill is True
 
 
 def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
