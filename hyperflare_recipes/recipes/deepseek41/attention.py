@@ -3006,6 +3006,31 @@ def _dcp_follower_mla_kv_view(kv_gather, rows: int, *, slot: int, device):
     )
 
 
+# Largest row count one GPU attends at once in a prompt step. The BF16 query alone takes
+# 64 KiB per row, so an untiled 16K step would reserve 1 GiB for it in every layer.
+PREFILL_ATTENTION_TILE_ROWS = 8192
+
+
+def _prefill_attention_tile_rows(*, mode, world, tokens, pipelined_mode, tileable):
+    """Rows per q_b, MLA, and output launch; equals ``tokens`` when the step is not tiled."""
+    tile = PREFILL_ATTENTION_TILE_ROWS
+    if mode != "prefill" or world != 1 or pipelined_mode is not None or not tileable:
+        return tokens
+    return tile if tokens > tile and tokens % tile == 0 else tokens
+
+
+def _dense_rows_slice(bases, rows):
+    """View 128-aligned rows of ``(values, scale_rows, scale_mma)`` dense MXFP8 bases."""
+    if rows.start % 128 or rows.stop % 128:
+        raise ValueError("dense MXFP8 row slices must align to 128-row scale tiles")
+    values, scale_rows, scale_mma = bases
+    return (
+        values[rows],
+        None if scale_rows is None else scale_rows[:, rows],
+        scale_mma[:, rows.start // 128 : rows.stop // 128],
+    )
+
+
 class PreparedAttention:
     q_b_fused_rope = False
     q_b_dense_rope = False
@@ -3059,6 +3084,7 @@ class PreparedAttention:
     dcp_consumer_kv_view = None
     dcp_iq_gather = None
     _dcp_rank_offsets = ()
+    attention_tiles = 1
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -3202,6 +3228,15 @@ class PreparedAttention:
             prefix_tokens = self.half_tokens if pipelined_mode == "full" else tokens
             mla_tokens = self.half_tokens if pipelined_mode in ("full", "mla_wo") else tokens
             window_tokens = prefix_tokens
+        query_tokens = prefix_tokens
+        if not self.row_shard_attention:
+            tile_rows = _prefill_attention_tile_rows(
+                mode=mode, world=world, tokens=tokens, pipelined_mode=pipelined_mode,
+                tileable=not (sharded or self.dcp_enabled or self.external_tail or index_side_prefill),
+            )
+            if tile_rows < tokens:
+                query_tokens = mla_tokens = tile_rows
+                self.attention_tiles = tokens // tile_rows
         max_superpages = int(metadata.page_table.shape[1]) if self.dcp_enabled else 0
         self.dcp_prefill_recon = bool(
             self.dcp_enabled
@@ -3396,7 +3431,7 @@ class PreparedAttention:
             q_b_weight = weights["q_b"]
             output_weight = weights["output"]
             sink_weight = weights["sink"]
-            query_buf = scratch.query[:prefix_tokens]
+            query_buf = scratch.query[:query_tokens]
             attended_buf = scratch.attended[:mla_tokens]
         mla_mode = "decode" if mode in ("decode", "verify", "draft") else "extend"
         has_valid_output_weight = not (
@@ -3532,7 +3567,7 @@ class PreparedAttention:
 
         for key, w, values, out in (
             ("qkv_a", weights["qkv_a"], source[:prefix_tokens], scratch.projected[:prefix_tokens]),
-            ("q_b", q_b_weight, scratch.query_low[:prefix_tokens], query_buf.view(prefix_tokens, -1)),
+            ("q_b", q_b_weight, scratch.query_low[:query_tokens], query_buf.view(query_tokens, -1)),
         ):
             if isinstance(w, torch.Tensor):
                 self.projections[key] = UnquantizedProjection(values, w, out, session=session, name=f"{name}.{key}")
@@ -3551,7 +3586,8 @@ class PreparedAttention:
                 ),
                 encoded=(
                     qkv_encoded if qkv_preencoded else
-                    (self.norm_quant.encoded if key == "q_b" and use_quantized_seam and self.norm_quant is not None else None)
+                    (self._query_encoded(query_tokens)
+                     if key == "q_b" and use_quantized_seam and self.norm_quant is not None else None)
                 ),
                 rhs_prefetch_ready=use_quantized_seam,
                 allow_bf16_atomic_reduction=not packed_mxfp8,
@@ -4128,7 +4164,7 @@ class PreparedAttention:
             and not overlap_indexer and not sharded and index_side_row_shard_ok
             else None
         )
-        self.query_shape = (prefix_tokens, query_buf.shape[1], query_buf.shape[2])
+        self.query_shape = (query_tokens, query_buf.shape[1], query_buf.shape[2])
         self.q_b_fused_rope = False
         self.q_b_dense_rope = False
         self.index_query_fused_rope = False
@@ -4282,6 +4318,12 @@ class PreparedAttention:
             self.index_query_dense_rope = register_dense_gemm_rope(
                 self.index_query.plan, head_dim=128, rope_dim=64, rope_split=True,
             )
+
+    def _query_encoded(self, rows):
+        """The normalized query's MXFP8 rows that one q_b launch reads."""
+        if self.attention_tiles == 1:
+            return self.norm_quant.encoded
+        return mxfp8.dense_rows_from_bases(*_dense_rows_slice(self.norm_quant.encoded_bases, slice(0, rows)))
 
     def _project_q_b_with_rope(self, query_low, layer_angles, *, encoded_bases=None, weight=None):
         q_b = self.projections["q_b"]
@@ -5734,20 +5776,58 @@ class PreparedAttention:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
         return (query, window_cache, records, (selected, candidates, candidate_counts), geometry, layer_angles)
 
+    def _run_tiles(self, query_low, encoded_bases, metadata, *, indices, window_cache, selection,
+                   layer_angles, pad_rows=None):
+        """Project and attend one row tile at a time, so only one tile's query is alive.
+
+        Every key the chunk can read is written before the first tile, as in the untiled order.
+        """
+        tokens, rows = query_low.shape[0], self.query_shape[0]
+        geometry = indices.compressed(self.ratio) if self.ratio else None
+        output = None
+        for first in range(0, tokens, rows):
+            sl = slice(first, first + rows)
+            query = self._project_q_b_with_rope(
+                query_low[sl], layer_angles[sl],
+                encoded_bases=None if encoded_bases is None else _dense_rows_slice(encoded_bases, sl),
+            )
+            tile = self._run_mla_wo_rows(
+                query, sl, metadata, indices=indices, window_cache=window_cache, selection=selection,
+                geometry=geometry, layer_angles=layer_angles,
+            )
+            del query
+            if output is None:
+                output = tile.new_empty((max(tokens, pad_rows or 0), *tile.shape[1:]))
+            output[sl].copy_(tile)
+            del tile
+        return output
+
     def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None, extra_deps=(),
                         dcp_recon_kv=None):
         """Run one half-chunk [h, ...] of MLA + Wo using state produced by ``run_prefix``."""
         query, window_cache, _, selection, geometry, layer_angles = prefix_state
-        selected, sel_cands, sel_counts = selection
         h = self.half_tokens
         sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
+        if self.dcp_prefill_recon and dcp_recon_kv is None:
+            raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
+        return PreparedAttention._run_mla_wo_rows(
+            self, query[sl], sl, metadata, indices=indices, window_cache=window_cache, selection=selection,
+            geometry=geometry, layer_angles=layer_angles, pad_rows=pad_rows, extra_deps=extra_deps,
+            dcp_recon_kv=dcp_recon_kv,
+        )
+
+    def _run_mla_wo_rows(self, query, sl, metadata, *, indices, window_cache, selection, geometry,
+                         layer_angles, pad_rows=None, extra_deps=(), dcp_recon_kv=None):
+        """Run MLA + Wo on the chunk rows ``sl``, whose projected query is ``query``."""
+        selected, sel_cands, sel_counts = selection
+        h = sl.stop - sl.start
         already_mapped = bool(
             getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
         )
         if self.dcp_enabled and self.dcp_tiled_mla:
             tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
             attended = self._dcp_run_tiled_mla(
-                query[sl],
+                query,
                 indices.window_indices[sl],
                 indices.window_lengths[sl],
                 global_selected=selected[sl],
@@ -5762,12 +5842,10 @@ class PreparedAttention:
                 attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl],
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
             )
-        if self.dcp_prefill_recon and dcp_recon_kv is None:
-            raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
         dcp_kv = (dcp_recon_kv if self.dcp_prefill_recon else self.dcp_consumer_kv_view) if self.dcp_enabled else None
         if getattr(self, "fused_mxfp8_wo", False):
             _, output = self._attend_and_project(
-                query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+                query, indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
@@ -5781,7 +5859,7 @@ class PreparedAttention:
         if getattr(self, "mla_fuses_mxfp8_wo", False):
             wo_scratch = self.output_projection.allocate_scratch(query.device)
             self.attention(
-                query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+                query, indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
                 indexed_indices=selected[sl] if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
@@ -5795,7 +5873,7 @@ class PreparedAttention:
             )
             return self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         attended = self.attention(
-            query[sl], indices.window_indices[sl], indices.window_lengths[sl],
+            query, indices.window_indices[sl], indices.window_lengths[sl],
             indexed=dcp_kv,
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
@@ -6010,7 +6088,9 @@ class PreparedAttention:
                 after_q_b(query)
                 after_q_b = None
         else:
-            if self.concurrent_query is None:
+            if getattr(self, "attention_tiles", 1) > 1:
+                query = None  # each tile projects its own rows once the whole chunk's keys are written
+            elif self.concurrent_query is None:
                 query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
                 if after_q_b is not None:
                     after_q_b(query)
@@ -6300,7 +6380,7 @@ class PreparedAttention:
         if self.concurrent_query is not None and not joined_query:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
         if after_q_b is not None:
-            after_q_b(query)
+            after_q_b(query_low if query is None else query)
             after_q_b = None
         if defer_window_write:
             self.window_writer(
@@ -6319,7 +6399,13 @@ class PreparedAttention:
             else {}
         )
         wo_pf = getattr(self, "wo_l2_prefetch", None)
-        if self.dfly_indexed:
+        if getattr(self, "attention_tiles", 1) > 1:
+            attended = None
+            output = self._run_tiles(
+                query_low, encoded_bases, m, indices=indices, window_cache=window_cache,
+                selection=(selected, candidates, candidate_counts), layer_angles=layer_angles, pad_rows=pad_rows,
+            )
+        elif self.dfly_indexed:
             wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             attended = self.attention(
                 query, window_indices, window_lengths,
