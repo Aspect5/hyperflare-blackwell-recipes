@@ -3514,7 +3514,6 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         )
         experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
         experts.runtime = rt
-        experts._is_trellis_p8 = True
         experts._has_size_classes = True
         experts._atoms_per_expert = 2
         experts._atom_bytes = 64

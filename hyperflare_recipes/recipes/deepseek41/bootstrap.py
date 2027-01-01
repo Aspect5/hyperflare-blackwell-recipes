@@ -3572,13 +3572,14 @@ def _prepare_rank_impl(
                 prefill_chunk_size=config.prefill_chunk_size,
                 error_cls=ValueError,
             )
+        if getattr(tmx_source, "is_bvt33", False) and not offload_params.enabled and offload_params.uses_shared_extents:
+            raise ValueError("resident PAIR8K cannot share TrellisMX extents; use --enable-offload --offload-only")
         model_tag = trellismx_predictor_model_tag(tmx_source)
         if tmx_source is not None and offload_params.enabled:
-            offload_params = replace(
-                offload_params,
-                default_predictor_model=model_tag,
-                default_multi_gpu_predictor="none",
-            )
+            from .trellismx import offload_source, sidecar_offload_parameters
+
+            tmx_source = offload_source(tmx_source)
+            offload_params = sidecar_offload_parameters(tmx_source, offload_params)
         base_offload_params = offload_params
         export_opts = core_snapshot._OPTIONS.get()
         if config.tuning_replica is None or config.tuning_replica.index == 0:

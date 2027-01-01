@@ -25,10 +25,12 @@ from hyperflare_recipes.components.tiered_moe.ops import (
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
+    Bvt33SlabLayout,
     DEFAULT_PREDICTOR_MODELS,
     DEFAULT_PREDICTOR_REPOSITORY,
     EMBED_RESHAPER_KEYS,
     ExpertSlabLayout,
+    OffloadedBvt33Layer,
     OffloadedLayerScales,
     OffloadedTrellisLayer,
     SHADOW_ATTN_DIM,
@@ -40,6 +42,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     TieredExpertExtentPacker,
     TieredMoeConfig,
     TrellisSlabLayout,
+    bvt33_host_pool_bytes,
     default_predictor_revision,
     quantize_rowwise_int8_packed,
     resolve_predictor_weights,
@@ -422,9 +425,13 @@ class TieredMoeRuntime:
             expected = config.num_layers * config.num_experts
             if len(class_ids) != expected or any(not 0 <= c < self.num_classes for c in class_ids):
                 raise ValueError(f"expected {expected} tiered expert class IDs in [0, {self.num_classes})")
-        self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
-            tuple(packer.trellis_layers) if self.is_trellis_p8 else tuple(packer.layer_scales)
-        )
+        self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer, ...]
+        if isinstance(self.layout, Bvt33SlabLayout):
+            self.layer_scales = tuple(packer.bvt33_layers)
+        elif self.is_trellis_p8:
+            self.layer_scales = tuple(packer.trellis_layers)
+        else:
+            self.layer_scales = tuple(packer.layer_scales)
         for scales in self.layer_scales:
             scales.bind_runtime(self)
         self.router_weights = tuple(w.contiguous() for w in router_weights)
@@ -731,7 +738,10 @@ class TieredMoeRuntime:
         self.stg_csf_active_ids: torch.Tensor | None = None
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
-        if self.is_trellis_p8:
+        self.bvt33_layer_experts: tuple[tuple[fused_moe.PreparedExperts, ...], ...] = ()
+        if isinstance(self.layout, Bvt33SlabLayout):
+            self.bvt33_layer_experts = tuple(lay.prepare_pool(self.device_pool) for lay in packer.bvt33_layers)
+        elif self.is_trellis_p8:
             try:
                 from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
                 from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
@@ -1033,8 +1043,9 @@ class TieredMoeRuntime:
             tensors.extend((self.vram_slot_byte_off, self.ram_slot_byte_off))
             if self.trellis_unpack_scratch is not None:
                 tensors.append(self.trellis_unpack_scratch)
-        if self.is_trellis_p8:
             for lay in self.layer_scales:
+                if isinstance(lay, OffloadedBvt33Layer):
+                    tensors.extend((lay.slot_words, lay.bound_offsets))
                 p8_rt = getattr(lay, "p8_runtime", None)
                 if p8_rt is not None:
                     tensors.extend((p8_rt.w13_expert_base_upload, p8_rt.w2_expert_base))
@@ -1064,7 +1075,9 @@ class TieredMoeRuntime:
     def async_transfer_channel(self) -> AsyncTransferChannel:
         """Build the Helios Execution.async_transfers manifest entry."""
         max_ram = self.config.max_host_pool_bytes
-        if max_ram == 0:
+        if isinstance(self.layout, Bvt33SlabLayout):
+            max_ram = bvt33_host_pool_bytes(self.layout.total_model_bytes, max_ram)
+        elif max_ram == 0:
             if self.has_size_classes:
                 assert isinstance(self.layout, SizeClassLayout)
                 max_ram = self.layout.total_model_bytes
@@ -1181,7 +1194,7 @@ class TieredMoeRuntime:
     @classmethod
     def from_weights(cls, weights: Any) -> TieredMoeRuntime | None:
         """Recover the bound runtime from any offloaded layer container held inside ``weights``."""
-        offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer)
+        offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer, OffloadedBvt33Layer)
         layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
         for layer in layer_containers:
             if isinstance(layer, offloaded_types) and layer.runtime is not None:
@@ -1426,6 +1439,7 @@ class TieredMoeRuntime:
             "_init_graph",
             "staged_experts_weights",
             "trellis_layer_experts",
+            "bvt33_layer_experts",
             "layer_scales",
             "layout",
         ):
@@ -1896,6 +1910,12 @@ class TieredMoeAttachment:
         )
         if not fields:
             return fields
+        pair_layout = getattr(self.packer, "bvt33_layout", None)
+        if pair_layout is not None:
+            fields["tiered_moe_format"] = pair_layout.format_id
+            fields["tiered_moe_store_sha256"] = pair_layout.store_sha256
+            fields["tiered_moe_class_bytes"] = ",".join(map(str, pair_layout.rate_bytes))
+            return fields
         layout = self.canonical_w4a8_layout
         if layout is not None:
             fields["tiered_moe_lcm_shards"] = str(int(layout.lcm_shards))
@@ -1986,7 +2006,7 @@ class TieredMoeAttachment:
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
         for child in _iter_layer_children(weights, include_mtp=include_mtp):
             experts = getattr(child, "experts", None)
-            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer, OffloadedBvt33Layer)):
                 router = getattr(child, "router", None)
                 if router is None:
                     router = getattr(child, "gate", None)

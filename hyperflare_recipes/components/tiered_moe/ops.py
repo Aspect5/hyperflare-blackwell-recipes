@@ -1082,6 +1082,19 @@ def _fake_embed_prefetch(
     pass
 
 
+def bind_part_offsets(
+    slot_words: torch.Tensor, part_offsets: torch.Tensor, bound_offsets: torch.Tensor,
+) -> None:
+    """Convert the first word index of each slot to a byte base for every PAIR8K part."""
+    if (
+        slot_words.dtype != torch.int64 or part_offsets.dtype != torch.int64
+        or bound_offsets.dtype != torch.int64 or part_offsets.ndim != 2
+        or part_offsets.shape != bound_offsets.shape or slot_words.shape != (2 * part_offsets.shape[1],)
+    ):
+        raise ValueError("expected int64 slot words [2E] and matching byte offsets [parts, E]")
+    torch.add(part_offsets, slot_words[::2], alpha=4, out=bound_offsets)
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_wait_and_bind_p8",
     mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep"),
@@ -1107,6 +1120,7 @@ def _op_wait_and_bind_p8(
     atoms_per_expert: int = 0,
     hidden_size: int = 0,
     enable_ram_writeback: int = 1,
+    part_offsets: torch.Tensor | None = None,
 ) -> None:
     del local_ids_dep, pred_order_dep
     _validate_size_classes(
@@ -1128,6 +1142,8 @@ def _op_wait_and_bind_p8(
         atoms_per_expert, hidden_size, enable_ram_writeback,
         comp_expected,
     )
+    if part_offsets is not None:
+        bind_part_offsets(layer_w13_base_upload, part_offsets, layer_w2_base)
 
 
 @_op_wait_and_bind_p8.register_fake
@@ -1136,7 +1152,7 @@ def _fake_wait_and_bind_p8(
     layer_w13_base_upload, layer_w2_base, local_ids_dep, pred_order_dep,
     layer, num_experts, cache_dir,
     device_pool=None, unpack_scratch=None, ram_slot_byte_off=None,
-    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1,
+    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1, part_offsets=None,
 ) -> None:
     pass
 
@@ -1178,6 +1194,7 @@ def _op_trellis_tiled_plan(
     cache_dir: str,
     wave_n_cmds: torch.Tensor | None = None,
     atoms_per_expert: int = 0,
+    part_offsets: torch.Tensor | None = None,
 ) -> None:
     _validate_size_classes(
         expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
@@ -1203,6 +1220,8 @@ def _op_trellis_tiled_plan(
         atoms_per_expert,
         comp_expected,
     )
+    if part_offsets is not None:
+        bind_part_offsets(layer_w13_base_upload, part_offsets, layer_w2_base)
 
 
 @_op_trellis_tiled_plan.register_fake
@@ -1213,7 +1232,7 @@ def _fake_trellis_tiled_plan(
     vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
     layer_w13_base_upload, layer_w2_base,
     layer, num_experts, wave_cap, cache_dir,
-    wave_n_cmds=None, atoms_per_expert=0,
+    wave_n_cmds=None, atoms_per_expert=0, part_offsets=None,
 ) -> None:
     pass
 
@@ -1265,6 +1284,7 @@ def _op_trellis_tiled_wave_prepare(
     atoms_per_expert: int = 0,
     hidden_size: int = 0,
     enable_ram_writeback: int = 1,
+    part_offsets: torch.Tensor | None = None,
 ) -> None:
     del order_dep
     _validate_size_classes(
@@ -1292,6 +1312,8 @@ def _op_trellis_tiled_wave_prepare(
         atoms_per_expert, hidden_size, enable_ram_writeback,
         comp_expected,
     )
+    if part_offsets is not None:
+        bind_part_offsets(layer_w13_base_upload, part_offsets, layer_w2_base)
 
 
 @_op_trellis_tiled_wave_prepare.register_fake
@@ -1303,7 +1325,7 @@ def _fake_trellis_tiled_wave_prepare(
     layer_w13_base_upload, layer_w2_base,
     layer, num_experts, wave_idx, wave_cap, cache_dir,
     wave_n_cmds=None, device_pool=None, unpack_scratch=None,
-    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1,
+    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1, part_offsets=None,
 ) -> None:
     pass
 

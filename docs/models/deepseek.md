@@ -149,6 +149,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+    BVT v3.3 PAIR8K sidecars (`trellismx_bvt33_pair8k_tp{W}/`, or the TP2 sidecar
+    on TP1) offload whole experts in up to eight slot sizes and require
+    `--offload-only`. TP1 keeps both TP2 halves with their own row scales and adds
+    their outputs. Loading checks every expert rate and shard SHA-256, using
+    `index.json` when present and hashing the shards otherwise. No predictor is
+    published for PAIR8K, so `auto` selects `none`. PAIR8K offload is implemented
+    and has not been qualified on a GPU.
+    BVT v4 HYB-E4M3 sidecars (`trellismx_bvt4_hyb_n32k64_tp2/`) offload the same
+    way. Every shard must carry its own pair table, and FlashInfer must provide
+    the `hyb_n32k64` kernels. HYB-E4M3 offload has not run on a GPU.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1

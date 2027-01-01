@@ -1266,11 +1266,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         model_tag = trellismx_predictor_model_tag(tmx_source)
         offload_params = plan.parameters.tiered_moe_offload
         if tmx_source is not None:
-            offload_params = replace(
-                offload_params,
-                default_predictor_model=model_tag,
-                default_multi_gpu_predictor="none",
-            )
+            from .trellismx import offload_source, sidecar_offload_parameters
+
+            tmx_source = offload_source(tmx_source)
+            offload_params = sidecar_offload_parameters(tmx_source, offload_params)
         resolved_offload = TieredMoeAttachment.resolve_parameters(
             offload_params,
             model_tag=model_tag,
