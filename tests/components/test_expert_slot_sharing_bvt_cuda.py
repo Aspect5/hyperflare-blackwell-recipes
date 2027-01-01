@@ -252,6 +252,56 @@ def test_same_layer_twice_hits_the_second_time(kernel_mod, parts):
         h.close()
 
 
+def test_shared_demand_preserves_sample_and_miss_order_across_warps(kernel_mod, parts, monkeypatch):
+    """Every resident starts tied. Hits stay pinned and misses exhaust both 64-slot samples."""
+    monkeypatch.setattr(base, "EXPERTS", 256)
+    monkeypatch.setattr(base, "ACTIVE", 256)
+    monkeypatch.setattr(base, "SLOTS", 72)
+    h = _BvtHarness(kernel_mod, True, parts)
+    try:
+        resident = h.check_directory()
+        pinned = {s for i, s in resident.items() if i < base.EXPERTS}
+        directory = h.state[14].tolist()
+        step = int(h.state[2][7]) + 1
+        bypass = int(h.state[2][5])
+        # Start at the last demand ticket. The batch must also cross
+        # the smaller command ring without advancing the background cursor.
+        capacity = h.expected.numel() // 2
+        background = int(h.state[2][11]) & ~0xffffffff
+        h.state[2][11] = background | (capacity - 1)
+        issued = int(h.state[2][9])
+        tickets = h.expected.tolist()
+        start = ((step * 2654435769) % 2**32) >> 1
+        candidates = []
+        for bounds in directory[1 : 1 + len(base.RATE_BYTES)]:
+            slots = directory[bounds >> 32 : bounds & 0xffffffff]
+            assert len(slots) >= 64
+            sample = (slots[(start + i * len(slots) // 64) % len(slots)] for i in range(64))
+            candidates.append(iter([s for s in sample if s not in pinned]))
+
+        expected, misses = [], 0
+        for e, rate in enumerate(h.rates[:base.EXPERTS].tolist()):
+            if e in resident:
+                expected.append(resident[e])
+            else:
+                expected.append(next(candidates[rate], bypass + misses))
+                tickets[(capacity - 1 + misses) % capacity] = issued + misses + 1
+                misses += 1
+        assert h.worker.ring_capacity < misses <= capacity
+        # Reverse route order to distinguish it from the wide batch's expert order.
+        h.direct(0, [list(range(i, i - 8, -1)) for i in range(base.EXPERTS - 1, 0, -8)])
+        h.worker.wait_idle()
+        assert h.active[1].tolist() == list(range(base.EXPERTS))
+        assert h.active[2].tolist() == expected
+        assert h.worker.device_copies == misses
+        assert h.expected.tolist() == tickets
+        assert int(h.state[2][9]) == issued + misses
+        assert int(h.state[2][11]) == background | (misses - 1)
+        h.check_directory()
+    finally:
+        h.close()
+
+
 def test_misses_without_a_free_slot_use_temporary_ones(kernel_mod, parts):
     """All layers share six slots of each size, and this step uses eight experts of one size."""
     h = _BvtHarness(kernel_mod, True, parts)

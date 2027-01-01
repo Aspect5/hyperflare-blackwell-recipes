@@ -29,6 +29,7 @@ from ignition.parameters import ParameterContext
 CSRC = Path(__file__).resolve().parents[2] / "hyperflare_recipes/components/tiered_moe_kernel/csrc"
 
 HARNESS = r"""
+#include <algorithm>
 #include <cstdio>
 #include <iostream>
 #include <string>
@@ -49,7 +50,35 @@ int main() {
             printf("%d %u\n", pool::epoch_start(a, b), pool::round_at(a, meta));
         }
         else if (op == "index") printf("%d\n", pool::index(int(a), uint32_t(b), int(c)));
-        else if (op == "pack") {
+        else if (op == "tickets") {
+            int misses;
+            std::cin >> misses;
+            pool::DemandBatch batch{uint64_t(a), uint32_t(b), int(c)};
+            for (int m = 0; m < misses; ++m) {
+                if (m != batch.claim) printf("%d %u\n", batch.rank(m), batch.ticket(m));
+            }
+            const int submitted = batch.rank(misses);
+            const auto cursors = submitted ? batch.advance(misses) : batch.cursors;
+            printf("%d %llu\n", submitted, static_cast<unsigned long long>(cursors));
+        } else if (op == "reserve") {
+            pool::CandidatePair pairs[32];
+            for (int j = 0; j < std::min(int(a), pool::sample_count); ++j) {
+                int32_t key;
+                std::cin >> key;
+                if (key == INT32_MAX) continue;
+                auto& pair = pairs[j % 32];
+                auto& sample = j < 32 ? pair.low : pair.high;
+                sample = {key, pool::index(int(a), uint32_t(c), j), j};
+            }
+            for (int i = 0; i < b; ++i) {
+                int32_t incoming, best = INT32_MAX;
+                std::cin >> incoming;
+                for (const auto& p : pairs) best = std::min(best, p.minimum());
+                int rank = pool::sample_count;
+                for (int lane = 0; lane < 32; ++lane) rank = std::min(rank, pairs[lane].rank(lane, best));
+                printf("%d\n", best < incoming ? pairs[rank % 32].take(rank).slot : -1);
+            }
+        } else if (op == "pack") {
             const int v = pool::pack(int(a), int(b), int(c));
             printf("%d\n", v % int(c) == a && pool::reserved(v, int(c)) == b && pool::reserved(int(a), int(c)) == -1);
         } else {
@@ -135,6 +164,51 @@ def test_candidates_are_distinct_slots_inside_the_size_class(rule, slots):
         assert all(0 <= slot < slots for slot in candidates)
         seen.update(candidates)
     assert slots <= 64 or len(seen) > 64
+
+
+@pytest.mark.parametrize("slots", [0, 1, 31, 32, 33, 63, 64, 65, 744])
+def test_reusing_a_sample_matches_serial_reservations(rule, slots):
+    """Skip pins, break ties by sample order and keep rejected candidates available."""
+    rng = random.Random(slots)
+    pinned = 2**31 - 1
+    for step in (1, 2**32 - 1):
+        keys = [rng.choice([pinned, -32, -32, 0, 7]) for _ in range(min(slots, 64))]
+        if slots > 32:
+            keys[31] = keys[32] = -(2**31)
+        requests = [-(2**31), 0, -32, 0, 7, 8] * 16 + [pinned] * 64
+        batch = ("reserve", slots, len(requests), step, *keys, *requests)
+        expected = []
+        start = ((step * 2654435769) % 2**32) >> 1
+        for score in requests:
+            if not keys or min(keys) >= score:
+                expected.append(-1)
+                continue
+            rank = keys.index(min(keys))
+            expected.append((start + rank * slots // len(keys)) % slots)
+            keys[rank] = pinned
+        assert rule(batch) == expected
+
+
+@pytest.mark.parametrize("capacity", [1, 7, 32, 255, 256, 2048])
+def test_demand_tickets_match_serial_submission_around_an_early_copy(rule, capacity):
+    """A predicted expert keeps its ticket across wraps of the demand cursor."""
+    background = 5 << 32
+    calls, expected = [], []
+    for misses in sorted({1, min(17, capacity), min(256, capacity)}):
+        for start in (0, capacity - 1, capacity + 1):
+            for claim in sorted({0, misses // 2, misses - 1, misses}):
+                calls.append(("tickets", background | start, capacity, claim, misses))
+                cursor = start
+                submitted = 0
+                for m in range(misses):
+                    if m != claim:
+                        if cursor >= capacity:
+                            cursor = 0
+                        expected.extend((submitted, cursor))
+                        cursor = (cursor + 1) % capacity
+                        submitted += 1
+                expected.extend((submitted, background | cursor))
+    assert rule(*calls) == expected
 
 
 def test_reserved_slots_survive_packing_with_the_expert_id(rule):

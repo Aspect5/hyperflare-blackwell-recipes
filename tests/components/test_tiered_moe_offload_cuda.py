@@ -496,6 +496,60 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(
         control.close()
 
 
+@pytest.mark.parametrize("rows,start,end", [(8, -1, -1), (9, -1, -1), (8, 17, 68), (48, -1, -1)])
+@pytest.mark.parametrize("direct", [False, True])
+def test_demand_remap_replay_preserves_order_and_staging_limit(kernel_mod, rows, start, end, direct):
+    device = torch.device("cuda:0")
+    experts, capacity = 97, 35
+    control, pool, _, _, _, state, active = _alloc_harness(
+        device=device, L=1, E=experts, slab_bytes=4096, vram_slots=experts, s_active=capacity,
+    )
+    graph = torch.cuda.CUDAGraph()
+    try:
+        # A resident directory in reverse slot order isolates the route and gather maps.
+        meta = state[2]
+        meta[0], meta[1], meta[2], meta[3] = 1, experts, pool.size(1), experts
+        meta[5], meta[12], meta[17] = experts, 1, experts
+        state[3].copy_(torch.arange(experts - 1, -1, -1, dtype=torch.int32, device=device))
+        state[13].copy_(state[3])
+        routes = [(37 * i + 5) % experts for i in range(rows * 8)]
+        routes[:6] = [96, 31, 32, 31, -1, experts]
+        routes[32:36] = [31, 96, 32, 31]
+        ids = torch.tensor(routes, dtype=torch.int32, device=device).view(rows, 8)
+        weights = torch.arange(1, ids.numel() + 1, dtype=torch.float32, device=device).view_as(ids)
+        valid = torch.full((1,), rows, dtype=torch.int32, device=device)
+        out_ids, out_weights = torch.empty_like(ids), torch.empty_like(weights)
+
+        def demand():
+            kernel_mod.tiered_moe_demand_and_remap(
+                *state, ids, weights, valid, out_ids, out_weights, *active, 0, experts, capacity, start, end,
+                direct_p8_mode=int(direct),
+            )
+
+        demand()
+        with torch.cuda.graph(graph):
+            demand()
+        for n in (rows, 0, 5, -1, rows + 1):
+            valid.fill_(n)
+            graph.replay()
+            limit = min(rows, max(n, 0)) * 8
+            seen = dict.fromkeys(e for e in routes[:limit] if 0 <= e < experts and (start < 0 or start <= e < end))
+            order = (list(seen) if rows <= 8 and start < 0 else sorted(seen))[:capacity]
+            mapping = {e: e if direct else i for i, e in enumerate(order)}
+            assert active[0].item() == len(order)
+            assert active[1].tolist() == order + [-1] * (capacity - len(order))
+            assert active[2][:len(order)].tolist() == [experts - 1 - e for e in order]
+            assert out_ids.flatten().tolist() == [
+                mapping[e] if i < limit and e in mapping else (-1 if direct else 0) for i, e in enumerate(routes)
+            ]
+            assert out_weights.flatten().tolist() == [
+                i + 1 if i < limit and e in mapping else 0 for i, e in enumerate(routes)
+            ]
+    finally:
+        graph.reset()
+        control.close()
+
+
 def test_tiered_moe_cuda_full_resident_fast_path(kernel_mod):
     device = torch.device("cuda:0")
     mod = kernel_mod

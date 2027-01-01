@@ -97,6 +97,54 @@ POOL_INLINE int32_t pack(int expert, int slot, int stride) {
 
 POOL_INLINE int reserved(int value, int stride) { return value / stride - 1; }
 
+// Each miss needs one demand ticket except the expert claimed from
+// prediction. Its existing ticket belongs to the background partition.
+// The caller bounds misses by the size of the demand partition.
+struct DemandBatch {
+    uint64_t cursors;
+    uint32_t capacity;
+    int claim;  // Miss index, or the miss count when no prediction matched.
+
+    POOL_INLINE int rank(int miss) const { return miss - (miss > claim); }
+
+    POOL_INLINE uint32_t ticket(int miss) const {
+        const uint32_t start = uint32_t(cursors);
+        const uint32_t index = (start < capacity ? start : 0) + rank(miss);
+        return index < capacity ? index : index - capacity;
+    }
+
+    POOL_INLINE uint64_t advance(int misses) const {
+        return (cursors & 0xffffffff00000000ULL) | ticket(misses);
+    }
+};
+
+// Lane i holds samples i and i + 32. Ties go to the earlier sample
+// across the entire warp, even when the later one has a lower lane ID.
+struct Candidate {
+    int32_t key = INT32_MAX;
+    int slot = -1;
+    int owner = -1;
+};
+
+struct CandidatePair {
+    Candidate low, high;
+
+    POOL_INLINE int32_t minimum() const { return low.key < high.key ? low.key : high.key; }
+
+    POOL_INLINE int rank(int lane, int32_t best) const {
+        if (low.key == best) return lane;
+        if (high.key == best) return lane + 32;
+        return sample_count;
+    }
+
+    POOL_INLINE Candidate take(int rank) {
+        Candidate winner = rank < 32 ? low : high;
+        if (rank < 32) low.key = INT32_MAX;
+        else high.key = INT32_MAX;
+        return winner;
+    }
+};
+
 POOL_INLINE bool matches(int slot, int64_t expected, int64_t slots, int host, int64_t hosts,
                          int mapped, int ticket, uint32_t tickets, uint64_t cookie,
                          int device_ticket, uint64_t device_cookie,
@@ -159,51 +207,61 @@ __device__ __forceinline__ void begin_step(uint64_t step, const int64_t* meta, i
     __syncthreads();
 }
 
-// One warp considers two evenly spaced cohorts of candidates. All hits
-// are pinned before this warp starts. Reserve one miss at a time so that
-// a second miss cannot take the same slot even when it has a higher score.
+// All hits are pinned. Size classes have disjoint slots, so each warp
+// can reserve its classes independently. Within a class, visit misses
+// in list order and remove each winner from the step's fixed sample.
 __device__ __forceinline__ void reserve(
     int32_t* cold, int misses, int first, const int64_t* meta, uint64_t step,
     const uint64_t* directory, int32_t* owners, int32_t* slots,
     uint64_t* pin, const int32_t* tickets, const int32_t* scores,
     const int32_t* rates, const int64_t* sizes, const int64_t* offsets
 ) {
-    if (threadIdx.x >= 32) return;
-    const int lane = int(threadIdx.x);
+    static_assert(sample_count == 2 * 32);
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
     const uint32_t round = round_at(step, meta);
-    for (int m = 0; m < misses; ++m) {
-        const int e = cold[m], id = first + e;
-        const int rate = rates[id];
-        const auto bounds = directory[1 + rate];
-        const int count = span_size(bounds);
-        int best = relative(scores[id], round);
-        int winner = -1, order = sample_count;
-        for (int j = lane; j < sample_count && j < count; j += 32) {
-            const int offset = index(count, uint32_t(step), j);
-            const int s = int(directory[span_first(bounds) + offset]);
-            if (s < 0 || s >= meta[5]) __trap();
-            if (pin[s] == step) continue;
-            const int old = owners[s];
-            if (old < 0 || old >= meta[4] || slots[old] != s || tickets[s] >= 0 ||
-                rates[old] != rate || offsets[s + 1] - offsets[s] != sizes[rate]) __trap();
-            const int key = relative(scores[old], round);
-            if (key < best) { best = key; winner = s; order = j; }
-        }
-        for (int d = 16; d > 0; d >>= 1) {
-            const int score = __shfl_down_sync(0xffffffffu, best, d);
-            const int candidate = __shfl_down_sync(0xffffffffu, winner, d);
-            const int rank = __shfl_down_sync(0xffffffffu, order, d);
-            if (score < best || (score == best && rank < order)) {
-                best = score; winner = candidate; order = rank;
+    for (int base = 0; base < misses; base += 32) {
+        const int m = base + lane;
+        const int e = m < misses ? cold[m] : -1;
+        const int requested = m < misses ? rates[first + e] : -1;
+        const int32_t key = m < misses ? relative(scores[first + e], round) : unseen;
+        // Finish reading the plain IDs before any warp packs slot numbers
+        // into them. Pins from earlier groups exclude their winners.
+        __syncthreads();
+        for (int rate = warp; rate < MAX_RATES; rate += int(blockDim.x) / 32) {
+            unsigned group = __ballot_sync(0xffffffffu, requested == rate);
+            if (!group) continue;
+            const auto bounds = directory[1 + rate];
+            const int count = span_size(bounds);
+            auto sample = [&](int j) -> Candidate {
+                if (j >= count) return {};
+                const int offset = index(count, uint32_t(step), j);
+                const int s = int(directory[span_first(bounds) + offset]);
+                if (s < 0 || s >= meta[5]) __trap();
+                if (pin[s] == step) return {};
+                const int owner = owners[s];
+                if (owner < 0 || owner >= meta[4] || slots[owner] != s || tickets[s] >= 0 ||
+                    rates[owner] != rate || offsets[s + 1] - offsets[s] != sizes[rate]) __trap();
+                return {relative(scores[owner], round), s, owner};
+            };
+            CandidatePair candidates{sample(lane), sample(lane + 32)};
+            while (group) {
+                const int src = __ffs(group) - 1;
+                group &= group - 1;
+                const int32_t incoming = __shfl_sync(0xffffffffu, key, src);
+                const int32_t best = __reduce_min_sync(0xffffffffu, candidates.minimum());
+                if (best >= incoming) continue;
+                const int rank = __reduce_min_sync(0xffffffffu, candidates.rank(lane, best));
+                const int expert = __shfl_sync(0xffffffffu, e, src);
+                if (lane == (rank & 31)) {
+                    const auto winner = candidates.take(rank);
+                    pin[winner.slot] = step;
+                    slots[winner.owner] = -1;
+                    owners[winner.slot] = -1;
+                    cold[base + src] = pack(expert, winner.slot, SMEM_CAP);
+                }
             }
         }
-        if (lane == 0 && winner >= 0) {
-            pin[winner] = step;
-            slots[owners[winner]] = -1;
-            owners[winner] = -1;
-            cold[m] = pack(e, winner, SMEM_CAP);
-        }
-        __syncwarp();
     }
 }
 #endif

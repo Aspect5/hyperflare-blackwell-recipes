@@ -605,6 +605,12 @@ __device__ __forceinline__ uint32_t comp_group_slot(
     return half + ((base - half + k) % bg_len);
 }
 
+// Only a command issued in this generation can still own the ticket.
+__device__ __forceinline__ uint64_t prior_cookie(uint64_t issued, uint64_t expected) {
+    constexpr uint64_t generation = 0x7fffff0000000000ULL;
+    return expected <= issued && ((expected ^ issued) & generation) == 0 ? expected : 0;
+}
+
 // Non-blocking pre-check that `count` contiguous completion slots in `priority`'s partition are
 // free and error-free before committing a paired H2D + D2H exclusive swap.
 __device__ __forceinline__ bool comp_group_ready(
@@ -627,18 +633,11 @@ __device__ __forceinline__ bool comp_group_ready(
     if (cur >= part_len) cur = 0;
     const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
     const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
-    const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t slot = comp_group_slot(comp_slots, base, k);
         const uint64_t val = ld_comp_u64(comp + slot, is_dev);
         if (comp_is_error(val)) return false;
-        if (comp_slot_expected != nullptr) {
-            const uint64_t prev = comp_slot_expected[slot];
-            if (prev > 0 && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
-                && prev <= cur_cookie && val < prev) {
-                return false;
-            }
-        }
+        if (comp_slot_expected && val < prior_cookie(cur_cookie, comp_slot_expected[slot])) return false;
     }
     return true;
 }
@@ -680,7 +679,6 @@ __device__ __forceinline__ bool acquire_cookie_group(
 
     if (comp != nullptr) {
         const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
-        const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
         bool flushed = false;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t slot = comp_group_slot(comp_slots, base, k);
@@ -689,11 +687,8 @@ __device__ __forceinline__ bool acquire_cookie_group(
                 return false;
             }
             if (comp_slot_expected != nullptr) {
-                const uint64_t prev = comp_slot_expected[slot];
-                const bool prev_live = (prev > 0)
-                    && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
-                    && (prev <= cur_cookie);
-                if (prev_live && val < prev) {
+                const uint64_t prev = prior_cookie(cur_cookie, comp_slot_expected[slot]);
+                if (val < prev) {
                     if (!blocking) {
                         return false;
                     }
@@ -1021,8 +1016,26 @@ __device__ __forceinline__ bool submit_expert_disk_to_host(
     return true;
 }
 
-// Stage 1 HOST_TO_DEV command of `xfer_bytes` from `src_rslot` into `dst_vram`, propagating
-// whether the destination VRAM slot requires unpacking from `ram_slot_format[src_rslot]`.
+__device__ __forceinline__ TransferCommand host_to_dev_command(
+    int32_t expert_idx, int32_t src_rslot, int32_t dst_vram, int64_t slab_bytes,
+    uint32_t priority, uint64_t epoch, uint32_t ticket, uint64_t cookie,
+    const int64_t* vram_slot_byte_off, const int64_t* ram_slot_byte_off,
+    const int32_t* expert_rate_all, const int64_t* rate_bytes
+) {
+    TransferCommand cmd{};
+    cmd.opcode = OPCODE_HOST_TO_DEV;
+    cmd.priority = priority;
+    cmd.extent_id = static_cast<uint32_t>(expert_idx);
+    cmd.completion_slot = ticket;
+    cmd.host_offset = slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off);
+    cmd.device_offset = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
+    cmd.nbytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
+    cmd.epoch = epoch;
+    cmd.signal_value = cookie;
+    return cmd;
+}
+
+// Stage one host extent and propagate its unpack requirement to the device slot.
 __device__ __forceinline__ bool submit_expert_host_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -1065,17 +1078,9 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
         return false;
     }
 
-    const uint64_t xfer_bytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
-    TransferCommand cmd{};
-    cmd.opcode = OPCODE_HOST_TO_DEV;
-    cmd.priority = priority;
-    cmd.extent_id = static_cast<uint32_t>(expert_idx);
-    cmd.completion_slot = cslot;
-    cmd.host_offset = slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off);
-    cmd.device_offset = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
-    cmd.nbytes = xfer_bytes;
-    cmd.epoch = epoch;
-    cmd.signal_value = cookie;
+    const auto cmd = host_to_dev_command(
+        expert_idx, src_rslot, dst_vram, slab_bytes, priority, epoch, cslot, cookie,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
     stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
 
     if (vram_slot_needs_unpack != nullptr) {

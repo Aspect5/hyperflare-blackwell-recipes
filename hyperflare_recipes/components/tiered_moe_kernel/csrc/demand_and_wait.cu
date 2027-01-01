@@ -11,6 +11,7 @@
 
 #include <c10/cuda/CUDAException.h>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 
 #ifndef FLARE_SM120_PDL
@@ -111,11 +112,22 @@ __device__ __forceinline__ void finish_shared_copy(
     if (wait_n_cmds) wait_n_cmds[u] = 0;
 }
 
-// ==================== Kernel 2: Parallel 256-Thread Demand Miss Resolution, Remap & Active List ====================
-// Runs immediately after router top-k so Layer l demand misses begin DMA/NVMe transfer
-// in a single batched ring doorbell before any concurrent lookahead predictor runs.
-// All slot-table scans and victim selections execute in parallel across 256 threads in SMEM.
+// Preserve active-list order across the eight warps. The caller joins
+// the block before consuming the list or selecting victims.
+__device__ __forceinline__ int compact_misses(bool miss, int value, int32_t* out) {
+    __shared__ int counts[MAX_STAGING_SLOTS / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned mask = __ballot_sync(0xffffffffu, miss);
+    if (lane == 0) counts[warp] = __popc(mask);
+    const int count = __syncthreads_count(miss);
+    if (mask) {
+        const int base = __reduce_add_sync(0xffffffffu, lane < warp ? counts[lane] : 0);
+        if (miss) out[base + __popc(mask & ((1u << lane) - 1))] = value;
+    }
+    return count;
+}
 
+// Issue demand transfers after router top-k and before the lookahead predictor.
 __global__ void tiered_moe_demand_and_remap_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -236,125 +248,95 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         return;
     }
 
-    __shared__ int16_t s_exp_to_loc[SMEM_CAP];
+    __shared__ __align__(8) int16_t s_exp_to_loc[SMEM_CAP];
+    __shared__ uint32_t s_present[SMEM_CAP / 32];
     __shared__ int32_t s_active_e[MAX_STAGING_SLOTS];
-    __shared__ int8_t s_resolved[MAX_STAGING_SLOTS];
     __shared__ int32_t s_miss_u[MAX_STAGING_SLOTS];
     __shared__ int32_t s_U;
-    __shared__ int32_t s_M;
     __shared__ uint64_t s_step_clock;
     __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
-    __shared__ uint64_t s_vscore[SMEM_CAP];
-    __shared__ uint64_t s_rscore[SMEM_CAP];
+    // Shared slots never consult per-layer eviction scores. Use the
+    // same storage to prepare one contiguous copy per demand miss.
+    __shared__ union {
+        struct { uint64_t vram[SMEM_CAP], ram[SMEM_CAP]; } scores;
+        TransferCommand commands[MAX_STAGING_SLOTS];
+    } scratch;
+    static_assert(sizeof(scratch.commands) <= sizeof(scratch.scores));
     __shared__ SmemMinScratch s_min;
     int min_bank = 0;
     __shared__ int32_t s_is_dev;
     __shared__ uint64_t* s_comp;
     __shared__ uint64_t s_ring_cap;
     __shared__ uint32_t s_comp_slots;
+    __shared__ uint64_t s_start_tail, s_cached_head;
+    __shared__ int s_claim;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
 
-    for (int e = tid; e < E; e += 256) s_exp_to_loc[e] = -1;
-    if (tid == 0) {
-        if (!full_res) {
-            s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
-            s_L = dir_meta[0];
-            s_vbase = m_vram_base(dir_meta, layer);
-            s_vcap = m_vram_cap(dir_meta, layer);
-            s_rbase = m_ram_base(dir_meta, layer);
-            s_rcap = m_ram_cap(dir_meta, layer);
-        }
-        s_U = 0;
-        s_M = 0;
-    }
+    // Each thread initializes four local IDs to -1 in one aligned store.
+    static_assert(SMEM_CAP == 4 * MAX_STAGING_SLOTS);
+    memset(s_exp_to_loc + 4 * tid, 0xff, 4 * sizeof(int16_t));
+    const bool by_route = T_cap <= 8 && tile_start < 0;
+    if (!by_route && tid < SMEM_CAP / 32) s_present[tid] = 0;
+    if (tid == 0 && !full_res) s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
     __syncthreads();
 
     const int total_rk = T_cap * top_k;
     const int valid_rk = n_tok * top_k;
 
-    // Phase 1: Deterministic deduplication & local-id remapping (or identity preserving for direct_p8_mode)
-    if (T_cap <= 8 && tile_start < 0) {
-        if (tid == 0) {
-            int U = 0;
-            for (int i = 0; i < valid_rk; ++i) {
-                int e = route_ids[i];
-                if (e < 0 || e >= E) {
-                    out_local_ids[i] = direct_p8_mode ? -1 : 0;
-                    out_weights[i] = 0.0f;
-                    continue;
-                }
-                int16_t loc = s_exp_to_loc[e];
-                if (loc < 0) {
-                    if (U < s_cap) {
-                        loc = static_cast<int16_t>(U);
-                        s_exp_to_loc[e] = loc;
-                        s_active_e[U] = e;
-                        active_expert_ids[U] = e;
-                        ++U;
-                    } else {
-                        out_local_ids[i] = direct_p8_mode ? -1 : 0;
-                        out_weights[i] = 0.0f;
-                        continue;
-                    }
-                }
-                out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
-                out_weights[i] = route_weights[i];
-            }
-            s_U = U;
-            *active_count_out = U;
-        }
-        for (int i = valid_rk + tid; i < total_rk; i += 256) {
-            out_local_ids[i] = direct_p8_mode ? -1 : 0;
-            out_weights[i] = 0.0f;
-        }
-        __syncthreads();
-    } else {
+    // Small untiled batches retain first occurrence order. Larger batches
+    // and tiles retain expert ID order, including at the staging limit.
+    if (!by_route) {
         for (int i = tid; i < valid_rk; i += 256) {
-            int e = route_ids[i];
+            const int e = route_ids[i];
             if (e >= 0 && e < E && (tile_start < 0 || (e >= tile_start && e < tile_end))) {
-                s_exp_to_loc[e] = 1;
+                atomicOr(&s_present[e >> 5], 1u << (e & 31));
             }
         }
         __syncthreads();
+    }
+    if (tid < 32) {
+        const unsigned bit = 1u << tid;
+        const int start = tile_start >= 0 ? tile_start & ~31 : 0;
+        const int end = by_route ? valid_rk : (tile_start >= 0 ? min(E, tile_end) : E);
+        int count = 0;
+        for (int base = start; base < end && count < s_cap; base += 32) {
+            int e = base + tid;
+            unsigned mask;
+            if (by_route) {
+                e = e < valid_rk ? route_ids[e] : -1;
+                const unsigned peers = __match_any_sync(0xffffffffu, e);
+                const bool leader = e >= 0 && e < E && tid == __ffs(peers) - 1;
+                mask = __ballot_sync(0xffffffffu, leader && s_exp_to_loc[e] < 0);
+            } else {
+                mask = s_present[base >> 5];
+            }
+            if (mask & bit) {
+                const int loc = count + __popc(mask & (bit - 1));
+                if (loc < s_cap) {
+                    s_exp_to_loc[e] = static_cast<int16_t>(loc);
+                    s_active_e[loc] = e;
+                    active_expert_ids[loc] = e;
+                }
+            }
+            count = min(s_cap, count + __popc(mask));
+            if (by_route) __syncwarp();  // Later groups may repeat an expert from this group.
+        }
         if (tid == 0) {
-            int U = 0;
-            const int e_lo = (tile_start >= 0) ? tile_start : 0;
-            const int e_hi = (tile_start >= 0) ? min(E, tile_end) : E;
-            for (int e = e_lo; e < e_hi; ++e) {
-                if (s_exp_to_loc[e] > 0 && U < s_cap) {
-                    s_exp_to_loc[e] = static_cast<int16_t>(U);
-                    s_active_e[U] = e;
-                    active_expert_ids[U] = e;
-                    ++U;
-                } else {
-                    s_exp_to_loc[e] = -1;
-                }
-            }
-            s_U = U;
-            *active_count_out = U;
+            s_U = count;
+            *active_count_out = count;
         }
-        __syncthreads();
-        for (int i = tid; i < total_rk; i += 256) {
-            if (i < valid_rk) {
-                int e = route_ids[i];
-                int16_t loc = (e >= 0 && e < E) ? s_exp_to_loc[e] : static_cast<int16_t>(-1);
-                if (loc >= 0) {
-                    out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
-                    out_weights[i] = route_weights[i];
-                    continue;
-                }
-            }
-            out_local_ids[i] = direct_p8_mode ? -1 : 0;
-            out_weights[i] = 0.0f;
-        }
-        __syncthreads();
+    }
+    __syncthreads();
+    for (int i = tid; i < total_rk; i += 256) {
+        const int e = i < valid_rk ? route_ids[i] : -1;
+        const int loc = e >= 0 && e < E ? s_exp_to_loc[e] : -1;
+        out_local_ids[i] = loc >= 0 ? (direct_p8_mode ? e : loc) : (direct_p8_mode ? -1 : 0);
+        out_weights[i] = loc >= 0 ? route_weights[i] : 0.0f;
     }
 
     const int U = s_U;
-    for (int u = U + tid; u < s_cap; u += 256) {
-        active_expert_ids[u] = -1;
-    }
+    if (U + tid < s_cap) active_expert_ids[U + tid] = -1;
     // Read the tag once, before the block can start updating per-layer ages.
     const bool shared_slots = !full_res && expert_pool::active(dir_meta, vram_last_use);
     if (shared_slots) {
@@ -388,24 +370,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
     const uint64_t step_clock = s_step_clock;
 
-    if (tid == 0) {
-        bool dev_c = is_dev_completions(hdr, dev_comp);
-        s_is_dev = dev_c ? 1 : 0;
-        s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
-        s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
-        s_comp_slots = hdr->completion_slots;
-    }
-    __syncthreads();
-    const bool is_dev = (s_is_dev != 0);
-    uint64_t* comp = s_comp;
-    const uint32_t comp_slots = s_comp_slots;
-
+    int shared_misses = 0;
     if (shared_slots) {
-        // A full host mirror never changes owner. No prediction or disk
-        // transfer can be outstanding in this mode.
-        const int first = layer * E;
-        for (int u = tid; u < U; u += 256) {
-            const int idx = first + s_active_e[u];
+        // A full host mirror never changes owner. Hits have no pending
+        // tickets, so an all-hit layer needs no mapped-host header reads.
+        const int e = tid < U ? s_active_e[tid] : -1;
+        bool miss = false;
+        if (tid < U) {
+            const int idx = layer * E + e;
             const int slot = vram_slot[idx];
             if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0) __trap();
             if (slot >= 0) {
@@ -416,107 +388,134 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             }
             admit_score[idx] = expert_pool::touch(
                 admit_score[idx], expert_pool::round_at(step_clock, dir_meta));
-            gather_src_slots[u] = slot;
-            wait_comp_slots[u] = -1;
-            wait_cookies[u] = 0;
-            if (wait_n_cmds) wait_n_cmds[u] = 0;
+            gather_src_slots[tid] = slot;
+            wait_comp_slots[tid] = -1;
+            wait_cookies[tid] = 0;
+            if (wait_n_cmds) wait_n_cmds[tid] = 0;
+            miss = slot < 0;
         }
-        __syncthreads();
-        if (tid == 0) {
-            int count = 0;
-            for (int u = 0; u < U; ++u) {
-                if (gather_src_slots[u] < 0) s_miss_u[count++] = s_active_e[u];
-            }
-            s_M = count;
-            dir_meta[13] += U - count;
-        }
-        __syncthreads();
-        if (!s_M) return;
-        if (s_M > dir_meta[6] - (early_state ? 2 : 0) || !comp_slot_expected ||
-            static_cast<uint32_t>(s_M) > comp_slots / 2) __trap();
-        expert_pool::reserve(s_miss_u, s_M, first, dir_meta, step_clock, vram_last_use,
+        shared_misses = compact_misses(miss, e, s_miss_u);
+        if (tid == 0) dir_meta[13] += U - shared_misses;
+        if (!shared_misses) return;
+    }
+    if (tid == 0) {
+        const bool dev_c = is_dev_completions(hdr, dev_comp);
+        s_is_dev = dev_c ? 1 : 0;
+        s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
+        s_ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
+        s_comp_slots = hdr->completion_slots;
+        s_claim = shared_misses;
+    }
+    if (shared_slots) {
+        // Only this block produces commands. The consumer can only advance
+        // its head, which ring_ensure_space refreshes under backpressure.
+        if (tid == 32) s_start_tail = hdr->cmd_tail;
+        if (tid == 64) s_cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+    } else if (tid == 32) {
+        s_L = dir_meta[0];
+        s_vbase = m_vram_base(dir_meta, layer);
+        s_vcap = m_vram_cap(dir_meta, layer);
+        s_rbase = m_ram_base(dir_meta, layer);
+        s_rcap = m_ram_cap(dir_meta, layer);
+    }
+    __syncthreads();
+    const bool is_dev = (s_is_dev != 0);
+    uint64_t* comp = s_comp;
+    const uint32_t comp_slots = s_comp_slots;
+
+    if (shared_slots) {
+        const int first = layer * E;
+        if (shared_misses > dir_meta[6] - (early_state ? 2 : 0) || !comp_slot_expected ||
+            static_cast<uint32_t>(shared_misses) > comp_slots / 2) __trap();
+        expert_pool::reserve(s_miss_u, shared_misses, first, dir_meta, step_clock, vram_last_use,
                              vram_owner, vram_slot, vram_pin_step, vram_slot_comp, admit_score,
                              expert_rate_all, rate_bytes, vram_slot_byte_off);
         __syncthreads();
-        if (tid == 0) {
-            const uint64_t initial = hdr->cmd_tail;
-            uint64_t tail = initial;
-            uint64_t head = ld_acquire_sys_u64(&hdr->cmd_head);
-            int submitted = 0;
+        const int entry = tid < shared_misses ? s_miss_u[tid] : 0;
+        const int e = entry % SMEM_CAP;
+        const int idx = first + e;
+        const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+        const int s = reserved >= 0 ? reserved : int(dir_meta[5]) + tid;
+        const int u = tid < shared_misses ? s_exp_to_loc[e] : -1;
+        const int r = tid < shared_misses ? ram_slot[idx] : -1;
+        if (tid < shared_misses) {
+            if (r < 0 || r >= dir_meta[4] || ram_owner[r] != e ||
+                u < 0 || u >= U || s >= dir_meta[3] ||
+                vram_owner[s] != -1 || vram_slot_comp[s] >= 0) __trap();
             auto* rec = early_state ? early_state + (layer & 1) : nullptr;
-            for (int m = 0; m < s_M; ++m) {
-                const int entry = s_miss_u[m];
-                const int e = entry % SMEM_CAP;
-                const int u = s_exp_to_loc[e];
-                const int idx = first + e;
-                const int r = ram_slot[idx];
-                const int reserved = expert_pool::reserved(entry, SMEM_CAP);
-                const int s = reserved >= 0 ? reserved : int(dir_meta[5]) + m;
-                if (r < 0 || r >= dir_meta[4] || ram_owner[r] != e ||
-                    u < 0 || u >= U || s >= dir_meta[3] ||
-                    vram_owner[s] != -1 || vram_slot_comp[s] >= 0) __trap();
-                if (rec && rec->phase && rec->index == idx) {
-                    const early::Directory directory{
-                        dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
-                        vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
-                    directory.check(*rec, layer & 1, E, comp_slots);
-                    const int rate = expert_rate_all[idx];
-                    if (rec->phase != early::submitted || rec->step != dir_meta[7] - 1 ||
-                        rec->reserved != -1 || rec->reservation || rate < 0 || rate >= num_rates ||
-                        rec->bytes != rate_bytes[rate] || rec->source != vram_slot_byte_off[rec->slot] ||
-                        !early::fits(rec->source, rec->bytes, hdr->device_pool_bytes)) __trap();
-                    // Only demand sees the slot selected by reserve(). Preserve
-                    // it until the binder retires the prediction. Even an
-                    // already completed prediction always runs with the misses.
-                    rec->reserved = reserved;
-                    rec->reservation = reserved + 2;
-                    rec->destination = reserved < 0 ? 0 : vram_slot_byte_off[reserved];
-                    if (shared_defer) inflight_slot[idx] = rec->slot;
-                    gather_src_slots[u] = rec->slot;
-                    wait_comp_slots[u] = rec->ticket;
-                    wait_cookies[u] = rec->cookie;
-                    if (wait_n_cmds) wait_n_cmds[u] = 1;
-                    continue;
-                }
-                if (ram_slot_comp[r] >= 0) __trap();
-                ++submitted;
-                uint32_t ticket = 0;
-                uint64_t cookie = 0;
-                uint8_t commands = 1;
-                // Shared BVT33 slots hold native data. The generic Trellis
-                // transfer helper would mark two raw atoms for unpacking.
-                if (!submit_expert_host_to_dev(
-                        hdr, s_ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
-                        tail, head, dir_meta, atom_cfg,
-                        idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], true,
-                        ram_slot_format, nullptr, ticket, cookie, commands,
-                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) __trap();
-                gather_src_slots[u] = s;
-                if (shared_defer) inflight_slot[idx] = s;
-                wait_comp_slots[u] = ticket;
-                wait_cookies[u] = cookie;
-                if (wait_n_cmds) wait_n_cmds[u] = commands;
-                vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
-                vram_slot_comp[s] = ram_slot_comp[r] = ticket;
-                if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
-                if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
+            if (rec && rec->phase && rec->index == idx) {
+                const early::Directory directory{
+                    dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
+                    vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
+                directory.check(*rec, layer & 1, E, comp_slots);
+                const int rate = expert_rate_all[idx];
+                if (rec->phase != early::submitted || rec->step != dir_meta[7] - 1 ||
+                    rec->reserved != -1 || rec->reservation || rate < 0 || rate >= num_rates ||
+                    rec->bytes != rate_bytes[rate] || rec->source != vram_slot_byte_off[rec->slot] ||
+                    !early::fits(rec->source, rec->bytes, hdr->device_pool_bytes)) __trap();
+                // Only demand sees the slot selected by reserve(). Preserve
+                // it until the binder retires the prediction. Even an
+                // already completed prediction always runs with the misses.
+                rec->reserved = reserved;
+                rec->reservation = reserved + 2;
+                rec->destination = reserved < 0 ? 0 : vram_slot_byte_off[reserved];
+                if (shared_defer) inflight_slot[idx] = rec->slot;
+                gather_src_slots[u] = rec->slot;
+                wait_comp_slots[u] = rec->ticket;
+                wait_cookies[u] = rec->cookie;
+                if (wait_n_cmds) wait_n_cmds[u] = 1;
+                s_claim = tid;
+            } else if (ram_slot_comp[r] >= 0) {
+                __trap();
             }
+        }
+        __syncthreads();
+
+        // The miss list is unique and fits one pass through the demand
+        // partition. Every previous owner was published before this launch.
+        const expert_pool::DemandBatch batch{uint64_t(dir_meta[11]), comp_slots / 2, s_claim};
+        const int submitted = batch.rank(shared_misses);
+        if (tid < shared_misses && tid != batch.claim) {
+            const int rank = batch.rank(tid);
+            const uint32_t ticket = batch.ticket(tid);
+            const uint64_t issued = uint64_t(dir_meta[9]) + rank;
+            const uint64_t cookie = issued + 1;
+            const uint64_t prev = prior_cookie(issued, comp_slot_expected[ticket]);
+            if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING ||
+                !wait_cookie(hdr, comp, ticket, prev, is_dev)) __trap();
+            scratch.commands[rank] = host_to_dev_command(
+                idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], ticket, cookie,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
+            comp_slot_expected[ticket] = cookie;
+            gather_src_slots[u] = s;
+            if (shared_defer) inflight_slot[idx] = s;
+            wait_comp_slots[u] = ticket;
+            wait_cookies[u] = cookie;
+            if (wait_n_cmds) wait_n_cmds[u] = 1;
+            vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
+            vram_slot_comp[s] = ram_slot_comp[r] = ticket;
+            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 1;
+            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 1;
+        }
+        __syncthreads();
+        // One producer owns every mapped store, flush and doorbell.
+        if (tid == 0 && submitted) {
+            uint64_t tail = s_start_tail, head = s_cached_head;
+            for (int i = 0; i < submitted; ++i) {
+                if (!stage_cmd(hdr, s_ring_cap, tail, head, scratch.commands[i], true)) __trap();
+            }
+            dir_meta[9] += submitted;
+            dir_meta[11] = batch.advance(shared_misses);
             dir_meta[14] += submitted;
-            if (tail != initial) commit_ring_tail(hdr, s_ring_cap, tail);
+            commit_ring_tail(hdr, s_ring_cap, tail);
         }
         // Pass 1 reads only entries with a negative ticket. The binder runs
         // on the same stream and consumes the live tickets before pass 2.
         if (shared_defer) return;
         __syncthreads();
-        for (int m = tid; m < s_M; m += 256) {
-            const int entry = s_miss_u[m];
-            const int e = entry % SMEM_CAP;
-            const int u = s_exp_to_loc[e];
-            const int idx = first + e;
-            const int reserved = expert_pool::reserved(entry, SMEM_CAP);
-            const bool claimed = early_state && gather_src_slots[u] == early::staging(dir_meta, layer);
-            const int64_t expected = claimed ? early::staging(dir_meta, layer)
-                                            : (reserved >= 0 ? reserved : dir_meta[5] + m);
+        if (tid < shared_misses) {
+            const bool claimed = tid == batch.claim;
+            const int64_t expected = claimed ? early::staging(dir_meta, layer) : s;
             finish_shared_copy(hdr, comp, comp_slots, is_dev, dir_meta,
                 idx, e, u, gather_src_slots[u], expected, vram_slot, ram_slot,
                 vram_owner, ram_owner, vram_slot_comp, vram_slot_cookie,
@@ -528,6 +527,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     // Phase 2: Parallel Pass 1 across U threads — retire completed inflight transfers & pin all active hits
+    bool miss = false;
     if (tid < U) {
         int e = s_active_e[tid];
         int idx = layer * E + e;
@@ -573,7 +573,6 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             wait_comp_slots[tid] = -1;
             wait_cookies[tid] = 0;
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
-            s_resolved[tid] = 1;
         } else if (bypass_ready_hit) {
             vram_pin_step[bypass_ready_slot] = step_clock;
             vram_last_use[bypass_ready_slot] = step_clock;
@@ -583,7 +582,6 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             wait_comp_slots[tid] = -1;
             wait_cookies[tid] = 0;
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = 0;
-            s_resolved[tid] = 1;
         } else if (inflight_slot[idx] >= 0) {
             int32_t s = inflight_slot[idx];
             vram_pin_step[s] = step_clock;
@@ -594,25 +592,16 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             wait_comp_slots[tid] = inflight_comp[idx];
             wait_cookies[tid] = inflight_cookie[idx];
             if (wait_n_cmds != nullptr) wait_n_cmds[tid] = read_n_cmds(inflight_n_cmds, idx);
-            s_resolved[tid] = 1;
         } else {
-            s_resolved[tid] = 0;
+            miss = true;
         }
     }
-    __syncthreads();
-
-    if (tid == 0) {
-        int M = 0;
-        for (int u = 0; u < U; ++u) {
-            if (!s_resolved[u]) s_miss_u[M++] = u;
-        }
-        s_M = M;
-        dir_meta[13] += (U - M);
-    }
-    __syncthreads();
-    const int M = s_M;
+    const int M = compact_misses(miss, tid, s_miss_u);
+    if (tid == 0) dir_meta[13] += U - M;
     if (M > 0) {
     // Phase 3: Parallel snapshot of layer's VRAM & RAM eviction scores into SMEM
+    auto* s_vscore = scratch.scores.vram;
+    auto* s_rscore = scratch.scores.ram;
     const int vcap = static_cast<int>(min(s_vcap, static_cast<int64_t>(SMEM_CAP)));
     const int rcap = static_cast<int>(min(s_rcap, static_cast<int64_t>(SMEM_CAP)));
     const int64_t vbase = s_vbase;
@@ -676,8 +665,6 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
     // Phase 4: Parallel victim selection + batched DEMAND submission across M misses
     __shared__ uint64_t s_tail;
-    __shared__ uint64_t s_cached_head;
-    __shared__ uint64_t s_start_tail;
     __shared__ int32_t s_need_ram;
     __shared__ uint32_t s_demand_slots_used;
     __shared__ int32_t s_demand_drain_start;
@@ -1741,7 +1728,7 @@ static void launch_demand_and_remap_impl(
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    tiered_moe_demand_and_remap_kernel<<<1, 256, 0, stream>>>(
+    tiered_moe_demand_and_remap_kernel<<<1, MAX_STAGING_SLOTS, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
