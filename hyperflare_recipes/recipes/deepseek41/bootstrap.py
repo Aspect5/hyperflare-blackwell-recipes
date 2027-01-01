@@ -741,6 +741,50 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_source: object | None = None
     is_exl3: bool = False
     policy: DeepSeek41TP3Policy | None = None
+    _auto_policy: bool = field(default=False, init=False, repr=False, compare=False)
+    _resolved_sm121: bool | None = field(default=None, init=False, repr=False, compare=False)
+
+    def resolve_policy_for(self, *, lcm_shards: int | None) -> DeepSeek41TP3Policy:
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        resolved_sm121 = (
+            self._resolved_sm121
+            if self._resolved_sm121 is not None
+            else (_devices_are_sm121(self.devices) if self.is_sm121 is None else bool(self.is_sm121))
+        )
+        resolved = DeepSeek41TP3Policy.resolve(
+            world_size=len(self.devices),
+            multi_tp=lcm_shards is not None and int(lcm_shards) != len(self.devices),
+            lcm_shards=lcm_shards,
+            prefill_chunk_size=self.prefill_chunk_size,
+            row_shard_prefill=self.row_shard_prefill,
+            row_shard_attention=self.row_shard_attention,
+            packed_prefill=self.packed_prefill,
+            vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            stream_overlap=self.stream_overlap,
+            dspark=self.dspark,
+            mtp_only=self.mtp_only,
+            is_dfly2=self.is_dfly2,
+            is_sm103=self.sm103 is not None,
+            is_sm121=resolved_sm121,
+            is_roce=is_dcp_roce_topology(
+                spans_hosts=spans_hosts,
+                roce_ring=self.roce_ring,
+                roce_chain=self.roce_chain,
+            ),
+            tiered_offload=self.tiered_moe_offload.enabled,
+            shared_extents=bool(not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents),
+            trellismx=self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None,
+            is_exl3=self.is_exl3,
+            dcp=self.dcp,
+            dcp_degree=self.dcp_degree if self.dcp else None,
+            trellismx_duo_layout=self.parameters.trellismx_duo_layout,
+            speculative_graph_budget=int(
+                self.parameters.speculation.graph_budget
+                if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
+                else 64
+            ),
+        )
+        return self.parameters.embedding_placement(resolved)
 
     @property
     def native_dense_activations(self) -> bool:
@@ -1122,40 +1166,12 @@ class PreparationConfig(BasePreparationConfig):
 
         if self.policy is None:
             assert resolved_sm121 is not None
-            resolved = DeepSeek41TP3Policy.resolve(
-                world_size=len(self.devices),
-                prefill_chunk_size=self.prefill_chunk_size,
-                row_shard_prefill=self.row_shard_prefill,
-                row_shard_attention=self.row_shard_attention,
-                packed_prefill=self.packed_prefill,
-                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
-                stream_overlap=self.stream_overlap,
-                dspark=self.dspark,
-                mtp_only=self.mtp_only,
-                is_dfly2=self.is_dfly2,
-                is_sm103=self.sm103 is not None,
-                is_sm121=resolved_sm121,
-                is_roce=is_roce,
-                tiered_offload=self.tiered_moe_offload.enabled,
-                shared_extents=bool(
-                    not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents
-                ),
-                multi_tp=bool(self.lcm_shards is not None and int(self.lcm_shards) != len(self.devices)),
-                lcm_shards=self.lcm_shards,
-                trellismx=has_trellismx,
-                is_exl3=self.is_exl3,
-                dcp=self.dcp,
-                dcp_degree=self.dcp_degree if self.dcp else None,
-                trellismx_duo_layout=self.parameters.trellismx_duo_layout,
-                speculative_graph_budget=int(
-                    self.parameters.speculation.graph_budget
-                    if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
-                    else 64
-                ),
-            )
+            shards = self.lcm_shards if self.lcm_shards is not None else core_snapshot.current_lcm_shards()
+            object.__setattr__(self, "_auto_policy", True)
+            object.__setattr__(self, "_resolved_sm121", resolved_sm121)
+            object.__setattr__(self, "policy", self.resolve_policy_for(lcm_shards=shards))
         else:
-            resolved = self.policy
-        object.__setattr__(self, "policy", self.parameters.embedding_placement(resolved))
+            object.__setattr__(self, "policy", self.parameters.embedding_placement(self.policy))
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
         if error:
@@ -3431,6 +3447,10 @@ def _prepare_rank_impl(
         )
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    if config._auto_policy and config.lcm_shards is None:
+        policy = config.resolve_policy_for(lcm_shards=lcm_shards)
+        if policy != config.policy:
+            config = replace(config, policy=policy)
     coordinator = CollectivePreparation(group) if group is not None else None
     load_engram_full = (
         shard.world_size > 1

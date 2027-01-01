@@ -180,7 +180,7 @@ def default_trellismx_skip_suffix(
 
 def _trellismx_host_staging_kwargs(
     *,
-    use_dspark_markov: bool,
+    park_markov: bool,
     use_vp: bool,
     shard_host_embed: bool,
     use_duo: bool,
@@ -196,8 +196,8 @@ def _trellismx_host_staging_kwargs(
         "vision_stage_copy": "kernel",
         "vision_arena_host": True,
         "shared_vision_slab": True,
-        "markov_embed_host": use_dspark_markov,
-        "markov_stage_rows": use_dspark_markov and use_vp,
+        "markov_embed_host": park_markov,
+        "markov_stage_rows": park_markov and use_vp,
         "engram_staging_host": True,
         "admission_histogram_host": True,
         "engram_full_projection": not use_duo,
@@ -1414,9 +1414,12 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
+        # TP1 reads the table directly. A combined export or the shared TP1/TP2 weight layout
+        # must keep one draft layout across ranks.
+        use_dspark_markov = bool(dspark and not is_dfly2)
+        park_markov = use_dspark_markov and (world > 1 or multi_tp or use_duo)
         engram_chunk_rows = 512 if use_duo else 0
         if is_trellismx_resident:
-            use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
@@ -1442,7 +1445,7 @@ class DeepSeek41TP3Policy:
             )
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
-                    use_dspark_markov=use_dspark_markov,
+                    park_markov=park_markov,
                     use_vp=use_vp,
                     shard_host_embed=use_rs and not use_duo,
                     use_duo=use_duo,
@@ -1565,14 +1568,13 @@ class DeepSeek41TP3Policy:
             )
 
         if is_trellismx_offload:
-            use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
-                    use_dspark_markov=use_dspark_markov,
+                    park_markov=park_markov,
                     use_vp=use_vp,
                     shard_host_embed=False,
                     use_duo=use_duo,
