@@ -5805,7 +5805,8 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         assert len(vram_only_l0) >= 8, f"expected >=8 hot VRAM-only experts, got {vram_only_l0}"
         assert len(ram_only_l0) >= 2, f"expected >=2 cold RAM-only experts, got {ram_only_l0}"
         assert disk_only == [], f"all non-VRAM experts must fit in disjoint RAM, left on disk: {disk_only}"
-        assert int(state[2][4].item()) < 0, "a negative host slot count marks a disjoint tier"
+        assert int(state[2][4].item()) > 0
+        assert int(state[2][1].item()) == E1 | (1 << 32), "disjoint host tier"
 
         # Drive 10 consecutive demand misses on cold RAM-only experts so admit_score exceeds
         # ADMIT_THRESHOLD (2). Every miss must stream HOST_TO_DEV -> bypass with ZERO DISK_TO_DEV
@@ -6947,7 +6948,8 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
         compute_stream.synchronize()
         worker.wait_idle()
 
-        assert int(state[2][4].item()) > 0, "a mirrored host tier is not disjoint"
+        assert int(state[2][4].item()) > 0
+        assert int(state[2][1].item()) == E, "a mirrored host tier is not disjoint"
         added = feat[1, :rows].float() - feat[0, :rows].float()
         expected = D * 0.25 * torch.nn.functional.silu(torch.tensor(1.0)).item()
         assert (added - expected).abs().max().item() < 0.1, "second-horizon features were not computed"

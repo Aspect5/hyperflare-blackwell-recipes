@@ -1071,13 +1071,15 @@ __global__ void tiered_moe_init_varrate_kernel(
     const uint64_t prev_cookie_gen = (static_cast<uint64_t>(dir_meta[9]) >> 40) & 0x7fffffULL;
     const uint64_t next_cookie_gen = (prev_cookie_gen == 0x7fffffULL) ? 1ULL : (prev_cookie_gen + 1ULL);
 
+    // Only the allocator knows whether the two capacities overlap. Publish
+    // that decision with the count so scoring needs no mapped host read.
+    const bool disjoint = !full_resident && !ram_inclusive && total_ram_slots > 0 &&
+                          bypass_base > 0 && bypass_cap > 0;
     dir_meta[0] = L;
-    dir_meta[1] = E;
+    dir_meta[1] = E | (disjoint ? META_DISJOINT_TIERS : 0);
     dir_meta[2] = avg_slab;
     dir_meta[3] = total_vram;
-    // A host tier that doesn't mirror the device experts is disjoint: readers test the sign.
-    const bool ram_disjoint = !full_resident && !ram_inclusive && bypass_base > 0 && bypass_cap > 0;
-    dir_meta[4] = ram_disjoint ? -total_ram_slots : total_ram_slots;
+    dir_meta[4] = total_ram_slots;
     dir_meta[5] = bypass_base;
     dir_meta[6] = bypass_cap;
     dir_meta[7] = 1;
@@ -1372,7 +1374,7 @@ __global__ void tiered_moe_init_canonicalize_ram_trellismx_kernel(
             && (dir_meta[12] == 0)
             && (*status_out == 0)
             && (ram_slot_format != nullptr)
-            && (dir_meta[4] != 0)
+            && (dir_meta[4] > 0)
             && (ld_acquire_sys_u32(&hdr->worker_state) == STATE_RUNNING);
         s_run = ok ? 1 : 0;
         s_err = 0;

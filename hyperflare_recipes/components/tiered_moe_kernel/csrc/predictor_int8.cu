@@ -2725,7 +2725,7 @@ __global__ void issue_prefetch_kernel(
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
     const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
-        dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
+        dir_meta, is_varrate_pool, s_vcap, s_rcap, E);
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
     const bool exclusive_ram = vr_flags.exclusive_ram;
