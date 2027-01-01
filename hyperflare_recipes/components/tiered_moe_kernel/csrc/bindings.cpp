@@ -4,6 +4,8 @@
 #include "kernels_decl.cuh"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("prepare_dense_l2", &tiered_moe::prepare_dense_l2);
+    m.def("prefetch_dense_l2", &tiered_moe::prefetch_dense_l2);
     m.def(
         "tiered_moe_init", &tiered_moe::tiered_moe_init,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),

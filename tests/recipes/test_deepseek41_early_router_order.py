@@ -60,6 +60,15 @@ def streams(monkeypatch, tmp_path):
         def wait_stream(self, other):
             log.wait(self.cuda_stream, other.cuda_stream)
 
+        def wait_event(self, event):
+            log.tails.setdefault(self.cuda_stream, set()).update(event.recorded)
+
+    class Event:
+        def record(self, stream):
+            self.recorded = set(log.tails[stream.cuda_stream])
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+
     monkeypatch.setattr(torch.cuda, "ExternalStream", Stream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: Stream(log.current))
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: log.on(stream.cuda_stream))

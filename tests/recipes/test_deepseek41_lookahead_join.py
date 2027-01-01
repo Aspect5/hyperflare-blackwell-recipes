@@ -78,15 +78,16 @@ def _layer(calls, runtime, index, *, predicts=True, **overrides):
     return layer
 
 
-def _run(layers, runtime):
+def _run(layers, runtime, *, projection_prefetch=(), hidden=HIDDEN):
     """Run the real decoder loop over ``layers`` and return its residual."""
-    state = torch.ones((TOKENS, HIDDEN), dtype=torch.bfloat16)
+    state = torch.ones((TOKENS, hidden), dtype=torch.bfloat16)
     incoming = (state, state.clone(), torch.zeros((TOKENS, 4)), torch.zeros((TOKENS, 4, 4)))
     results = []
     stand_in = SimpleNamespace(
         weights=SimpleNamespace(config=SimpleNamespace(decoder_start=None)),
         table_requests=SimpleNamespace(commit=lambda *args: None),
         layers=layers, mode="prefill", aux_layers=(), engram_consumers={}, engram_overlaps={},
+        _projection_prefetch=projection_prefetch,
         ffn_engram_overlaps={}, engram_projects={}, index_capture_layers=(), mma_pad_layouts=(), _mma_pads=None,
         encoder_only=True, encoder_boundary=lambda out, *args: results.append(out[0]),
         allocate_staging=lambda device: None, window_metadata=lambda metadata: None, host_rows=None, vision=None,

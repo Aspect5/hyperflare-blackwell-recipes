@@ -212,6 +212,23 @@ alongside universal `ignition` flags (`--max-concurrency`,
   copy lands, and the last layer waits for any that are left. An export with
   an offloaded draft layer is refused.
 
+  On single-GPU DeepSeek v4.1 BVT graphs with shared slots, `direct-one`
+  can also estimate the running layer's routes before attention. This
+  requires separate residual mixing and normalization steps, live row
+  counts and room for the full batch in one pass. Attention runs while
+  the predictor reads the mixing coefficients. The demand step waits
+  for the forecast after computing the exact routes.
+
+  On SM120, short BVT decode and verification graphs with shared slots
+  issue demand before starting the shared expert. Its output projection
+  starts L2 prefetches for the following layer's attention input, query
+  and first output matrices. The query projection starts the second
+  output prefetch. Each request includes the MXFP8 scales. The graph
+  joins both branches after computing the routed result. This schedule
+  requires 1–16 rows, one expert pass, shared-expert overlap and all
+  four projections in device memory. Other layouts and prefill keep
+  the ordinary schedule. The GPU can ignore the hints.
+
   On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in

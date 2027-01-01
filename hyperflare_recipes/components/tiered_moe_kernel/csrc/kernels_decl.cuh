@@ -27,6 +27,9 @@ inline void prematerialize_kernels_once(std::atomic<uint64_t>& loaded_mask, Kern
     }
 }
 
+bool prepare_dense_l2(const std::vector<torch::Tensor>& ranges);
+void prefetch_dense_l2(const std::vector<torch::Tensor>& ranges);
+
 void tiered_moe_init(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor layer_weights, torch::Tensor priority_order,

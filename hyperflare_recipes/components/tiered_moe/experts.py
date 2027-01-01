@@ -1300,6 +1300,7 @@ class PreparedTieredRoutedExperts:
         a_scales: torch.Tensor | None = None,
         predictor_hidden: torch.Tensor | None = None,
         early_forecast: Callable[[], torch.Tensor] | None = None,
+        after_demand: Callable[[torch.Tensor], None] | None = None,
         defer_join: bool = False,
         has_draft_ctx: bool = False,
         prefill_acc: torch.Tensor | None = None,
@@ -1318,6 +1319,8 @@ class PreparedTieredRoutedExperts:
         pred_source = source if predictor_hidden is None else predictor_hidden
         early_state = getattr(rt, "early_state", None)
         early_args: tuple[Any, ...] = () if early_state is None else (early_state,)
+        if after_demand is not None and not (self._is_bvt33 and self._shared_defer and not self.is_tiled_prefill):
+            raise ValueError("after_demand requires a single-pass BVT demand with deferred shared-slot copies")
         if early_state is not None and defer_join:
             raise ValueError("early copies with shared slots require joining the predictor inside the layer")
         if self._is_varrate:
@@ -1466,6 +1469,8 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         *demand_extra,
                     )
+                    if after_demand is not None:
+                        after_demand(local_ids)
                     out = self._run_bvt33_overlapped_hit_miss(
                         source, local_ids, local_weights, rt.feat_scratch, early_state=early_state,
                     )
@@ -1512,6 +1517,9 @@ class PreparedTieredRoutedExperts:
                 self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 *demand_extra,
             )
+
+            if after_demand is not None:
+                after_demand(local_ids)
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
             #    overlaps with Layer l's wait + Routed Experts compute (and optional

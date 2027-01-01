@@ -6467,6 +6467,7 @@ class PreparedLayer:
         dcp_recon_kv=None,
         dcp_recon_index=None,
         pending_lookahead=None,
+        projection_prefetch=None,
     ):
         run_fn = getattr(self, "_run", None)
         incoming, next_mix, records, selection, _ = (
@@ -6520,6 +6521,7 @@ class PreparedLayer:
             dcp_recon_kv=dcp_recon_kv,
             dcp_recon_index=dcp_recon_index,
             **({} if pending_lookahead is None else {"pending_lookahead": pending_lookahead}),
+            **({} if projection_prefetch is None else {"projection_prefetch": projection_prefetch}),
         )
         return incoming, next_mix, records, selection
 
@@ -10873,6 +10875,7 @@ class PreparedLayer:
         dcp_recon_kv=None,
         dcp_recon_index=None,
         pending_lookahead=None,
+        projection_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
             if getattr(self, "attention_plane_gather", None) is not None:
@@ -11020,6 +11023,10 @@ class PreparedLayer:
         pipelined_attn_hc = getattr(self, "pipelined_attn_hc", False)
         pipelined_ffn = getattr(self, "pipelined_ffn", False)
         early_router = getattr(self, "early_router", False)
+        current_hints = next_hints = output_token = None
+        if projection_prefetch is not None:
+            current_hints, next_hints, handoff = projection_prefetch
+            input_token = handoff[0]
         if pipelined_attn == "full":
             wo_pad = h_pad if h_pad > h else None
             if pipelined_attn_hc:
@@ -11339,6 +11346,15 @@ class PreparedLayer:
                     after_q_b = _launch_pd_attn_hc
                 else:
                     after_q_b = None
+                if current_hints is not None:
+                    after_query = after_q_b
+
+                    def after_q_b(dep):
+                        nonlocal output_token
+                        output_token = current_hints[1].start(dep)
+                        if after_query is not None:
+                            after_query(dep)
+
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
@@ -11674,11 +11690,12 @@ class PreparedLayer:
         router_logits = self.router_projection(normalized)
         split_shared_after_route = (
             self.concurrent_shared is not None
+            and projection_prefetch is None
             and bool(getattr(self, "_split_shared_after_route", False))
         )
         pending = (
             None
-            if (self.concurrent_shared is None or split_shared_after_route)
+            if (self.concurrent_shared is None or split_shared_after_route or projection_prefetch is not None)
             else self.concurrent_shared.start(normalized, anchors=(router_logits,))
         )
         router_kwargs = {"image_mask": image_mask}
@@ -11703,6 +11720,19 @@ class PreparedLayer:
             and prequant_v is None
             and not has_draft_ctx
         )
+        if projection_prefetch is not None:
+            def start_shared(local_ids):
+                nonlocal pending
+                # The remapped IDs are available after issue, before waiting
+                # for PCIe. Run shared up/gate and down beside routed work.
+                pending = self.concurrent_shared.start(normalized, anchors=(router_logits, local_ids))
+                if next_hints is not None:
+                    outputs = self.concurrent_shared.outputs if pending is None else pending.outputs
+                    handoff[0] = next_hints[0].start(outputs[2])
+                else:
+                    handoff[0] = None
+
+            prequant_kw["after_demand"] = start_shared
         next_layer_mix = ()
         if early_router:
             # Demand is the first reader of the forecast's transfer record. Keep all transient
@@ -11753,6 +11783,9 @@ class PreparedLayer:
                 routed, pending_lookahead[0] = routed
             if next_layer_mix:
                 order_barrier(routed, [*next_layer_mix, live, self.experts.runtime.feat_scratch])
+        if current_hints is not None:
+            current_hints[0].finish(input_token, routed)
+            current_hints[1].finish(output_token, routed)
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
@@ -13580,6 +13613,13 @@ class PreparedDecoder:
             self.layers.append(prepared_layer)
             carry = defer and getattr(prepared_layer, "persistent_decode", None) is None
             prev_defer_mlp_b = defer_mlp_b
+        self._projection_prefetch = ()
+        if self._offload_runtime is not None and not self.encoder_only and self.packing is None:
+            from .attention_prefetch import prepare_attention_prefetch
+
+            self._projection_prefetch = prepare_attention_prefetch(
+                self.layers, active_layers, self._offload_runtime, mode=mode,
+            )
         self._has_shard_steering = any(
             getattr(layer, "steering", None) is not None
             and (getattr(layer, "row_shard_dma", False) or getattr(layer, "row_shard_roce", False))
@@ -14203,6 +14243,8 @@ class PreparedDecoder:
         )
         decoder_start = self.weights.config.decoder_start
         captured_aux_layers: set[int] = set()
+        projection_hints = getattr(self, "_projection_prefetch", ())
+        hint_handoff = [None]
         pending_lookahead = [None]
         for index, layer in enumerate(self.layers):
             boundary = None
@@ -14368,6 +14410,9 @@ class PreparedDecoder:
                 layer_image_mask = image_mask_sh
             else:
                 layer_image_mask = image_mask
+            if projection_hints:
+                following = projection_hints[index + 1] if index + 1 < len(projection_hints) else None
+                layer_kw["projection_prefetch"] = (projection_hints[index], following, hint_handoff)
             if getattr(layer, "defers_lookahead_join", False):
                 layer_kw["pending_lookahead"] = pending_lookahead
             elif pending_lookahead[0] is not None:
@@ -14448,6 +14493,8 @@ class PreparedDecoder:
             if packed_blk0_handoff:
                 packed_engram_blk0_by_consumer[packed_blk0_consumer] = packed_blk0_handoff[0]
             records.append(record)
+        if hint_handoff[0] is not None:
+            raise RuntimeError("the last layer left an attention prefetch outstanding")
         if pending_lookahead[0] is not None:
             self._offload_runtime.join_pending_predict(pending_lookahead[0], incoming[0])
             pending_lookahead[0] = None
