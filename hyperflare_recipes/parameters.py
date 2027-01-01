@@ -20,12 +20,13 @@ from ignition.parameters import (
 )
 
 
-def mxfp8_packed_bytes(rows: int, cols: int) -> int:
-    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+def mxfp8_packed_bytes(rows: int, cols: int, *, retain_scale_rows: bool = True) -> int:
+    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus UE8M0 scales)."""
     if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
         raise ValueError("packed MXFP8 linear weights require positive 128-aligned dimensions")
     values = rows * cols
-    return values + 2 * (values // 32)
+    scale_planes = 2 if retain_scale_rows else 1
+    return values + scale_planes * (values // 32)
 
 
 def mxfp8_linear_bytes(rows: int, cols: int, *, retain_scale_rows: bool = True) -> int:
@@ -650,7 +651,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         "auto",
         flag="--offload-predictor",
         metavar="MODE",
-        choices=("auto", "learned", "direct", "none"),
+        choices=("auto", "learned", "direct", "direct-one", "none"),
         manifest_key="offload_predictor",
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
@@ -658,7 +659,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
              "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
              "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
-             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "Embed-Reshaper), direct (zero-parameter router projection), direct-one (prefetch at most one "
+             "expert into a spare slot for the following layer), or none (demand-only, no network fetch "
              "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
@@ -704,7 +706,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         default_label="disabled",
         help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
              "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
-             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies; "
+             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies except "
+             "those of --offload-predictor direct-one; "
              "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
              "fewer than the experts one step can use",
     )
