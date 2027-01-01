@@ -181,6 +181,7 @@ def default_trellismx_skip_suffix(
 def _trellismx_host_staging_kwargs(
     *,
     park_markov: bool,
+    shared_markov: bool,
     use_vp: bool,
     shard_host_embed: bool,
     use_duo: bool,
@@ -197,6 +198,7 @@ def _trellismx_host_staging_kwargs(
         "vision_arena_host": True,
         "shared_vision_slab": True,
         "markov_embed_host": park_markov,
+        "markov_shared_host_layout": shared_markov,
         "markov_stage_rows": park_markov and use_vp,
         "engram_staging_host": True,
         "admission_histogram_host": True,
@@ -286,6 +288,8 @@ class MemoryPlacementPolicy:
 
     # Host-mapped DSpark Markov embedding (-63 MiB) with per-step VRAM row staging.
     markov_embed_host: bool = False
+    # This deployment reads the table from GPU memory, but shares a package with ranks that park it.
+    markov_shared_host_layout: bool = False
     markov_stage_rows: bool = False
 
     # Host-mapped Engram staging (-74 MiB) and admission histogram (-8 MiB).
@@ -1414,10 +1418,11 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
-        # TP1 reads the table directly. A combined export or the shared TP1/TP2 weight layout
-        # must keep one draft layout across ranks.
+        # Each deployment places the table for its own ranks: TP1 reads it from GPU memory, wider TP parks it.
+        # The stored bytes are the same, so a TP1 deployment in a shared package records its peers' layout.
         use_dspark_markov = bool(dspark and not is_dfly2)
-        park_markov = use_dspark_markov and (world > 1 or multi_tp or use_duo)
+        park_markov = use_dspark_markov and world > 1
+        shared_markov = use_dspark_markov and world == 1 and (multi_tp or use_duo)
         engram_chunk_rows = 512 if use_duo else 0
         if is_trellismx_resident:
             use_vp = bool(vocabulary_parallel_sampling)
@@ -1438,6 +1443,7 @@ class DeepSeek41TP3Policy:
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
                     park_markov=park_markov,
+                    shared_markov=shared_markov,
                     use_vp=use_vp,
                     shard_host_embed=use_rs and not use_duo,
                     use_duo=use_duo,
@@ -1563,6 +1569,7 @@ class DeepSeek41TP3Policy:
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
                     park_markov=park_markov,
+                    shared_markov=shared_markov,
                     use_vp=use_vp,
                     shard_host_embed=False,
                     use_duo=use_duo,
@@ -1681,7 +1688,8 @@ class DeepSeek41TP3Policy:
     def draft_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
         return {
-            "markov_embed_host": self.memory.markov_embed_host,
+            # Key and value predate per-deployment placement; published packages record them.
+            "markov_embed_host": self.memory.markov_embed_host or self.memory.markov_shared_host_layout,
         }
 
     def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
