@@ -1408,3 +1408,9 @@ def test_restore_reference_process_globals_ignores_non_int_compute_sm_count(monk
     model_valid = ReferenceModel.__new__(ReferenceModel)
     model_valid.__setstate__({"_compute_sm_count": 132})
     assert sms_calls == [132]
+
+
+def test_reference_rounds_reject_single_request_minimum_survival(options):
+    parameters = replace(PreparationConfig().parameters, single_request_min_survival=.45)
+    with pytest.raises(ValueError, match="not implemented for SM103"):
+        PreparationConfig(devices=(0,), sm103=options, parameters=parameters)
