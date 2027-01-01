@@ -245,7 +245,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (rank-1 or schema-v2 subspace) steering attention and shared-expert (SM120/SM121) or combined FFN (SM103) outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     engram_presharded: str | None = param(
@@ -720,8 +720,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.engram_presharded is not None:
             engram_manifest = Path(self.engram_presharded).expanduser()
             if not engram_manifest.is_file():
@@ -949,9 +947,10 @@ class DeepSeek41Parameters(RecipeParameters):
             and _trellismx_sidecar_bytes(context.checkpoint) is None
             and self.resolve_policy(context).memory.tight_vram_export
         ):
-            # TP=3 all-resident (HOT=384) CSF MXFP4 on 96 GiB SM120 GPUs reserves physical
-            # headroom via tight tuning growth + VMM scratch splitting; drop base planning
-            # headroom so large chunks (up to PREFILL=18432) preserve >= 2.1M KV tokens.
+            # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120
+            # PCIe and 128 GiB SM121 RoCE) reserves physical headroom via tight tuning
+            # growth + VMM scratch splitting (plus integrated host headroom on SM121);
+            # drop base planning headroom so large chunks preserve KV capacity.
             return 0
         if (
             not self.tiered_moe_offload.enabled
@@ -1467,6 +1466,7 @@ RECIPE = Recipe(
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
+    verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
     ranks=_rank_costs_table(3_043_840),
