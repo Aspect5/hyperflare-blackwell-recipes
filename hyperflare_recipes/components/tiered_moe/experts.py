@@ -986,8 +986,8 @@ class PreparedTieredRoutedExperts:
                 self._bvt33_w1_offsets_1,
                 self._bvt33_w2_offsets_1,
             )
-            # The binder consumes physical IDs. Only the expert computation uses
-            # the expanded routes, shared by both passes.
+            # The binders read physical experts from the active list. Both
+            # compute passes use the same routes, expanded for joined atoms.
             stage_ids, stage_weights = self._bvt33_routes(local_ids, local_weights)
             out_hits = self.staged(
                 source,
@@ -995,8 +995,9 @@ class PreparedTieredRoutedExperts:
                 stage_weights,
                 skip_zero_scatter=False,
             )
-            # Wait for cold misses and bind ONLY misses (>= 0), setting hits to -1.
-            # Passing out_hits as pred_order_dep enforces Pass 1 -> Wait -> Pass 2 order in FX/AOT.
+            # The wait declares a read of out_hits and a write to the IDs
+            # the miss pass consumes. Joined atoms use a separate ID tensor,
+            # so a dependency on local_ids alone would miss that edge.
             _op_wait_and_bind_bvt33(
                 rt.dir_meta,
                 rt._state_reads,
@@ -1008,7 +1009,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_atom_bytes,
                 self._bvt33_w1_offsets_0,
                 self._bvt33_w2_offsets_0,
-                local_ids,
+                stage_ids,
                 out_hits,
                 self._layer_handle,
                 E,
@@ -1019,9 +1020,10 @@ class PreparedTieredRoutedExperts:
                 early_state,
             )
             if early_state is not None and early_stream is not None:
-                self._keep_early(early_state, local_ids, auxiliary_stream=early_stream, wait_main=1)
+                self._keep_early(early_state, stage_ids, auxiliary_stream=early_stream, wait_main=1)
             _sync_eager_cuda_stream(source)
-            # Pass 2 (AFTER DMA wait): accumulate cold misses into out_hits (< 1 us exit when 0 misses).
+            # Among active experts only misses have valid offsets. With no
+            # misses the accumulation preserves out_hits.
             return self.staged(
                 source,
                 stage_ids,

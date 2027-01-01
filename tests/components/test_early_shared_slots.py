@@ -210,10 +210,13 @@ def test_early_bvt_binds_physical_ids_and_computes_both_atoms(tmp_path, monkeypa
         source, ids, weights, layer.runtime.feat_scratch, early_state=early, early_stream=layer.stream_handle,
     )
     wait = dict(calls)["_op_wait_and_bind_bvt33"]
-    assert wait[10] is ids and wait[-1] is early
+    assert wait[-1] is early
     assert calls.names()[-3:] == ["_op_wait_and_bind_bvt33", "_op_early_keep", "experts"]
     passes = [args for name, args in calls if name == "experts"]
     assert len(passes) == (2 if two_pass else 1)
+    assert wait[10] is (passes[-1][0] if two_pass else ids)
+    if two_pass:
+        assert dict(calls)["_op_bind_bvt33_hits"][9] is ids
     for expanded, scales in passes:
         assert expanded.tolist() == [[0, EXPERTS - 1, -1, -1, EXPERTS, 2 * EXPERTS - 1, -1, -1]] * rows
         assert torch.equal(scales, weights.repeat(1, 2))
