@@ -1215,6 +1215,7 @@ class TieredMoeConfig:
     predictor_weights_path: Path | None = None
     s_active_decode: int = 96
     s_active_prefill: int = 128
+    staging_limit: int | None = field(default=None, kw_only=True)
     max_decode_tokens: int = 8
     is_sigmoid_router: bool = False
     router_score_mode: str | None = None  # "softmax", "sigmoid", or "sqrtsoftplus"
@@ -1264,6 +1265,13 @@ class TieredMoeConfig:
             raise ValueError("staging capacities must be positive")
         if self.s_active_max > 256:
             raise ValueError("staging capacity must not exceed 256")
+        if self.staging_limit is not None:
+            # Keep room for one token's routes and two nonempty prefill waves.
+            minimum = max(2, self.top_k)
+            if type(self.staging_limit) is not int or not minimum <= self.staging_limit <= 256:
+                raise ValueError(f"--offload-staging-limit must be an integer from {minimum} to 256")
+            object.__setattr__(self, "s_active_decode", min(self.s_active_decode, self.staging_limit))
+            object.__setattr__(self, "s_active_prefill", min(self.s_active_prefill, self.staging_limit))
         if self.s_active_max + self.early_slots > 256:
             raise ValueError("early copies with shared slots need a staging capacity of at most 254")
         if self.early_slots and self.include_mtp:
@@ -1282,6 +1290,17 @@ class TieredMoeConfig:
         return max(self.s_active_decode, self.s_active_prefill)
 
     @property
+    def prefill_wave_cap(self) -> int:
+        return max(1, min(self.num_experts, self.s_active_max) // 2)
+
+    @property
+    def min_bypass(self) -> int:
+        # Wider batches take the tiled path. One decode pass or two prefill
+        # waves fit even when the limit is below eight tokens' worth of routes.
+        slots = max(self.s_active_max, self.top_k * 8)
+        return slots if self.staging_limit is None else min(slots, self.staging_limit)
+
+    @property
     def early_slots(self) -> int:
         """Temporary slots kept free for early copies: one for the running layer, one for the next."""
         return 2 if self.share_expert_slots and self.predictor_mode == "direct-one" else 0
@@ -1293,7 +1312,7 @@ class TieredMoeConfig:
         Early copies use the last temporary slots. They count towards both numbers, so a pool that cannot
         hold a full step and the early copies keeps per-layer slots.
         """
-        return max(self.s_active_max, self.top_k * 8) + self.early_slots, self.s_active_max + self.early_slots
+        return self.min_bypass + self.early_slots, self.s_active_max + self.early_slots
 
 
 @dataclass(frozen=True)

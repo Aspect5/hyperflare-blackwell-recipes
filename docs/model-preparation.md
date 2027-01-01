@@ -241,6 +241,25 @@ alongside universal `ignition` flags (`--max-concurrency`,
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
   default to `csf`; `qwen38`, `qwen4_35b`, `step5`, `minimax_m3`, `inkling2`,
   `inkling2_mini`, `mistral5` opt in).
+- **`--offload-staging-limit N`** caps decode and prefill staging separately
+  on each rank of the `--enable-offload` deployment. Use an integer from
+  `max(2, top_k)` through 256, where `top_k` is the number of routed experts
+  per token. Each capacity is the smaller of the limit and the recipe
+  default. Omitting the flag keeps both defaults.
+
+  The temporary slots hold one decode pass or two consecutive prefill
+  waves. A smaller limit can leave more of the device pool for persistent
+  experts. It can also add passes and change floating-point reduction order.
+  With 128 slots and six routes per token, `--offload-staging-limit 96` still
+  fits 16 rows in one BVT v4.1 decode pass. A limit of 16 sends that batch
+  through tiled execution. The limit preserves checkpoint precision and
+  request concurrency.
+
+  Tiled passes skip lookahead. TrellisMX and BVT v4.1 can also run a
+  single pass without lookahead when the routes fit but the predictor
+  cannot process that many rows. With shared slots and `direct-one`, the
+  directory reserves two additional slots for early copies. For example,
+  a 96-slot staging limit then reserves 98 temporary slots at startup.
 - **`--online-mxfp8` / `--online-mxfp8-scope`:** Converts eligible BF16
   projections to MXFP8 at load time (scope choices are recipe-specific).
 - **`--draft-head-quantization` / `--draft-body-quantization` /

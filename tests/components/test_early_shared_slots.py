@@ -44,6 +44,17 @@ def test_only_sharing_with_direct_one_keeps_two_more_slots(tmp_path, share, mode
         TOP_K * 8 + early, 8 + early)
 
 
+@pytest.mark.parametrize("limit", [6, 48, 96])
+def test_staging_limit_excludes_both_early_copy_slots(tmp_path, limit):
+    config = TieredMoeConfig(
+        40, 384, 5120, 1152, 6, tmp_path, predictor_mode="direct-one", share_expert_slots=True,
+        s_active_decode=128, s_active_prefill=128, staging_limit=limit,
+    )
+    assert config.startup_slots == (limit + 2, limit + 2)
+    assert config.s_active_decode == config.s_active_prefill == config.min_bypass == limit
+    assert config.prefill_wave_cap * 2 == limit
+
+
 def test_early_slots_must_fit_the_staging_limit_and_reject_an_offloaded_draft_layer(tmp_path):
     assert _config(tmp_path, s_active_prefill=254).startup_slots == (256, 256)
     with pytest.raises(ValueError, match="at most 254"):

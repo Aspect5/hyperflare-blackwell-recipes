@@ -143,12 +143,12 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
         dict_key="offload_share_expert_slots",
         scope=ParameterScope.DEPLOYMENT,
         default_label="disabled",
-        help="with --enable-offload on single-extent TrellisMX or BVT v4.1 experts: let resident expert slots of equal size "
-             "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
-             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies "
-             "except those of --offload-predictor direct-one; "
-             "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
-             "fewer than the experts one step can use",
+        help="allow equal-size expert slots to move between layers on one GPU with --enable-offload. "
+             "Use single-extent TrellisMX or one- or two-atom BVT v4.1 experts. "
+             "Ranks reflect the rounds that used each expert, halving in weight every 32 rounds. "
+             "Rounds of at most 64 rows retain copied experts. Only --offload-predictor direct-one "
+             "can issue lookahead copies. Per-layer slots stay in use when host RAM cannot hold every "
+             "expert or temporary slots cannot hold the experts one step can use",
     )
 
     def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:

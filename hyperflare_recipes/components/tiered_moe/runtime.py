@@ -572,7 +572,7 @@ class TieredMoeRuntime:
             + config.ring_capacity * async_transfer.COMMAND_BYTES
             + config.completion_slots * 8
         )
-        self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
+        self.prefill_wave_cap = config.prefill_wave_cap
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
@@ -2096,6 +2096,7 @@ class TieredMoeAttachment:
             predictor_weights_path=weights_path,
             placement_profile=getattr(params, "placement_profile", None),
             placement_sha256=getattr(params, "placement_sha256", None),
+            staging_limit=getattr(params, "staging_limit", None),
             s_active_decode=s_active_decode,
             s_active_prefill=s_active_prefill,
             max_decode_tokens=max_decode_tokens,
@@ -2153,6 +2154,8 @@ class TieredMoeAttachment:
         }
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if getattr(params, "staging_limit", None) is not None:
+            fields["tiered_moe_staging_limit"] = str(params.staging_limit)
         if getattr(params, "placement_sha256", None) is not None:
             fields["tiered_moe_placement_sha256"] = params.placement_sha256
         if getattr(params, "share_expert_slots", False):
