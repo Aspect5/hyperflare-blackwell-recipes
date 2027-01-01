@@ -76,6 +76,7 @@ class _Calls(list):
         for name in (
             "_op_demand_and_remap", "_op_fork_direct_prefetch", "_op_early_keep", "_op_wait_and_bind_p8", "_op_early_publish",
             "_op_trellis_tiled_plan", "_op_trellis_tiled_wave_prepare", "_op_add_bf16_if_active",
+            "_op_start_p8_routes", "_op_finish_p8_routes",
         ):
             monkeypatch.setattr(experts_mod, name, lambda *args, _name=name, **kwargs: self.append((_name, args)))
 
@@ -131,10 +132,19 @@ def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="dir
     return experts, (source, ids, weights), early
 
 
-def _run_layer(tmp_path, monkeypatch, layer, *, share=True, mode="direct-one", rows=8, **call):
+def _order_routes(experts):
+    """What the finalizer sets when the tuned plan keeps one FP32 result per route."""
+    assert experts._can_order_routes()
+    experts.staged = SimpleNamespace(workspace_nbytes=4096, plan=SimpleNamespace(handle=41))
+    experts._ordered_plan = True
+
+
+def _run_layer(tmp_path, monkeypatch, layer, *, share=True, mode="direct-one", rows=8, ordered=False, **call):
     calls = _Calls()
     calls.install(monkeypatch)
     experts, inputs, early = _prepare_layer(tmp_path, monkeypatch, layer, calls, share=share, mode=mode, rows=rows)
+    if ordered:
+        _order_routes(experts)
     experts(*inputs, **call)
     return calls, early
 
@@ -178,6 +188,26 @@ def test_a_step_asks_for_the_next_expert_before_its_own_experts_run(tmp_path, mo
     # The kept copy reads bytes that may arrive during this step, so it waits for the wave's fence.
     assert args["_op_early_keep"][-5:-2] == (layer, EXPERTS, 77) and args["_op_early_keep"][-1] == 1
     assert args["_op_early_publish"][-4:-1] == (layer, EXPERTS, 0)
+
+
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
+@pytest.mark.parametrize("layer", [0, LAYERS - 1])
+def test_a_step_adds_its_routes_once(tmp_path, monkeypatch, layer, rows):
+    calls, _ = _run_layer(tmp_path, monkeypatch, layer, rows=rows, ordered=True)
+    last = layer == LAYERS - 1
+    assert calls.names() == [
+        "_op_trellis_tiled_plan", *([] if last else ["_op_fork_direct_prefetch"]), "_op_start_p8_routes",
+        "_op_trellis_tiled_wave_prepare", *(["_op_finish_p8_routes", "_op_early_keep"] if last else
+                                            ["_op_early_keep", "_op_finish_p8_routes", "join"]), "_op_early_publish",
+    ]
+    args = dict(calls)
+    plan, start, wave, finish = (args[f"_op_{name}"] for name in (
+        "trellis_tiled_plan", "start_p8_routes", "trellis_tiled_wave_prepare", "finish_p8_routes"))
+    # The first pass takes the plan's hits, the second the wave's misses, in the same scratch.
+    assert any(a is start[1] for a in plan) and any(a is start[2] for a in plan)
+    assert finish[1] is start[1] and finish[2] is start[2] and finish[7] is start[5]
+    assert any(a is finish[3] for a in wave) and any(a is finish[4] for a in wave)
+    assert start[5].numel() == 4096 + rows * TOP_K * HIDDEN * 4
 
 
 @pytest.mark.parametrize("rows", [2, 3, 8, 16])

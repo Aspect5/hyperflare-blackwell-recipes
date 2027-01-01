@@ -181,8 +181,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   every expert or when there are fewer temporary slots than experts one step
   can use; startup prints the reason. Steps of two or more rows compute
   the experts already on the GPU while missing ones are copied, then add a
-  second pass for the rest in BF16, so the last bits of an answer can depend
-  on which experts were already there. Incompatible with `--mixed-prefill` and
+  second pass for the rest. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`.
 
   `--offload-predictor direct-one` projects up to 16 live decode rows
@@ -205,10 +204,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   slots, each the size of the largest expert, one for the running layer and
   one for the next. A right guess is used from its temporary slot. If the
   layer's replacement rule also gives that expert a resident slot, the bytes
-  are copied there on the GPU, so they cross the host link once. A guess never
-  evicts a resident expert. Steps of 2 to 16 rows are tiled in this mode: the
-  guess is sent before the resident experts run, and one later pass runs the
-  experts that were still being copied. A one-row step waits for its copies first. A wrong guess keeps its temporary slot until its
+  are copied there on the GPU, so they cross the host link once. A guess
+  never evicts a resident expert. Steps of 2 to 16 rows are tiled in this
+  mode: the guess is sent before the resident experts run, and one later
+  pass runs the experts that were still being copied. A one-row step waits
+  for its copies first. A wrong guess keeps its temporary slot until its
   copy lands, and the last layer waits for any that are left. An export with
   an offloaded draft layer is refused.
 
@@ -244,9 +244,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   all contributions in their original order and rounds to BF16 once.
   The extra route plane uses four bytes per hidden element per route
   (960 KiB for eight rows, six routes per row and 5,120 hidden elements).
-  Both calls run even when every route is resident. Other plans, one-row
-  decode, larger batches and tiled prefill keep the single-pass or tiled
-  schedule for their shape.
+  Both calls run even when every route is resident. Tiled steps of up to 16
+  rows use the same two calls when one wave holds all of their possible
+  misses, so the pass that computes a route doesn't affect the result. With
+  `--offload-share-expert-slots`, steps of two to eight rows are tiled as
+  well. Other plans, one-row decode, larger
+  batches and tiled prefill keep the schedule for their shape.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

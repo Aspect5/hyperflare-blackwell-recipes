@@ -13,7 +13,7 @@ import torch
 
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from hyperflare_recipes.components.tiered_moe.ordered_p8 import _restore
+from hyperflare_recipes.components.tiered_moe.ordered_p8 import MAX_ORDERED_ROWS, _restore
 
 
 def _bind(slot_words: torch.Tensor, part_offsets: torch.Tensor, bound_offsets: torch.Tensor) -> None:
@@ -41,7 +41,7 @@ def use_ordered_bvt(experts, rows, top_k, hidden, part_offsets, bound_offsets) -
             return False  # TrellisMX, or a FlashInfer build without caller-owned route planes
         spec = runtime.launch_spec(state.config)
         if (
-            not 2 <= rows <= 8 or (runtime.topk, runtime.hidden) != (top_k, hidden) or hidden % 8
+            not 2 <= rows <= MAX_ORDERED_ROWS or (runtime.topk, runtime.hidden) != (top_k, hidden) or hidden % 8
             or spec.arm in ("ws_fp16", "ws_f32") or rows > spec.regime1_max_m
         ):
             return False

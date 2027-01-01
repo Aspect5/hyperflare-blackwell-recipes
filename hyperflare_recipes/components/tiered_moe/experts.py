@@ -49,6 +49,7 @@ from hyperflare_recipes.components.tiered_moe.ordered_bvt import (
 from hyperflare_recipes.components.tiered_moe.ordered_p8 import (
     _op_finish_p8_routes,
     _op_start_p8_routes,
+    MAX_ORDERED_ROWS,
     use_ordered_p8,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
@@ -877,14 +878,64 @@ class PreparedTieredRoutedExperts:
         assert self.staged is not None
         return (self.staged,) if self._other_half is None else (self.staged, self._other_half)
 
-    def _can_order_routes(self) -> bool:
-        """True when resident experts can run while this layer's copies are still in flight."""
-        # With shared slots the demand kernel returns only after every copy has landed, so a
-        # second pass would never have any routes.
-        return (
-            self._has_size_classes and not self.is_tiled_prefill and 2 <= self.tokens <= 8
-            and not getattr(self.runtime.config, "share_expert_slots", False)
+    def _start_routes(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """Compute the routes whose experts are resident. Returns the per-route results."""
+        assert self.staged is not None
+        # TrellisMX adds one FP32 plane. BVT needs two FP16 planes for each prepared call.
+        planes = 1 if self._part_offsets is None else len(self._bvt_experts())
+        arena = torch.empty(
+            self.staged.workspace_nbytes + planes * ids.numel() * source.size(1) * 4,
+            dtype=torch.uint8, device=source.device,
         )
+        if self._part_offsets is None:
+            _op_start_p8_routes(
+                source, ids, weights, self._layer_w13_base_upload, self._layer_w2_base, arena, self.staged.plan.handle,
+            )
+        else:
+            _op_start_bvt_routes(
+                source, ids, self._layer_w13_base_upload, self._part_offsets, self._layer_w2_base, arena,
+                [p.plan.handle for p in self._bvt_experts()],
+            )
+        return arena
+
+    def _finish_routes(
+        self, source: torch.Tensor, ready_ids: torch.Tensor, ready_weights: torch.Tensor,
+        late_ids: torch.Tensor, late_weights: torch.Tensor, arena: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute the other routes, then add all of them once, in their original order."""
+        assert self.staged is not None
+        output = torch.empty_like(source, memory_format=torch.contiguous_format)
+        if self._part_offsets is None:
+            _op_finish_p8_routes(
+                source, ready_ids, ready_weights, late_ids, late_weights, self._layer_w13_base_upload,
+                self._layer_w2_base, arena, output, self.staged.plan.handle,
+            )
+        else:
+            _op_finish_bvt_routes(
+                ready_ids, ready_weights, late_ids, late_weights, self._layer_w13_base_upload,
+                self._part_offsets, self._layer_w2_base, arena, output,
+                [p.plan.handle for p in self._bvt_experts()],
+            )
+        return output
+
+    @property
+    def _tiled_wave_cap(self) -> int:
+        """Misses a tiled TrellisMX step handles at once."""
+        experts = self.runtime.config.num_experts
+        max_active = min(experts, self.tokens * self.top_k)
+        if self._atoms_per_expert <= 1 and max_active <= self.runtime.config.s_active_max:
+            # The bypass ring holds every expert the step can miss, so one wave is enough.
+            return max_active
+        return max(1, min(experts, int(self.runtime.prefill_wave_cap)))
+
+    def _can_order_routes(self) -> bool:
+        """True when two complementary passes cover the step: a narrow single pass, or a tiled step of one wave."""
+        if not self._has_size_classes or not 2 <= self.tokens <= MAX_ORDERED_ROWS:
+            return False
+        if self.is_tiled_prefill:
+            return self._tiled_wave_cap >= min(self.runtime.config.num_experts, self.tokens * self.top_k)
+        # With shared slots, a narrow step has every copy before the split, so a second pass has nothing to do.
+        return self.tokens <= 8 and not getattr(self.runtime.config, "share_expert_slots", False)
 
     def _finalize_ordered_p8(self) -> None:
         if self._part_offsets is not None:
@@ -1214,22 +1265,7 @@ class PreparedTieredRoutedExperts:
                         local_ids, local_weights, finish_ids, finish_weights, rt.prefill_active_flag,
                         self._layer_handle, E, rt.cache_dir,
                     )
-                    route_bytes = local_ids.numel() * source.size(1) * 4
-                    # TrellisMX adds one FP32 plane. BVT needs two FP16 planes for each prepared call.
-                    planes = 1 if self._part_offsets is None else len(self._bvt_experts())
-                    resident = torch.empty(
-                        self.staged.workspace_nbytes + planes * route_bytes, dtype=torch.uint8, device=source.device,
-                    )
-                    if self._part_offsets is None:
-                        _op_start_p8_routes(
-                            source, local_ids, local_weights, self._layer_w13_base_upload,
-                            self._layer_w2_base, resident, self.staged.plan.handle,
-                        )
-                    else:
-                        _op_start_bvt_routes(
-                            source, local_ids, self._layer_w13_base_upload, self._part_offsets,
-                            self._layer_w2_base, resident, [p.plan.handle for p in self._bvt_experts()],
-                        )
+                    resident = self._start_routes(source, local_ids, local_weights)
                     wait_op = _op_wait_and_bind_p8_late
                     wait_extra = (resident, finish_weights)
                     wait_kw = {}  # The second pass binds the parts itself.
@@ -1243,19 +1279,9 @@ class PreparedTieredRoutedExperts:
                 )
                 if ordered:
                     assert resident is not None
-                    output = torch.empty_like(source, memory_format=torch.contiguous_format)
-                    if self._part_offsets is None:
-                        _op_finish_p8_routes(
-                            source, local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
-                            self._layer_w2_base, resident, output, self.staged.plan.handle,
-                        )
-                    else:
-                        _op_finish_bvt_routes(
-                            local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
-                            self._part_offsets, self._layer_w2_base, resident, output,
-                            [p.plan.handle for p in self._bvt_experts()],
-                        )
-                    return output
+                    return self._finish_routes(
+                        source, local_ids, local_weights, finish_ids, finish_weights, resident,
+                    )
                 return self._run_p8(
                     source, local_ids, local_weights,
                     prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales,
@@ -1607,18 +1633,15 @@ class PreparedTieredRoutedExperts:
                 rt.expert_rate_all, rt.rate_bytes, rt.num_classes, expected_experts=rt.config.num_layers * E,
             )
             max_active = min(E, self.tokens * self.top_k)
-            if self._atoms_per_expert <= 1 and max_active <= rt.config.s_active_max:
-                # The bypass ring holds every expert the step can miss, so one wave is enough.
-                wave_cap = max_active
-            else:
-                wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
+            wave_cap = self._tiled_wave_cap
             k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
             pass0_ids = torch.empty_like(ids)
             pass0_weights = torch.empty_like(weights)
             wave_ids = torch.empty_like(ids)
             wave_weights = torch.empty_like(weights)
             wave_n_cmds = getattr(rt, "prefill_wave_n_cmds", None)
-            part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
+            # The two ordered passes bind the parts themselves.
+            part_kw = {} if ordered or self._part_offsets is None else {"part_offsets": self._part_offsets}
             # Early copies need one wave: later waves would send copies beside the next guess.
             # Every layer of a round has the same rows, so a round uses them in all layers or none.
             tiled_early = early_state if self.tokens <= 16 and k_max == 1 else None
@@ -1667,13 +1690,16 @@ class PreparedTieredRoutedExperts:
                     rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_classes,
                     tiled_early,
                 )
-            out = self._run_p8(
-                source,
-                pass0_ids,
-                pass0_weights,
-                prequant_a_values=prequant_a_values,
-                prequant_a_scales=prequant_a_scales,
-            )
+            if ordered:
+                out = self._start_routes(source, pass0_ids, pass0_weights)
+            else:
+                out = self._run_p8(
+                    source,
+                    pass0_ids,
+                    pass0_weights,
+                    prequant_a_values=prequant_a_values,
+                    prequant_a_scales=prequant_a_scales,
+                )
             wave_dev_pool = rt.device_pool if self._atoms_per_expert > 1 else None
             wave_unpack_scratch = rt.trellis_unpack_scratch if self._atoms_per_expert > 1 else None
             wave_writeback = 1 if self._atoms_per_expert > 1 else 0
@@ -1721,6 +1747,10 @@ class PreparedTieredRoutedExperts:
                     self._keep_early(
                         tiled_early, wave_ids, auxiliary_stream=self.stream_handle, after_current_stream=1
                     )
+                if ordered:
+                    # Copy timing decides the pass of a route, but not its place in the one sum.
+                    out = self._finish_routes(source, pass0_ids, pass0_weights, wave_ids, wave_weights, out)
+                    break
                 part = self._run_p8(
                     source,
                     wave_ids,

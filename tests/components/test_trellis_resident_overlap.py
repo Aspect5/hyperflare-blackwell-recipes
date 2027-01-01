@@ -164,11 +164,16 @@ def spec():
     )
 
 
-@pytest.mark.parametrize("rows,tiled,shared", [
-    (1, False, False), (2, False, False), (5, False, False), (8, False, False), (9, False, False),
-    (4, True, False), (4, False, True),
+@pytest.mark.parametrize("rows,tiled,share,active_max,eligible", [
+    (1, False, False, 128, False), (2, False, False, 128, True), (5, False, False, 128, True),
+    (8, False, False, 128, True), (9, False, False, 128, False),
+    # Shared slots wait for every copy before a narrow step splits.
+    (8, False, True, 128, False),
+    # A tiled step qualifies when one wave holds all of its misses: 6 routes per row.
+    (1, True, True, 128, False), (4, True, True, 128, True), (9, True, True, 128, True), (16, True, True, 128, True),
+    (16, True, False, 128, True), (17, True, True, 128, False), (16, True, True, 64, False),
 ])
-def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, shared):
+def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, share, active_max, eligible):
     from b12x.moe._shared.p8.plan import p8_scratch_layout_for
     from hyperflare_recipes.components.tiered_moe import experts, ordered_p8
 
@@ -187,13 +192,17 @@ def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, shared):
     p = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
     p.staged = _State(functional=prepare, plan=_State(handle=42))
     p._has_size_classes, p.is_tiled_prefill, p.tokens = True, tiled, rows
-    p.runtime = _State(config=_State(share_expert_slots=shared))
+    p._atoms_per_expert = 1
+    p.runtime = _State(
+        prefill_wave_cap=active_max // 2,
+        config=_State(num_experts=384, s_active_max=active_max, share_expert_slots=share),
+    )
     p.preparation_arena = workspace
     p.top_k, p._hidden_size = spec.topk, spec.hidden
     p._layer_w13_base_upload, p._layer_w2_base = object(), object()
     p.functional(session=owner)
     assert not p._ordered_plan and calls.pop(0) == "prepared"
-    if tiled or shared or not 2 <= rows <= 8:
+    if not eligible:
         assert not calls
         return
 
@@ -211,12 +220,12 @@ def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, shared):
         assert p._ordered_plan is expected
 
 
-@pytest.mark.parametrize("rows", range(2, 9))
+@pytest.mark.parametrize("rows", [*range(2, 10), 16])
 def test_p8_route_storage(spec, rows):
     from b12x.moe._shared.p8.plan import p8_scratch_layout_for
     from hyperflare_recipes.components.tiered_moe.ordered_p8 import _windows, ordered_p8_layout
 
-    assert ordered_p8_layout(spec, 1) is None and ordered_p8_layout(spec, 9) is None
+    assert ordered_p8_layout(spec, 1) is None and ordered_p8_layout(spec, 17) is None
     size = p8_scratch_layout_for(spec, rows).nbytes
     extra = rows * spec.topk * spec.hidden * 4
     slab = torch.full((size + extra + 512,), 13, dtype=torch.uint8)

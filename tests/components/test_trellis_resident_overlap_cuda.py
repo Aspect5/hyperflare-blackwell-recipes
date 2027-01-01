@@ -123,7 +123,10 @@ def _p8_inputs(path, experts):
 
 
 def test_ordered_overlap_native_p8(kernel_cache, tmp_path, monkeypatch):
-    """Replay delayed copies and compare every output bit to one call of the same prepared plan."""
+    """Replay delayed copies and compare every output bit to one call of the same prepared plan.
+
+    Above eight rows, production splits the routes in the tiled planner. The two passes and the sum are these.
+    """
     from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
     from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, P8TensorSource, in_tree_p8_backend
     from ignition.preparation.scratch import ScratchArena
@@ -134,7 +137,7 @@ def test_ordered_overlap_native_p8(kernel_cache, tmp_path, monkeypatch):
 
     experts, top_k, hidden, inter = 16, 6, 5120, 2304
     tensors, meta, rates, sizes, slabs = _p8_inputs(tmp_path, experts)
-    h = _Decode(kernel_cache, 8, top_k, hidden, sizes, rates)
+    h = _Decode(kernel_cache, 16, top_k, hidden, sizes, rates)
     device = h.pool.device
     try:
         p = h.layer
@@ -151,9 +154,9 @@ def test_ordered_overlap_native_p8(kernel_cache, tmp_path, monkeypatch):
         )
         h.reset(())
         gen = torch.Generator(device=device).manual_seed(2938)
-        source = (torch.randn(8, hidden, device=device, generator=gen) * 0.125).bfloat16()
-        ids = (torch.arange(8 * top_k, dtype=torch.int32, device=device) % experts).reshape(8, top_k)
-        weights = torch.randn((8, top_k), device=device, generator=gen).softmax(dim=1)
+        source = (torch.randn(16, hidden, device=device, generator=gen) * 0.125).bfloat16()
+        ids = (torch.arange(16 * top_k, dtype=torch.int32, device=device) % experts).reshape(16, top_k)
+        weights = torch.randn((16, top_k), device=device, generator=gen).softmax(dim=1)
         valid = torch.full((1,), 8, dtype=torch.int32, device=device)
         start = dispatch._op_start_p8_routes
 
@@ -175,7 +178,7 @@ def test_ordered_overlap_native_p8(kernel_cache, tmp_path, monkeypatch):
                     source[:rows], attached, ids[:rows], weights[:rows], torch.empty_like(source[:rows]),
                     session=session, name=f"ordered_{rows}", workspace=arena,
                 ).functional(session=session)
-                for rows in range(2, 9)
+                for rows in (*range(2, 9), 9, 12, 16)
             }
             session.tune(show_progress=False)
             session.freeze()
