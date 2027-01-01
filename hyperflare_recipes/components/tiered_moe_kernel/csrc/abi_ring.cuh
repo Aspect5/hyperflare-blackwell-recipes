@@ -318,7 +318,7 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 //   [9]=next_cookie, [10]=current_epoch, [11]=comp_cursors (lo32=demand, hi32=bg), [12]=full_resident_flag,
 //   [13]=vram_hits_stat, [14]=ram_hits_stat, [15]=nvme_misses_stat
 //   Note: is_varrate_disjoint_pool() relies on tiered_moe_init_varrate_kernel() setting
-//   vram_slot_byte_off[bypass_base] == vram_used_bytes and dir_meta[12] == full_resident_flag.
+//   the persistent byte span between slot zero and the bypass base.
 // Per layer l (offset 16 + 4*l):
 //   [0]=vram_base, [1]=vram_cap, [2]=ram_base, [3]=ram_cap
 
@@ -392,7 +392,7 @@ __device__ __forceinline__ int64_t varrate_clean_ring(int64_t vr_cap, bool minim
 
 // Exact zero-ABI detector for variable-rate disjoint RAM mode (`!ram_inclusive`):
 // `tiered_moe_init_varrate_kernel` sets `ram_inclusive = true` iff `host_pool_bytes >= vram_used_bytes`
-// and `max_ram_slots >= bypass_base`, in which case `vram_slot_byte_off[bypass_base] == vram_used_bytes`
+// and `max_ram_slots >= bypass_base`, where the byte count excludes any fixed draft prefix
 // and `dir_meta[4] >= bypass_base`.
 __device__ __forceinline__ bool is_varrate_disjoint_pool(
     const ControlHeader* hdr,
@@ -404,7 +404,7 @@ __device__ __forceinline__ bool is_varrate_disjoint_pool(
     const int64_t bypass_cap = dir_meta[6];
     const int64_t total_ram = dir_meta[4];
     if (bypass_base <= 0 || bypass_cap <= 0 || total_ram <= 0) return false;
-    return (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]))
+    return (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base] - vram_slot_byte_off[0]))
         || (total_ram < bypass_base);
 }
 

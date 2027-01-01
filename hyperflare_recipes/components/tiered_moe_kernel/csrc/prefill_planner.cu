@@ -913,7 +913,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
         const int entry = cold_experts[w_start + i];
         const int e = entry % SMEM_CAP;
         const int reserved = expert_pool::reserved(entry, SMEM_CAP);
-        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || reserved >= bypass_base))) __trap();
+        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || !expert_pool::resident(dir_meta, reserved)))) __trap();
         const int idx = layer * E + e;
 
         if (arriving && arriving->index == idx) {
@@ -1194,8 +1194,8 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
             early::check_layout(dir_meta, layer, E);
             if (wave_cap > dir_meta[6] - 2 || min(E, T_cap * top_k) > wave_cap ||
                 (layer == 0 && (early_state[0].phase || early_state[1].phase))) __trap();
-        } else if (tid == 0 && (vram_slot_comp[dir_meta[3] - 1] >= 0 ||
-                                vram_slot_comp[dir_meta[3] - 2] >= 0)) {
+        } else if (tid == 0 && (vram_slot_comp[expert_pool::extra_base(dir_meta) - 1] >= 0 ||
+                                vram_slot_comp[expert_pool::extra_base(dir_meta) - 2] >= 0)) {
             // Without early copies, tiled demand borrows the full bypass area.
             __trap();
         }
@@ -1209,7 +1209,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
             const int host = ram_slot[idx], slot = vram_slot[idx];
             if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0 ||
                 host < 0 || host >= dir_meta[4] || ram_owner[host] != e ||
-                (slot >= 0 && (slot >= dir_meta[5] || vram_owner[slot] != idx ||
+                (slot >= 0 && (!expert_pool::resident(dir_meta, slot) || vram_owner[slot] != idx ||
                                vram_slot_comp[slot] >= 0 ||
                                (vram_slot_needs_unpack && vram_slot_needs_unpack[slot])))) __trap();
         }
@@ -1486,7 +1486,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
         const int entry = cold_experts[w_start + u];
         const int e = entry % SMEM_CAP;
         const int reserved = expert_pool::reserved(entry, SMEM_CAP);
-        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || reserved >= dir_meta[5]))) __trap();
+        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || !expert_pool::resident(dir_meta, reserved)))) __trap();
         const int idx = layer * E + e;
         const int32_t s = wave_slots[base_off + u];
         const int32_t cs = wave_comp[base_off + u];

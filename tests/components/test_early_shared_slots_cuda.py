@@ -42,13 +42,16 @@ class _EarlyHarness(_Harness):
         self.kind = kind
         super().__init__(mod, share=True, layers=LAYERS, early_slots=2)
         assert self.state[2][6].item() == ACTIVE + 2
+        self._start_early()
+
+    def _start_early(self):
         self.early = torch.zeros((2, EARLY_STATE_WORDS), dtype=torch.int64, device=self.device)
         self.aux = torch.cuda.Stream(device=self.device)
         self.hidden = torch.ones((16, HIDDEN), dtype=torch.bfloat16, device=self.device)
         self.scores = torch.empty((16 * EXPERTS,), dtype=torch.float32, device=self.device)
         # Load every kernel while no copy is outstanding, for the reason given in _Harness.
         # The larger rate has one resident per layer. Leave those slots untouched for admission.
-        self.round([self.residents(layer)[:1] for layer in range(LAYERS)], [None] * LAYERS)
+        self.round([self.residents(layer)[:1] or [-1] for layer in range(self.layers)], [None] * self.layers)
         self.worker.device_copies = 0
 
     def residents(self, layer: int) -> list[int]:
@@ -75,13 +78,13 @@ class _EarlyHarness(_Harness):
         tables = (torch.zeros((2 * EXPERTS,), dtype=torch.int64, device=self.device),
                   torch.zeros((EXPERTS,), dtype=torch.int64, device=self.device))
         router, valid = self._ask(layer + 1, guess)
-        s, c, a, last = self.state, self.canon, self.active, layer == LAYERS - 1
+        s, c, a, last = self.state, self.canon, self.active, layer == self.layers - 1
         assert not (last and guess is not None)
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
             self.mod.tiered_moe_demand_and_remap(
                 *s, ids, weights, None, out_ids, out_weights, *a[:5], layer, EXPERTS, ACTIVE, -1, 0,
-                *c, a[5], 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes, 2, 1,
+                *c, a[5], 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes, len(self.rate_bytes), 1,
                 early_state=self.early)
             if break_reservation:
                 self.early[layer & 1, 7] += 1  # the resident slot that demand reserved
@@ -91,7 +94,8 @@ class _EarlyHarness(_Harness):
             with torch.cuda.stream(self.aux):
                 self.mod.tiered_moe_direct_prefetch(
                     *s, self.hidden[:1], valid, self.scores, router, None, layer + 1, 1, None, None, -1, 0, 1, 2, 48,
-                    *c, 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes, 2,
+                    *c, 0, 0, 0, self.expected, self.vram_off, self.ram_off, self.rates, self.rate_bytes,
+                    len(self.rate_bytes),
                     one_expert_top_k=1, early_state=self.early)
                 self.mod.tiered_moe_early_keep(*keep)
         with torch.cuda.stream(self.stream):
@@ -124,7 +128,7 @@ class _EarlyHarness(_Harness):
         wave += [zeros(2 * ACTIVE, torch.int64), torch.full((2 * ACTIVE,), -1, dtype=torch.int32, device=self.device)]
         wave_cmds, tables = zeros(2 * ACTIVE, torch.uint8), (zeros(2 * EXPERTS, torch.int64), zeros(EXPERTS, torch.int64))
         router, valid = self._ask(layer + 1, guess)
-        s, c, last = self.state, self.canon, layer == LAYERS - 1
+        s, c, last = self.state, self.canon, layer == self.layers - 1
         assert not (last and guess is not None)
         sizes = self.vram_off, self.ram_off, self.rates, self.rate_bytes
         keep = (s[2], self.pool, self.early, self.vram_off, layer, EXPERTS)
@@ -138,7 +142,7 @@ class _EarlyHarness(_Harness):
             with torch.cuda.stream(self.aux):
                 self.mod.tiered_moe_direct_prefetch(
                     *s, self.hidden[:1], valid, self.scores, router, None, layer + 1, 1, None, None, -1, 0, 1, 2, 48,
-                    *c, 0, 0, 0, self.expected, *sizes, 2, one_expert_top_k=1, early_state=self.early)
+                    *c, 0, 0, 0, self.expected, *sizes, len(self.rate_bytes), one_expert_top_k=1, early_state=self.early)
         with torch.cuda.stream(self.stream):
             first = self._snapshot(tables)
             self.mod.tiered_moe_trellis_tiled_wave_prepare(
@@ -165,8 +169,8 @@ class _EarlyHarness(_Harness):
 
         def check(_held=held):
             hits, late = ({e for e in t.flatten().tolist() if e >= 0} for t in (hit_ids, out_ids))
-            assert not hits & late and hits | late == set(experts), "an expert was left out or used twice"
-            assert torch.equal(hit_weights + out_weights, weights)
+            assert not hits & late and hits | late == set(experts) - {-1}, "an expert was left out or used twice"
+            assert torch.equal(hit_weights + out_weights, torch.where(ids >= 0, weights, 0))
             self._check(layer, sorted(hits), first, "first pass")
             self._check(layer, sorted(late), second, "wave")
 
@@ -179,7 +183,7 @@ class _EarlyHarness(_Harness):
     def round(self, needs: list[list[int]], guesses: list[int | None]):
         """``guesses[l]`` is an expert of layer ``l``. Nothing asks for layer 0."""
         assert guesses[0] is None
-        checks = [self.layer(l, needs[l], guesses[l + 1] if l + 1 < LAYERS else None) for l in range(LAYERS)]
+        checks = [self.layer(l, needs[l], guesses[l + 1] if l + 1 < self.layers else None) for l in range(self.layers)]
         self.stream.synchronize()
         for check in checks:
             check()

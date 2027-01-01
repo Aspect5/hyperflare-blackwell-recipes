@@ -366,6 +366,13 @@ class DSparkWeights:
     confidence_head: torch.Tensor | None = None
     draft_head: object | None = None
 
+    def expert_matrices(self):
+        """Yield packed matrix views in allocation order, excluding scales."""
+        for layer in self.layers:
+            impl = layer.experts.experts._impl
+            yield impl.w1_fp4
+            yield impl.w2_fp4
+
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
              park_markov_embedding=None):
@@ -422,7 +429,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
-             tiered_packer=None, share_expert_slabs=False,
+             tiered_packer=None, share_expert_slabs=False, draft_lease_limit=0,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
@@ -491,10 +498,21 @@ class ModelWeights:
                 layers = tuple(loaded_layers)
             else:
                 layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            if draft_lease_limit:
+                from hyperflare_recipes.components.tiered_moe.draft_lease import DraftLease
+
+                # Two packed input projections and one packed output, two values per byte.
+                matrix_bytes = config.text["hidden_size"] * config.text["moe_intermediate_size"] // 2
+                nbytes = config.draft.layers * config.draft.experts * 3 * matrix_bytes
+                tiered_packer.draft_lease = DraftLease(
+                    active_core_storage(), tiered_packer, nbytes, draft_lease_limit,
+                )
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization,
                 park_markov_embedding=park_markov) if dspark else None
+            if draft_lease_limit:
+                tiered_packer.draft_lease.validate(draft.expert_matrices())
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
@@ -533,6 +551,19 @@ class ModelWeights:
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
         return result
+
+
+def resident_draft_weights(weights):
+    """Declare only resident draft tensors. The two matrix stacks live in the transfer channel."""
+    def resident_layer(layer):
+        impl = layer.experts.experts._impl
+        scales = {name: getattr(impl, name) for name in (
+            "a1_gscale", "w1_blockscale", "w1_alphas", "a2_gscale", "w2_blockscale", "w2_alphas", "nvfp4_csf",
+        )}
+        return replace(layer, experts=replace(layer.experts, experts=scales))
+
+    draft = replace(weights.draft, layers=tuple(resident_layer(layer) for layer in weights.draft.layers))
+    return replace(weights, draft=draft)
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
@@ -948,11 +979,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             and self.policy is not None
             and self.policy.memory.tight_vram_export
         )
+        packer = getattr(self, "tiered_packer", None)
+        lease = getattr(packer, "draft_lease", None) if draft else None
+        matrix_options = {"matrix_allocator": lease.matrix} if lease is not None else {}
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
-            shared_columns=None if bypass_shared else self._shared_reads())
+            shared_columns=None if bypass_shared else self._shared_reads(), **matrix_options)
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""

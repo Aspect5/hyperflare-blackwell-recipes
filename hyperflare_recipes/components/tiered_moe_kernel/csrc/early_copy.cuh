@@ -7,7 +7,7 @@
 
 namespace tiered_moe::early {
 
-// Each of the last two bypass slots holds at most one prediction. Demand
+// Each of the last two bypass slots (not of the lent slots behind them) holds at most one prediction. Demand
 // reads the prediction in place. Only the stream join releases the slot
 // and publishes a resident copy, if replacement gave it a destination.
 enum Phase : int64_t { empty, submitted, consumed };
@@ -32,11 +32,11 @@ inline Record* records(const torch::Tensor& state, const torch::Tensor& meta, in
 __device__ __forceinline__ void check_layout(const int64_t* meta, int layer, int experts) {
     if (layer < 0 || layer >= meta[0] || experts != meta[1] || meta[4] > INT32_MAX ||
         meta[4] != meta[0] * experts || meta[5] <= 0 || meta[6] < 2 ||
-        meta[3] > INT32_MAX || meta[3] != meta[5] + meta[6]) __trap();
+        meta[3] > INT32_MAX || meta[3] < meta[5] + meta[6]) __trap();
 }
 
 __device__ __forceinline__ int staging(const int64_t* meta, int layer) {
-    return int(meta[3]) - 2 + (layer & 1);
+    return expert_pool::extra_base(meta) - 2 + (layer & 1);
 }
 
 __device__ __forceinline__ bool fits(int64_t offset, int64_t bytes, uint64_t size) {
@@ -51,7 +51,7 @@ __device__ __forceinline__ void check_claim(
 ) {
     if (rec.phase != consumed || rec.step != meta[7] - 1 ||
         rec.index < 0 || rec.index >= meta[4] || rec.index / experts != layer ||
-        rec.slot != staging(meta, layer) || rec.reserved < -1 || rec.reserved >= meta[5] ||
+        rec.slot != staging(meta, layer) || rec.reserved < -1 || (rec.reserved >= 0 && !expert_pool::resident(meta, int(rec.reserved))) ||
         rec.reservation != rec.reserved + 2) __trap();
 }
 

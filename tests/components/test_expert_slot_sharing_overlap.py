@@ -54,6 +54,14 @@ int __shfl_down_sync(uint32_t, int value, int distance) {
     block.arrive_and_wait();
     return taken;
 }
+int __shfl_sync(uint32_t, int value, int lane) {
+    static int chosen;
+    if (threadIdx.x == lane) chosen = value;
+    block.arrive_and_wait();
+    const int taken = chosen;
+    block.arrive_and_wait();
+    return taken;
+}
 void __trap() { std::puts("trap"); std::exit(3); }
 int atomicOr(int* p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 struct ControlHeader { uint64_t ring_capacity, completion_slots, cmd_tail, cmd_head, host_pool_bytes, device_pool_bytes; };
@@ -72,21 +80,23 @@ bool wait_cookie(ControlHeader*, uint64_t*, uint32_t, uint64_t, bool);
 WORLD = r"""
 constexpr int L = LAYERS, E = 32, RATES = 2, TOP_K = 3, WAVE = WAVE_CAP, KEPT = 6, BYPASS = 16;
 constexpr int SLOTS = L * RATES * KEPT + BYPASS, GARBAGE = -7;
+// With a loan, slots behind the bypass ring point into a prefix of the pool, where the drafter's weights were.
+constexpr int LENT_BYTES = LENT ? 576 : 0, CAP = SLOTS + 24;
 int64_t dir_meta[16 + 4 * L + 4 * L * RATES];
 int32_t vram_slot[L * E], ram_slot[L * E], inflight_slot[L * E], inflight_is_bypass[L * E], inflight_comp[L * E];
 int32_t ram_inflight_slot[L * E], ram_inflight_comp[L * E], admit_score[L * E];
 uint64_t inflight_cookie[L * E], ram_inflight_cookie[L * E];
-int32_t vram_owner[SLOTS], vram_slot_comp[SLOTS], ram_owner[L * E], ram_slot_comp[L * E];
-uint64_t vram_last_use[SLOTS], vram_pin_step[SLOTS], vram_slot_cookie[SLOTS], ram_last_use[L * E], ram_slot_cookie[L * E];
-int64_t vram_slot_byte_off[SLOTS], ram_slot_byte_off[L * E], rate_bytes[RATES] = {48, 96};
+int32_t vram_owner[CAP], vram_slot_comp[CAP], ram_owner[L * E], ram_slot_comp[L * E];
+uint64_t vram_last_use[CAP], vram_pin_step[CAP], vram_slot_cookie[CAP], ram_last_use[L * E], ram_slot_cookie[L * E];
+int64_t vram_slot_byte_off[CAP], ram_slot_byte_off[L * E], rate_bytes[RATES] = {48, 96};
 int32_t expert_rate_all[L * E], cold_experts[E], cold_count, wave_slots[2 * WAVE], wave_comp[2 * WAVE], wave_rslots[2 * WAVE];
 uint64_t wave_cookies[2 * WAVE], comp[4096], comp_slot_expected[4096];
 int64_t layer_w13_base_upload[2 * E], layer_w2_base[E];
 ControlHeader control{64, 4096, 0, 0, 1u << 30, 1u << 30};
 early::Record early_state[2];
-alignas(16) uint8_t pool[SLOTS * 96];
+alignas(16) uint8_t pool[CAP * 96];
 
-int content[SLOTS];                 // which expert's bytes each device slot holds
+int content[CAP];                 // which expert's bytes each device slot holds
 struct Copy { int slot, idx, comp_slot; uint64_t cookie; };
 std::vector<Copy> copies;           // sent, not landed
 std::set<int> reading;              // slots read by the step in progress
@@ -94,7 +104,7 @@ uint64_t next_cookie = 1;
 int sent = 0;
 
 Copy send(int idx, int slot, bool background) {
-    CHECK(slot >= 0 && slot < SLOTS);
+    CHECK(slot >= 0 && slot < dir_meta[3]);
     CHECK(!reading.count(slot));                                          // no kernel of this step reads it
     for (const Copy& c : copies) CHECK(c.slot != slot);                   // no other copy still writes it
     for (int x = 0; x < L * E; ++x) CHECK(vram_slot[x] != slot);          // the old expert is unmapped
@@ -151,6 +161,7 @@ BODY
 """
 
 DRIVER = r"""
+int kept_on_loan = 0;                 // early copies kept in a lent slot
 int in_first_pass = 0;                // early copies that had landed when their layer started
 template <class F> void launch(F kernel) {
     std::vector<std::thread> threads;
@@ -178,7 +189,8 @@ void reset() {
     sent = 0;
     dir_meta[0] = L; dir_meta[1] = E; dir_meta[3] = SLOTS; dir_meta[4] = L * E;
     dir_meta[5] = SLOTS - BYPASS; dir_meta[6] = BYPASS; dir_meta[7] = E + 3; dir_meta[12] = 0;
-    int64_t bytes = 0;
+    int64_t bytes = LENT_BYTES;
+    for (int s = SLOTS; s < CAP; ++s) { vram_slot_comp[s] = -1; content[s] = GARBAGE; vram_pin_step[s] = 0; }
     for (int s = 0; s < SLOTS; ++s) {
         vram_owner[s] = vram_slot_comp[s] = -1; vram_last_use[s] = vram_pin_step[s] = 0; content[s] = GARBAGE;
         vram_slot_byte_off[s] = bytes;
@@ -198,6 +210,20 @@ void reset() {
     expert_pool::initialize(dir_meta, RATES, WAVE, 0, vram_slot, ram_slot, vram_owner, ram_owner, admit_score, vram_last_use);
     CHECK(expert_pool::active(dir_meta, vram_last_use));
 }
+// The memory changes hands between two rounds, in the order of draft_lease_enter.
+void set_loan(bool on) {
+    CHECK(copies.empty() && !early_state[0].phase && !early_state[1].phase);
+    if (on) {
+        CHECK(expert_pool::lend(dir_meta, vram_last_use, vram_owner, vram_slot_byte_off, CAP, rate_bytes, RATES, LENT_BYTES));
+        CHECK(dir_meta[3] > SLOTS);
+        return;
+    }
+    uint8_t commands[CAP] = {};
+    CHECK(expert_pool::reclaim(dir_meta, vram_owner, vram_slot, vram_pin_step, vram_slot_comp, vram_slot_cookie, commands));
+    CHECK(dir_meta[3] == SLOTS);
+    std::fill(content + SLOTS, content + CAP, GARBAGE);
+    for (int x = 0; x < L * E; ++x) CHECK(vram_slot[x] < SLOTS);
+}
 // One tiled step. Returns the number of copies it sent.
 // With early copies, `guess` is the expert asked for from the next layer.
 int step(int layer, const std::vector<int>& routes, int guess = -1) {
@@ -213,7 +239,7 @@ int step(int layer, const std::vector<int>& routes, int guess = -1) {
             CHECK(e == routes[i]);
             ++seen[i];
             int slot = -1;
-            for (int s = 0; s < SLOTS; ++s) if (vram_slot_byte_off[s] == layer_w13_base_upload[2 * e] * 4) slot = s;
+            for (int s = 0; s < dir_meta[3]; ++s) if (vram_slot_byte_off[s] == layer_w13_base_upload[2 * e] * 4) slot = s;
             CHECK(slot >= 0 && content[slot] == layer * E + e);
             reading.insert(slot);
         }
@@ -246,7 +272,7 @@ int step(int layer, const std::vector<int>& routes, int guess = -1) {
             expert_rate_all, rate_bytes, layer_w13_base_upload, layer_w2_base, layer, E, rows, TOP_K, w, WAVE, atoms, EARLY ? early_state : nullptr); });
         check_directory();
         // Bypass slots of the previous wave may be written again. Kept slots may not.
-        for (auto it = reading.begin(); it != reading.end();) it = *it >= SLOTS - BYPASS ? reading.erase(it) : std::next(it);
+        for (auto it = reading.begin(); it != reading.end();) it = *it >= SLOTS - BYPASS && *it < SLOTS ? reading.erase(it) : std::next(it);
         use(wi);
     }
     if (EARLY) {
@@ -256,11 +282,12 @@ int step(int layer, const std::vector<int>& routes, int guess = -1) {
             CHECK(!reading.count(rec.reserved) && vram_owner[rec.reserved] == -1);
             content[rec.reserved] = GARBAGE;
         }
-        launch([&] { early_keep_kernel(dir_meta, pool, early_state, vram_slot_byte_off, SLOTS, layer, E); });
+        launch([&] { early_keep_kernel(dir_meta, pool, early_state, vram_slot_byte_off, CAP, layer, E); });
         if (kept) {
             const auto* bytes = reinterpret_cast<const int32_t*>(pool + rec.destination);
             CHECK(std::all_of(bytes, bytes + rec.bytes / 4, [&](int32_t x) { return x == rec.index; }));
             content[rec.reserved] = int(rec.index);
+            if (rec.reserved >= SLOTS) ++kept_on_loan;
         }
         const early::Directory directory{dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
             vram_slot_cookie, ram_slot_cookie, nullptr, nullptr, comp_slot_expected};
@@ -300,6 +327,21 @@ int main() {
         CHECK(std::equal(before.begin(), before.end(), vram_slot));
     }
 
+    if (EARLY && LENT) {
+        // An early copy may be kept in a lent slot. When the memory goes back, the expert is missing again.
+        reset();
+        set_loan(true);
+        for (int l = 0; l < L; ++l) step(l, {0, 1, 2}, l == 0 ? 10 : -1);
+        CHECK(vram_slot[E + 10] < 0);  // nobody needed it
+        CHECK(step(0, {0, 1, 2}, 10) == 1);
+        CHECK(step(1, {10, 0, 1}) == 0);
+        CHECK(vram_slot[E + 10] >= SLOTS && kept_on_loan == 1);
+        for (int l = 2; l < L; ++l) step(l, {0, 1, 2});
+        set_loan(false);
+        CHECK(vram_slot[E + 10] < 0);
+        CHECK(step(0, {0, 1, 2}) == 0 && step(1, {10, 0, 1}) == 1);
+    }
+
     if (EARLY) {
         // A right guess crosses the link once and stays. It runs in the first pass if it has landed.
         for (const bool landed : {true, false}) {
@@ -322,6 +364,7 @@ int main() {
     // Random steps. Every check above runs on each copy and each launch.
     reset();
     for (int i = 0; i < 400; ++i) {
+        if (LENT && i % (12 * L) == 0) set_loan(dir_meta[3] == SLOTS);
         std::vector<int> routes;
         for (int n = (1 + pick(EARLY ? 4 : 5)) * TOP_K; n > 0; --n) routes.push_back(pick(10) == 0 ? -1 : (pick(4) ? pick(E / 4) * 2 + (i / 100) % 2 : pick(E)));
         // Half of the guesses are likely experts of the next layer. Some copies land between two steps.
@@ -330,6 +373,7 @@ int main() {
         for (const Copy c : std::vector<Copy>(copies)) if (pick(2)) land(c.comp_slot, c.cookie);
     }
     if (EARLY) CHECK(in_first_pass > 10);
+    if (EARLY && LENT) CHECK(kept_on_loan > 2);
     std::puts("ok");
 }
 """
@@ -339,8 +383,11 @@ def _between(text: str, start: str, end: str) -> str:
     return text[text.index(start):text.index(end, text.index(start))]
 
 
-@pytest.mark.parametrize("layers,wave_cap,early", [(3, 8, 0), (3, 16, 0), (1, 8, 0), (1, 16, 0), (3, 12, 1), (4, 12, 1)])
-def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path, layers, wave_cap, early):
+@pytest.mark.parametrize("layers,wave_cap,early,lent", [
+    (3, 8, 0, 0), (3, 16, 0, 0), (1, 8, 0, 0), (1, 16, 0, 0), (3, 12, 1, 0), (4, 12, 1, 0),
+    (3, 8, 0, 1), (3, 12, 1, 1), (4, 12, 1, 1),
+])
+def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path, layers, wave_cap, early, lent):
     cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
         pytest.skip("C++ compiler unavailable")
@@ -357,6 +404,9 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     kernels += GUESS.replace("BODY", guess)
     kernels = re.sub(r"\b256\b", "THREADS", kernels)
     pool = (csrc / "expert_pool.cuh").read_text().replace("#pragma once", "").replace("tiered_moe::expert_pool", "expert_pool")
+    # Slots are a few words long here, not whole pages.
+    lease = (csrc / "draft_lease.cuh").read_text().replace("#pragma once", "").replace("tiered_moe::draft_lease", "draft_lease")
+    pool = lease.replace("% 4096", "% 48") + pool
     records = (csrc / "early_copy.cuh").read_text()
     records = records.replace(_between(records, "inline Record* records(", "__device__ __forceinline__ void check_layout("), "")
     pool += records.replace("#pragma once", "").replace("tiered_moe::early", "early")
@@ -364,6 +414,6 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     program = tmp_path / "shared_overlap.cpp"
     program.write_text(PREAMBLE + directory + atoms + pool + WORLD + kernels + DRIVER)
     binary = tmp_path / "shared_overlap"
-    subprocess.run([cxx, "-std=c++20", "-O1", "-pthread", "-w", f"-DLAYERS={layers}", f"-DWAVE_CAP={wave_cap}", f"-DEARLY={early}", str(program), "-o", str(binary)], check=True)
+    subprocess.run([cxx, "-std=c++20", "-O1", "-pthread", "-w", f"-DLAYERS={layers}", f"-DWAVE_CAP={wave_cap}", f"-DEARLY={early}", f"-DLENT={lent}", str(program), "-o", str(binary)], check=True)
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -78,6 +78,7 @@ from hyperflare_recipes.components.packed_speculation import (
     _pack_confidence_and_valid_kernel,
     _packed_round_prologue_kernel,
     _unpack_and_publish_confidence_kernel,
+    withhold_drafts,
 )
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -2600,6 +2601,7 @@ class _PackedProposalStage:
 
         probabilities = torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
         proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        withhold_drafts(proposal, prefix_lim)
         s.commit_draft_rng(proposal=proposal)
         if self.on_tokens_ready is not None:
             self.on_tokens_ready(proposal.candidates, slots)

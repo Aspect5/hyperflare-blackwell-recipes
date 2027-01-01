@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cmath>
 #include <limits>
+#include "draft_lease.cuh"
 
 namespace tiered_moe::expert_pool {
 
@@ -39,6 +40,70 @@ POOL_INLINE uint64_t span(int first, int end) {
 
 POOL_INLINE int span_first(uint64_t bounds) { return int(bounds >> 32); }
 POOL_INLINE int span_size(uint64_t bounds) { return int(uint32_t(bounds)) - span_first(bounds); }
+
+// Existing permanent and bypass IDs never move. During a loan, meta[3]
+// includes an extra range after both. Its byte offsets point into the
+// pool prefix, so no bypass copy can address a draft weight.
+constexpr int vacant = -2;
+
+POOL_INLINE int extra_base(const int64_t* meta) { return int(meta[5] + meta[6]); }
+
+POOL_INLINE bool resident(const int64_t* meta, int slot) {
+    return slot >= 0 && (slot < meta[5] || (slot >= extra_base(meta) && slot < meta[3]));
+}
+
+// Only the directory producer opens and closes the extra spans. Two words
+// per rate in the extra part of the directory hold its range and first
+// unused slot. The last byte offset bounds the final slot.
+POOL_INLINE bool lend(int64_t* meta, uint64_t* directory, int32_t* owners, int64_t* offsets,
+                      int capacity, const int64_t* sizes, int rates, int64_t bytes) {
+    const int start = extra_base(meta);
+    int counts[8];
+    const int n = draft_lease::split(bytes, sizes, rates, counts);
+    if (!active(meta, directory) || meta[3] != start || n < 2 * rates || n <= 0 ||
+        n >= capacity - start || (int64_t(start) + n + 1) * 1024 > INT32_MAX ||
+        offsets[0] != bytes) return false;
+    int slot = start;
+    int64_t offset = 0;
+    for (int r = 0; r < rates; ++r) {
+        directory[start + 2 * r] = span(slot, slot + counts[r]);
+        directory[start + 2 * r + 1] = slot;
+        for (int j = 0; j < counts[r]; ++j) {
+            offsets[slot] = offset;
+            owners[slot++] = vacant;
+            offset += sizes[r];
+        }
+    }
+    offsets[slot] = offset;
+    meta[3] = slot;
+    return true;
+}
+
+POOL_INLINE bool reclaim(int64_t* meta, int32_t* owners, int32_t* slots, uint64_t* pin,
+                         const int32_t* tickets, uint64_t* cookies, uint8_t* commands) {
+    const int start = extra_base(meta);
+    const int end = int(meta[3]);
+    if (end <= start) return false;
+    // No prefetch runs in this mode. All demand and prompt copies must
+    // already have retired on the preceding graph's dependency chain.
+    for (int s = start; s < end; ++s) {
+        const int old = owners[s];
+        if (tickets[s] >= 0 || commands[s] != 0 ||
+            (old != vacant && (old < 0 || old >= meta[4] || slots[old] != s))) return false;
+    }
+    for (int i = 0; i < meta[4]; ++i) {
+        const int s = slots[i];
+        if (s >= start && (s >= end || owners[s] != i)) return false;
+    }
+    meta[3] = start;
+    for (int s = start; s < end; ++s) {
+        if (owners[s] >= 0) slots[owners[s]] = -1;
+        owners[s] = -1;
+        pin[s] = 0;
+        cookies[s] = 0;
+    }
+    return true;
+}
 
 // A key is 32*log2(sum of age-weighted requests) plus the current round.
 // Keep timestamps relative to an epoch, independent of the monotonic
@@ -158,7 +223,7 @@ __device__ __forceinline__ void begin_step(uint64_t step, const int64_t* meta, i
 // a second miss cannot take the same slot even when it has a higher score.
 __device__ __forceinline__ void reserve(
     int32_t* cold, int misses, int first, const int64_t* meta, uint64_t step,
-    const uint64_t* directory, int32_t* owners, int32_t* slots,
+    uint64_t* directory, int32_t* owners, int32_t* slots,
     uint64_t* pin, const int32_t* tickets, const int32_t* scores,
     const int32_t* rates, const int64_t* sizes, const int64_t* offsets
 ) {
@@ -169,13 +234,38 @@ __device__ __forceinline__ void reserve(
         const int e = cold[m], id = first + e;
         const int rate = rates[id];
         const auto bounds = directory[1 + rate];
-        const int count = span_size(bounds);
+        const int permanent = span_size(bounds);
+        const int base = extra_base(meta);
+        uint64_t extra = 0;
+        if (meta[3] > base) {
+            const int pos = base + 2 * rate;
+            if (pos < base || pos + 1 >= meta[3]) __trap();
+            extra = directory[pos];
+            const int free_slot = __shfl_sync(0xffffffffu, lane == 0 ? int(directory[pos + 1]) : 0, 0);
+            const int end = int(uint32_t(extra));
+            if (span_first(extra) < base || free_slot < span_first(extra) ||
+                free_slot > end || end > meta[3]) __trap();
+            if (free_slot < end) {
+                if (lane == 0) {
+                    if (owners[free_slot] != vacant || pin[free_slot] == step || tickets[free_slot] >= 0 ||
+                        offsets[free_slot + 1] - offsets[free_slot] != sizes[rate]) __trap();
+                    directory[pos + 1] = free_slot + 1;
+                    pin[free_slot] = step;
+                    owners[free_slot] = -1;
+                    cold[m] = pack(e, free_slot, SMEM_CAP);
+                }
+                __syncwarp();
+                continue;
+            }
+        }
+        const int count = permanent + span_size(extra);
         int best = relative(scores[id], round);
         int winner = -1, order = sample_count;
         for (int j = lane; j < sample_count && j < count; j += 32) {
             const int offset = index(count, uint32_t(step), j);
-            const int s = int(directory[span_first(bounds) + offset]);
-            if (s < 0 || s >= meta[5]) __trap();
+            const int s = offset < permanent ? int(directory[span_first(bounds) + offset])
+                                              : span_first(extra) + offset - permanent;
+            if (!resident(meta, s)) __trap();
             if (pin[s] == step) continue;
             const int old = owners[s];
             if (old < 0 || old >= meta[4] || slots[old] != s || tickets[s] >= 0 ||

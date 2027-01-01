@@ -177,7 +177,10 @@ alongside universal `ignition` flags (`--max-concurrency`,
   between layers by the recent rounds that used them and turns off lookahead
   copies other than those of `--offload-predictor direct-one`. It supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
-  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
+  can use; startup prints the reason. With a DSpark drafter, its experts share the
+  pool: after 32 decode rounds too wide to draft, their memory holds target
+  experts until eight drafted rounds pass without a wide one. The first seven
+  offer no drafts. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`.
 
   `--offload-predictor direct-one` projects up to 16 live decode rows
@@ -204,8 +207,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   evicts a resident expert. Steps of 9 to 16 rows are tiled in this mode: the
   guess is sent before the resident experts run, and one later pass runs the
   experts that were still being copied. A wrong guess keeps its temporary slot until its
-  copy lands, and the last layer waits for any that are left. An export with
-  an offloaded draft layer is refused.
+  copy lands, and the last layer waits for any that are left. An export whose
+  draft layer is offloaded as an extra expert layer is refused. Memory that a
+  DSpark drafter lends can hold early experts like any other resident slot.
 
   On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including

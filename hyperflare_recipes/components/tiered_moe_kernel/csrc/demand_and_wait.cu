@@ -339,7 +339,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             const int slot = vram_slot[idx];
             if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0) __trap();
             if (slot >= 0) {
-                if (slot >= dir_meta[5] || vram_owner[slot] != idx ||
+                if (!expert_pool::resident(dir_meta, slot) || vram_owner[slot] != idx ||
                     vram_slot_comp[slot] >= 0 ||
                     (vram_slot_needs_unpack && vram_slot_needs_unpack[slot])) __trap();
                 vram_pin_step[slot] = step_clock;

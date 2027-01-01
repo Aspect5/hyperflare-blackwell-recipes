@@ -3231,9 +3231,10 @@ __global__ void issue_prefetch_kernel(
         if (vram_owner[s] != -1 || vram_slot_comp[s] >= 0 || ram_slot_comp[h] >= 0 ||
             rate < 0 || rate >= num_rates) __trap();
         const int64_t bytes = rate_bytes[rate], src = vram_slot_byte_off[s];
+        const int last = expert_pool::extra_base(dir_meta) - 1;
         if (!early::fits(src, bytes, hdr->device_pool_bytes) ||
             !early::fits(ram_slot_byte_off[h], bytes, hdr->host_pool_bytes) ||
-            bytes > vram_slot_byte_off[dir_meta[3] - 1] - vram_slot_byte_off[dir_meta[3] - 2]) __trap();
+            bytes > vram_slot_byte_off[last] - vram_slot_byte_off[last - 1]) __trap();
 
         uint64_t tail = hdr->cmd_tail, head = ld_acquire_sys_u64(&hdr->cmd_head);
         uint32_t ticket = 0;

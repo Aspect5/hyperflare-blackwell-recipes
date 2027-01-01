@@ -150,6 +150,7 @@ from .weights import (
     ModelWeights,
     annotate_deepseek41_weights,
     effective_backbone_scale_compression,
+    resident_draft_weights,
     vision_host_parked,
 )
 from .sm103 import SM103Config, packed_speculative_depth_shapes as _packed_speculative_depth_shapes
@@ -352,6 +353,15 @@ def packed_shapes(max_active, width, token_capacity, graph_budget, policy: DeepS
     if prune_p64:
         shapes = tuple(sorted(s for s in shapes if s[1] <= 64))
     return shapes
+
+
+def _draft_lease_limit(config, tiered) -> int:
+    """Require both a DSpark reader and a plain decode wider than any drafted batch."""
+    if not (tiered.enabled and tiered.config.share_expert_slots
+            and config.dspark and config.draft_tokens and not config.is_dfly2):
+        return 0
+    widest = max((batch for batch, _ in config.packed_speculative_shapes), default=0)
+    return widest if any(batch > widest for batch, _ in config.speculative_shapes) else 0
 
 
 def vocabulary_channels(config, sample_rows):
@@ -3626,6 +3636,7 @@ def _prepare_rank_impl(
                                         zero_rep_attention=config.parameters.zero_rep_attention,
                                         shard_embed_tokens=config.parameters.shard_embed_tokens,
                                         tiered_packer=tiered.packer,
+                                        draft_lease_limit=_draft_lease_limit(config, tiered),
                                         share_expert_slabs=tiered.shares_resident_slabs,
                                         steering_sidecar=config.steering_sidecar,
                                         lcm_shards=lcm_shards,
@@ -4784,6 +4795,9 @@ def _prepare_rank_impl(
                 *repack_buffers.values(),
                 *((repack_scratch,) if repack_scratch is not None else ()),
             )
+        if tiered.runtime is not None and tiered.runtime.draft_lease is not None:
+            # Reject a representation that moved either matrix during tuning.
+            tiered.runtime.draft_lease.validate(weights.draft.expert_matrices())
         tiered_export = tiered.export_kwargs(
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),
@@ -4924,7 +4938,10 @@ def _prepare_rank_impl(
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
-    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    stored_weights = weights
+    if tiered.runtime is not None and tiered.runtime.draft_lease is not None:
+        stored_weights = resident_draft_weights(weights)
+    model = PreparedModel(rebuild_weights=declare_weights(stored_weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
