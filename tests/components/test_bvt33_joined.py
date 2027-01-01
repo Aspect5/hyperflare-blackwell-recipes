@@ -207,7 +207,6 @@ def test_tiered_bvt33_decode_graphs(tmp_path, mode):
         predictor_mode=mode, predictor_weights_path=tmp_path / "pred" if mode == "learned" else None,
     )
     flare = torch.ops.flare
-    moe = torch.ops.b12x.prepared_moe_out.default
     wait = flare.tiered_moe_wait_and_bind_bvt33.default
     for rows in (1, 2, 3, 4, 5, 8, 9):
         x, ids, weights = _inputs(32, rows, "cpu")
@@ -226,6 +225,8 @@ def test_tiered_bvt33_decode_graphs(tmp_path, mode):
         graph = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
             x, ids, weights, torch.tensor([1], dtype=torch.int32),
         )
+        # b12x registers the operator when the first expert plan loads its binding.
+        moe = torch.ops.b12x.prepared_moe_out.default
         calls = [n.target for n in graph.graph.nodes if getattr(n.target, "namespace", None) in ("flare", "b12x")]
         expected = [flare.tiered_moe_demand_and_remap.default]
         predict = mode != "none" and 4 < rows <= 8
