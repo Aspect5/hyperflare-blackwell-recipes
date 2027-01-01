@@ -311,7 +311,8 @@ void tiered_moe_trellis_tiled_plan(
     c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
     c10::optional<torch::Tensor> wave_n_cmds = c10::nullopt,
     int atoms_per_expert = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
 );
 
 void tiered_moe_trellis_tiled_wave_prepare(
@@ -344,7 +345,8 @@ void tiered_moe_trellis_tiled_wave_prepare(
     int atoms_per_expert = 0,
     int hidden_size = 0,
     int enable_ram_writeback = 1,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
 );
 
 void tiered_moe_add_bf16_if_active(

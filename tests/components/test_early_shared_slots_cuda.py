@@ -5,6 +5,8 @@
 
 Each layer runs as in a decode graph: demand on the main stream, then the next layer's request and this
 layer's keep on a second stream while the main stream reads the experts, then a join and the publication.
+The tiled kind runs the kernels of a wider step: plan, the next layer's request, resident experts, then one
+wave with the misses, and the keep behind that wave's fence.
 """
 
 from __future__ import annotations
@@ -36,7 +38,8 @@ def kernel_mod(kernel_cache_dir):
 
 
 class _EarlyHarness(_Harness):
-    def __init__(self, mod):
+    def __init__(self, mod, kind="direct"):
+        self.kind = kind
         super().__init__(mod, share=True, layers=LAYERS, early_slots=2)
         assert self.state[2][6].item() == ACTIVE + 2
         self.early = torch.zeros((2, EARLY_STATE_WORDS), dtype=torch.int64, device=self.device)
@@ -63,6 +66,8 @@ class _EarlyHarness(_Harness):
 
     def layer(self, layer: int, experts: list[int], guess: int | None, *, break_reservation: bool = False):
         """Run one layer that needs ``experts`` and asks for ``guess`` of the next layer."""
+        if self.kind == "tiled":
+            return self._tiled_layer(layer, experts, guess, break_reservation)
         ids = torch.tensor([experts], dtype=torch.int32, device=self.device)
         weights = torch.rand(ids.shape, device=self.device) + 0.1
         expected_weights = weights.clone()
@@ -108,6 +113,65 @@ class _EarlyHarness(_Harness):
 
         return check
 
+    def _tiled_layer(self, layer: int, experts: list[int], guess: int | None, break_reservation: bool):
+        zeros = lambda n, t: torch.zeros((n,), dtype=t, device=self.device)
+        ids = torch.tensor([[e] for e in experts], dtype=torch.int32, device=self.device)
+        weights = torch.rand(ids.shape, device=self.device) + 0.1
+        hit_ids, hit_weights = torch.full_like(ids, -1), torch.zeros_like(weights)
+        out_ids, out_weights = torch.full_like(ids, -1), torch.zeros_like(weights)
+        cold, cold_count, flag = zeros(EXPERTS, torch.int32), zeros(1, torch.int32), zeros(1, torch.int32)
+        wave = [torch.full((2 * ACTIVE,), -1, dtype=torch.int32, device=self.device) for _ in range(2)]
+        wave += [zeros(2 * ACTIVE, torch.int64), torch.full((2 * ACTIVE,), -1, dtype=torch.int32, device=self.device)]
+        wave_cmds, tables = zeros(2 * ACTIVE, torch.uint8), (zeros(2 * EXPERTS, torch.int64), zeros(EXPERTS, torch.int64))
+        router, valid = self._ask(layer + 1, guess)
+        s, c, last = self.state, self.canon, layer == LAYERS - 1
+        assert not (last and guess is not None)
+        sizes = self.vram_off, self.ram_off, self.rates, self.rate_bytes
+        keep = (s[2], self.pool, self.early, self.vram_off, layer, EXPERTS)
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            self.mod.tiered_moe_trellis_tiled_plan(
+                *s, ids, weights, None, hit_ids, hit_weights, cold, cold_count, *wave, *sizes, *tables,
+                layer, EXPERTS, ACTIVE, *c, wave_cmds, comp_slot_expected=self.expected, early_state=self.early)
+        if not last:
+            self.aux.wait_stream(self.stream)
+            with torch.cuda.stream(self.aux):
+                self.mod.tiered_moe_direct_prefetch(
+                    *s, self.hidden[:1], valid, self.scores, router, None, layer + 1, 1, None, None, -1, 0, 1, 2, 48,
+                    *c, 0, 0, 0, self.expected, *sizes, 2, one_expert_top_k=1, early_state=self.early)
+        with torch.cuda.stream(self.stream):
+            first = self._snapshot(tables)
+            self.mod.tiered_moe_trellis_tiled_wave_prepare(
+                *s[:7], *s[13:22], ids, weights, None, out_ids, out_weights, flag, *self.active[:3],
+                cold, cold_count, *wave, *sizes, *tables, layer, EXPERTS, 0, ACTIVE, c[0], c[1], c[2], c[4], c[5],
+                wave_cmds, comp_slot_expected=self.expected, early_state=self.early)
+            if break_reservation:
+                self.early[layer & 1, 7] += 1
+        if not last:
+            self.aux.wait_stream(self.stream)
+            with torch.cuda.stream(self.aux):
+                self.mod.tiered_moe_early_keep(*keep)
+        with torch.cuda.stream(self.stream):
+            second = self._snapshot(tables)
+            if last:
+                self.mod.tiered_moe_early_keep(*keep)
+            else:
+                self.stream.wait_stream(self.aux)
+            self.mod.tiered_moe_early_publish(
+                s[0], s[1], s[2], s[3], s[4], s[13], s[15], s[16], s[17], s[18], s[20], s[21],
+                c[0], c[1], self.expected, self.early, layer, EXPERTS, int(last))
+
+        held = (tables, router, valid, wave, wave_cmds, cold, cold_count, flag)
+
+        def check(_held=held):
+            hits, late = ({e for e in t.flatten().tolist() if e >= 0} for t in (hit_ids, out_ids))
+            assert not hits & late and hits | late == set(experts), "an expert was left out or used twice"
+            assert torch.equal(hit_weights + out_weights, weights)
+            self._check(layer, sorted(hits), first, "first pass")
+            self._check(layer, sorted(late), second, "wave")
+
+        return check
+
     def _check_layer(self, layer, experts, ids, weights, out_ids, out_weights, view):
         assert torch.equal(out_ids, ids) and torch.equal(out_weights, weights)
         self._check(layer, experts, view, "early")
@@ -128,9 +192,9 @@ class _EarlyHarness(_Harness):
         return super().check_directory()
 
 
-@pytest.fixture
-def harness(kernel_mod):
-    h = _EarlyHarness(kernel_mod)
+@pytest.fixture(params=["direct", "tiled"])
+def harness(kernel_mod, request):
+    h = _EarlyHarness(kernel_mod, request.param)
     yield h
     h.close()
 
@@ -216,10 +280,11 @@ def test_random_rounds_supply_every_expert(harness, delay, accuracy):
     assert moved, "no slot changed layer"
 
 
-def test_right_guesses_add_no_copies(kernel_mod):
+@pytest.mark.parametrize("kind", ["direct", "tiled"])
+def test_right_guesses_add_no_copies(kernel_mod, kind):
     copies = []
     for early in (False, True):
-        h, rng = _EarlyHarness(kernel_mod), random.Random(5)
+        h, rng = _EarlyHarness(kernel_mod, kind), random.Random(5)
         try:
             for _ in range(30):
                 needs = [rng.sample(range(EXPERTS), 3) for _ in range(LAYERS)]
@@ -234,9 +299,9 @@ def test_right_guesses_add_no_copies(kernel_mod):
     assert copies[0][1].keys() == copies[1][1].keys()
 
 
-def _fault(cache_dir, fault):
+def _fault(cache_dir, fault, kind):
     """Break one early copy. The launch must fail; it may not continue without the expert."""
-    h = _EarlyHarness(init_tiered_kernel(cache_dir))
+    h = _EarlyHarness(init_tiered_kernel(cache_dir), kind)
     needs, guess = _quiet(h), h.absent(1)[0]
     needs[1] = [*needs[1], guess]
     if fault == "failed_copy":
@@ -253,12 +318,13 @@ def _fault(cache_dir, fault):
     os._exit(17)  # the context is gone, so skip its teardown
 
 
+@pytest.mark.parametrize("kind", ["direct", "tiled"])
 @pytest.mark.parametrize("fault", ["cookie", "slot", "reservation", "failed_copy"])
-def test_a_broken_early_copy_fails_the_launch(kernel_cache_dir, kernel_mod, fault):
+def test_a_broken_early_copy_fails_the_launch(kernel_cache_dir, kernel_mod, fault, kind):
     # A device trap invalidates the CUDA context, so it needs its own process.
     import multiprocessing
 
-    child = multiprocessing.get_context("spawn").Process(target=_fault, args=(kernel_cache_dir, fault))
+    child = multiprocessing.get_context("spawn").Process(target=_fault, args=(kernel_cache_dir, fault, kind))
     child.start()
     try:
         child.join(timeout=45)

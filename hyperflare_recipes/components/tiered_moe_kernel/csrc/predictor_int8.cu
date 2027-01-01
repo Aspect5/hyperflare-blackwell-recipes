@@ -2703,6 +2703,10 @@ __global__ void issue_prefetch_kernel(
         early::check_layout(dir_meta, target_layer, E);
         if (!comp_slot_expected || !vram_slot_byte_off || !ram_slot_byte_off ||
             !expert_rate_all || !rate_bytes || canonical_needs_unpack(atom_cfg)) __trap();
+    } else if (early_state && T_cap > 8) {
+        // Startup found no room to share slots. Wide steps are tiled, and a tiled step has
+        // per-layer bypass slots in use while this kernel would pick one.
+        return;
     }
 
     const int tid = threadIdx.x;

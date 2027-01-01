@@ -390,12 +390,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     const early::Directory directory{
                         dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
                         vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
-                    directory.check(*rec, layer & 1, E, comp_slots);
-                    const int rate = expert_rate_all[idx];
-                    if (rec->phase != early::submitted || rec->step != dir_meta[7] - 1 ||
-                        rec->reserved != -1 || rec->reservation || rate < 0 || rate >= num_rates ||
-                        rec->bytes != rate_bytes[rate] || rec->source != vram_slot_byte_off[rec->slot] ||
-                        !early::fits(rec->source, rec->bytes, hdr->device_pool_bytes)) __trap();
+                    directory.check_demand(*rec, layer, E, comp_slots, expert_rate_all, rate_bytes,
+                                           num_rates, vram_slot_byte_off, hdr->device_pool_bytes);
                     gather_src_slots[u] = rec->slot;
                     wait_comp_slots[u] = rec->ticket;
                     wait_cookies[u] = rec->cookie;
@@ -448,10 +444,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             if (claimed) {
                 auto& rec = early_state[layer & 1];
                 if (rec.index != idx || rec.slot != s || rec.ticket != cs || uint64_t(rec.cookie) != ck) __trap();
-                rec.reserved = reserved;
-                rec.reservation = reserved + 2;
-                rec.destination = reserved < 0 ? 0 : vram_slot_byte_off[reserved];
-                rec.phase = early::consumed;
+                early::claim(rec, reserved, vram_slot_byte_off);
             } else {
                 vram_slot_comp[s] = ram_slot_comp[r] = -1;
                 if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 0;

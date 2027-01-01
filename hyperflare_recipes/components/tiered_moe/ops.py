@@ -223,12 +223,14 @@ def _op_early_keep(
     num_experts: int,
     auxiliary_stream: int,
     cache_dir: str,
+    after_current_stream: int = 0,
 ) -> None:
     """Copy an expert that arrived early into the resident slot the demand step reserved for it.
 
     Reads the early slot, which the running layer may be reading too, and writes a slot that no
     consumer can see yet. ``_op_early_publish`` makes it visible. Pass ``auxiliary_stream=0`` to
-    stay on the current stream.
+    stay on the current stream. On an auxiliary stream, ``after_current_stream=1`` first waits for
+    the work queued so far on the current one.
     """
     del order_dep
     kernels = _kernel_mod(cache_dir)
@@ -237,13 +239,17 @@ def _op_early_keep(
         kernels.tiered_moe_early_keep(*args)
         return
     # Runs behind the prefetch that _op_fork_direct_prefetch queued on this stream.
-    with torch.cuda.stream(torch.cuda.ExternalStream(auxiliary_stream, device=dir_meta.device)):
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=dir_meta.device)
+    if after_current_stream:
+        auxiliary.wait_stream(torch.cuda.current_stream(dir_meta.device))
+    with torch.cuda.stream(auxiliary):
         kernels.tiered_moe_early_keep(*args)
 
 
 @_op_early_keep.register_fake
 def _fake_early_keep(
     dir_meta, device_pool, early_state, vram_slot_byte_off, order_dep, layer, num_experts, auxiliary_stream, cache_dir,
+    after_current_stream=0,
 ) -> None:
     pass
 
@@ -1366,11 +1372,13 @@ def _op_trellis_tiled_plan(
     cache_dir: str,
     wave_n_cmds: torch.Tensor | None = None,
     atoms_per_expert: int = 0,
+    early_state: torch.Tensor | None = None,
     part_offsets: torch.Tensor | None = None,
 ) -> None:
     _validate_size_classes(
         expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
     )
+    early = {} if early_state is None else {"early_state": early_state}
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_trellis_tiled_plan(
         state_reads[0], state_reads[1], dir_meta,
@@ -1391,6 +1399,7 @@ def _op_trellis_tiled_plan(
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, wave_n_cmds,
         atoms_per_expert,
         comp_expected,
+        **early,
     )
     if part_offsets is not None:
         bind_part_offsets(layer_w13_base_upload, part_offsets, layer_w2_base)
@@ -1404,7 +1413,7 @@ def _fake_trellis_tiled_plan(
     vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
     layer_w13_base_upload, layer_w2_base,
     layer, num_experts, wave_cap, cache_dir,
-    wave_n_cmds=None, atoms_per_expert=0, part_offsets=None,
+    wave_n_cmds=None, atoms_per_expert=0, early_state=None, part_offsets=None,
 ) -> None:
     pass
 
@@ -1456,8 +1465,10 @@ def _op_trellis_tiled_wave_prepare(
     atoms_per_expert: int = 0,
     hidden_size: int = 0,
     enable_ram_writeback: int = 1,
+    early_state: torch.Tensor | None = None,
     part_offsets: torch.Tensor | None = None,
 ) -> None:
+    early = {} if early_state is None else {"early_state": early_state}
     del order_dep
     _validate_size_classes(
         expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
@@ -1483,6 +1494,7 @@ def _op_trellis_tiled_wave_prepare(
         device_pool, unpack_scratch,
         atoms_per_expert, hidden_size, enable_ram_writeback,
         comp_expected,
+        **early,
     )
     if part_offsets is not None:
         bind_part_offsets(layer_w13_base_upload, part_offsets, layer_w2_base)
@@ -1497,7 +1509,8 @@ def _fake_trellis_tiled_wave_prepare(
     layer_w13_base_upload, layer_w2_base,
     layer, num_experts, wave_idx, wave_cap, cache_dir,
     wave_n_cmds=None, device_pool=None, unpack_scratch=None,
-    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1, part_offsets=None,
+    atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1,
+    early_state=None, part_offsets=None,
 ) -> None:
     pass
 

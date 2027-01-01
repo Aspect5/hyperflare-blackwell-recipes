@@ -75,6 +75,7 @@ class _Calls(list):
     def install(self, monkeypatch):
         for name in (
             "_op_demand_and_remap", "_op_fork_direct_prefetch", "_op_early_keep", "_op_wait_and_bind_p8", "_op_early_publish",
+            "_op_trellis_tiled_plan", "_op_trellis_tiled_wave_prepare", "_op_add_bf16_if_active",
         ):
             monkeypatch.setattr(experts_mod, name, lambda *args, _name=name, **kwargs: self.append((_name, args)))
 
@@ -82,7 +83,7 @@ class _Calls(list):
         return [name for name, _ in self]
 
 
-def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="direct-one", rows=16):
+def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="direct-one", rows=8):
 
     class Staged:
         plan = "stub_plan"
@@ -114,8 +115,10 @@ def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="dir
         active_count=count, feat_scratch=torch.zeros((1,), dtype=torch.bfloat16),
         vram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
         ram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
-        expert_rate_all=torch.zeros((EXPERTS,), dtype=torch.int32), rate_bytes=torch.zeros((2,), dtype=torch.int64),
+        expert_rate_all=torch.zeros((LAYERS * EXPERTS,), dtype=torch.int32), rate_bytes=torch.zeros((2,), dtype=torch.int64),
         num_classes=2, device_pool=byte, trellis_unpack_scratch=byte, cache_dir=str(tmp_path / "cache"),
+        prefill_wave_cap=64, **{f"prefill_{name}": count for name in (
+            "cold_experts", "cold_count", "wave_slots", "wave_comp", "wave_cookies", "wave_rslots", "active_flag")},
         early_state=early, join_pending_predict=lambda pending, dep: calls.append(("join", ())),
     )
     rt.horizons_for_layer = lambda index: TieredMoeRuntime.horizons_for_layer(rt, index)
@@ -128,7 +131,7 @@ def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="dir
     return experts, (source, ids, weights), early
 
 
-def _run_layer(tmp_path, monkeypatch, layer, *, share=True, mode="direct-one", rows=16, **call):
+def _run_layer(tmp_path, monkeypatch, layer, *, share=True, mode="direct-one", rows=8, **call):
     calls = _Calls()
     calls.install(monkeypatch)
     experts, inputs, early = _prepare_layer(tmp_path, monkeypatch, layer, calls, share=share, mode=mode, rows=rows)
@@ -161,6 +164,36 @@ def test_the_last_layer_asks_for_nothing_and_drains(tmp_path, monkeypatch):
     assert args["_op_early_publish"][-2] == 1
 
 
+@pytest.mark.parametrize("layer", [0, 1])
+def test_a_wide_step_asks_for_the_next_expert_before_its_own_experts_run(tmp_path, monkeypatch, layer):
+    calls, early = _run_layer(tmp_path, monkeypatch, layer, rows=16)
+    assert calls.names() == [
+        "_op_trellis_tiled_plan", "_op_fork_direct_prefetch", "experts", "_op_trellis_tiled_wave_prepare",
+        "_op_early_keep", "experts", "_op_add_bf16_if_active", "join", "_op_early_publish",
+    ]
+    args = dict(calls)
+    for name in ("_op_trellis_tiled_plan", "_op_fork_direct_prefetch", "_op_trellis_tiled_wave_prepare"):
+        assert args[name][-1] is early
+    # The kept copy reads bytes that may arrive during this step, so it waits for the wave's fence.
+    assert args["_op_early_keep"][-5:-2] == (layer, EXPERTS, 77) and args["_op_early_keep"][-1] == 1
+    assert args["_op_early_publish"][-4:-1] == (layer, EXPERTS, 0)
+
+
+def test_the_last_layer_of_a_wide_step_asks_for_nothing_and_drains(tmp_path, monkeypatch):
+    calls, _ = _run_layer(tmp_path, monkeypatch, LAYERS - 1, rows=16)
+    assert calls.names() == [
+        "_op_trellis_tiled_plan", "experts", "_op_trellis_tiled_wave_prepare", "experts", "_op_add_bf16_if_active",
+        "_op_early_keep", "_op_early_publish",
+    ]
+    assert dict(calls)["_op_early_publish"][-2] == 1
+
+
+def test_prompt_steps_leave_early_copies_alone(tmp_path, monkeypatch):
+    calls, early = _run_layer(tmp_path, monkeypatch, 0, rows=17)
+    assert not {"_op_fork_direct_prefetch", "_op_early_keep", "_op_early_publish"} & set(calls.names())
+    assert all(arg is not early for _, args in calls for arg in args)
+
+
 @pytest.mark.parametrize("share,mode", [(True, "none"), (False, "direct-one"), (False, "none")])
 @pytest.mark.parametrize("layer", [0, LAYERS - 1])
 def test_other_modes_launch_what_they_did_before(tmp_path, monkeypatch, share, mode, layer):
@@ -170,8 +203,9 @@ def test_other_modes_launch_what_they_did_before(tmp_path, monkeypatch, share, m
     assert dict(calls)["_op_demand_and_remap"][-1] == 1  # direct_p8_mode is still the last argument
 
 
+@pytest.mark.parametrize("rows", [8, 16])
 @pytest.mark.parametrize("layer", [0, 1, LAYERS - 1])
-def test_a_layer_compiles_when_its_handles_are_symbolic(tmp_path, monkeypatch, layer):
+def test_a_layer_compiles_when_its_handles_are_symbolic(tmp_path, monkeypatch, layer, rows):
     """Preparation compiles with every ``*handle`` attribute unbacked, so none may decide a branch or a flag."""
     launched = []
 
@@ -184,7 +218,7 @@ def test_a_layer_compiles_when_its_handles_are_symbolic(tmp_path, monkeypatch, l
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: main)
     monkeypatch.setattr(torch.cuda, "ExternalStream", lambda *_, **__: main)
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
-    experts, inputs, _ = _prepare_layer(tmp_path, monkeypatch, layer, [])
+    experts, inputs, _ = _prepare_layer(tmp_path, monkeypatch, layer, [], rows=rows)
     experts.runtime._state_reads = [torch.zeros((1,), dtype=torch.int64) for _ in range(28)]
     experts.runtime._active_reads = [torch.zeros((1,), dtype=torch.int64) for _ in range(5)]
     experts.runtime._pred_reads = [torch.zeros((1,), dtype=torch.int64) for _ in range(8)]

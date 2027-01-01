@@ -483,7 +483,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wave_n_cmds") = c10::nullopt,
         py::arg("atoms_per_expert") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("early_state") = c10::nullopt);
 
     m.def(
         "tiered_moe_trellis_tiled_wave_prepare", &tiered_moe::tiered_moe_trellis_tiled_wave_prepare,
@@ -516,7 +517,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0,
         py::arg("hidden_size") = 0,
         py::arg("enable_ram_writeback") = 1,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("early_state") = c10::nullopt);
 
     m.def(
         "tiered_moe_add_bf16_if_active", &tiered_moe::tiered_moe_add_bf16_if_active,
