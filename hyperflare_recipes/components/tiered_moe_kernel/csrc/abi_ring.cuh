@@ -1021,8 +1021,8 @@ __device__ __forceinline__ bool submit_expert_disk_to_host(
     return true;
 }
 
-// Stage 1 HOST_TO_DEV command of `xfer_bytes` from `src_rslot` into `dst_vram`, propagating
-// whether the destination VRAM slot requires unpacking from `ram_slot_format[src_rslot]`.
+// A split reserves both ring entries and both receipts before either range
+// becomes visible. The producer controls when it publishes the second entry.
 __device__ __forceinline__ bool submit_expert_host_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -1049,34 +1049,49 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
     const int64_t* vram_slot_byte_off = nullptr,
     const int64_t* ram_slot_byte_off = nullptr,
     const int32_t* expert_rate_all = nullptr,
-    const int64_t* rate_bytes = nullptr
+    const int64_t* rate_bytes = nullptr,
+    uint64_t prefix_bytes = 0
 ) {
     if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
         return false;
     }
-    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, blocking)) {
+    const uint64_t xfer_bytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
+    const uint64_t src = slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off);
+    const uint64_t dst = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
+    const uint8_t commands = prefix_bytes ? 2 : 1;
+    if (prefix_bytes && (prefix_bytes >= xfer_bytes ||
+                         ((src | dst | prefix_bytes | xfer_bytes) & (MIN_ALIGNMENT - 1)))) {
+        return false;
+    }
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, commands, blocking)) {
         return false;
     }
     uint32_t cslot = 0;
     uint64_t cookie = 0;
     if (!acquire_cookie_group(
             hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
-            1, priority, blocking, cslot, cookie)) {
+            commands, priority, blocking, cslot, cookie)) {
         return false;
     }
 
-    const uint64_t xfer_bytes = expert_extent_bytes(expert_idx, slab_bytes, expert_rate_all, rate_bytes);
     TransferCommand cmd{};
     cmd.opcode = OPCODE_HOST_TO_DEV;
     cmd.priority = priority;
     cmd.extent_id = static_cast<uint32_t>(expert_idx);
     cmd.completion_slot = cslot;
-    cmd.host_offset = slot_byte_off(src_rslot, slab_bytes, ram_slot_byte_off);
-    cmd.device_offset = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
-    cmd.nbytes = xfer_bytes;
+    cmd.host_offset = src;
+    cmd.device_offset = dst;
+    cmd.nbytes = prefix_bytes ? prefix_bytes : xfer_bytes;
     cmd.epoch = epoch;
     cmd.signal_value = cookie;
     stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    if (prefix_bytes) {
+        cmd.completion_slot = comp_group_slot(comp_slots, cslot, 1);
+        cmd.host_offset += prefix_bytes;
+        cmd.device_offset += prefix_bytes;
+        cmd.nbytes = xfer_bytes - prefix_bytes;
+        stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    }
 
     if (vram_slot_needs_unpack != nullptr) {
         if (canonical_needs_unpack(cfg)) {
@@ -1089,7 +1104,7 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
 
     out_cslot_base = cslot;
     out_cookie = cookie;
-    out_n_cmds = 1;
+    out_n_cmds = commands;
     return true;
 }
 

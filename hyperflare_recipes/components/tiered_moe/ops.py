@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import triton
+import triton.language as tl
 
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 from ignition.preparation.persistent import _ACTIVE_STORAGE
@@ -20,6 +22,10 @@ _PRED_PARAM_HANDLES = itertools.count(1)
 _BVT33_RUNTIMES: dict[int, Any] = {}
 _BVT33_RUNTIME_HANDLES = itertools.count(1)
 FEW_ROW_MAX_TOKENS = 4
+# Internal demand and binding modes shared with demand_and_wait.cu.
+SPLIT_LAST_SLAB = 2
+BIND_MISS_W1 = 2
+BIND_MISS_W2 = 3
 
 
 def skip_few_row_lookahead(num_tokens: int, *, is_varrate: bool) -> bool:
@@ -156,6 +162,7 @@ def _op_demand_and_remap(
     shared_defer: int = 0,
     early_state: torch.Tensor | None = None,
 ) -> None:
+    """Split demand uses two rows of byte counts for whole slabs and their W1a, W2a, W1b prefixes."""
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     early = {} if early_state is None else {"early_state": early_state}
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
@@ -1513,6 +1520,7 @@ def _op_wait_and_bind_bvt33(
     misses_only: int = 0,
     early_state: torch.Tensor | None = None,
 ) -> None:
+    """Bind all experts, whole misses, or the W1 and W2 stages of a split demand."""
     del local_ids_dep, pred_order_dep
     early = {} if early_state is None else {"early_state": early_state}
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
@@ -1553,6 +1561,116 @@ def _fake_wait_and_bind_bvt33(
     w2_offsets_1=None,
     misses_only=0, early_state=None,
 ) -> None:
+    pass
+
+
+@triton.jit
+def _scatter_bvt33_misses(ids, cold, routes, HIDDEN: tl.constexpr, BLOCK: tl.constexpr):
+    route = tl.program_id(0)
+    if tl.load(ids + route) >= 0:
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        index = route * HIDDEN + col
+        tl.store(routes + index, tl.load(cold + index, col < HIDDEN), col < HIDDEN)
+
+
+@torch.library.custom_op("flare::tiered_moe_bvt33_few", mutates_args=("routes", "scratch", "output"))
+def _op_bvt33_few(
+    source: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    routes: torch.Tensor,
+    scratch: torch.Tensor,
+    plan_handle: int,
+    phase: str,
+    output: torch.Tensor | None = None,
+) -> None:
+    """Run joined decode with a wait between cold projections and one ordered reduction."""
+    from b12x.moe import fused_moe
+    from b12x.moe.fused_moe.trellismx_p8 import bvt33_attachment
+    from b12x.preparation import current_cuda_stream, get_active_sm_count, plan_from_handle
+    from cutlass import Int32, Uint8, cute
+    from cutlass.cute.runtime import make_ptr
+
+    def ptr(tensor):
+        return make_ptr(Uint8, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+
+    rows, count = ids.shape[0], ids.numel()
+    binding = fused_moe.bind(
+        plan_from_handle(plan_handle), a=source, topk_ids=ids, topk_weights=weights, scratch=scratch, output=output,
+    )
+    rt = bvt33_attachment(binding.experts).require_live().runtime
+    spec = rt.launch_spec(binding.p8_launch)
+    if not rt.joined_half_topk or not 1 <= rows <= FEW_ROW_MAX_TOKENS or spec.arm not in ("auto", "dec_n16"):
+        raise ValueError("split BVT33 decode requires a joined few-row plan")
+    if (
+        ids.dtype != torch.int32 or weights.dtype != torch.float32 or routes.dtype != torch.float16
+        or routes.shape != (*ids.shape, rt.hidden) or routes.device != source.device
+        or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (ids, weights, routes))
+    ):
+        raise ValueError("split BVT33 decode requires aligned contiguous int32 IDs, float32 weights and FP16 routes")
+    scratch = binding.compiler_scratch
+    rt._validate_real_storage_guards(source, ids, weights, routes if output is None else output, scratch)
+    if phase == "resident":
+        rt._run_chunk(
+            source, ids, None, routes, scratch=scratch, prepacked_input=False, per_route_out=True,
+            config=binding.p8_launch, reserve_sms=binding.p8_reserve_sms,
+        )
+        return
+
+    # Reuse the resident pass's packed input and the same prepared programs.
+    # Keep the full route count for split-K selection and the original FP16 slots.
+    progs = rt._require_programs(rows, spec=spec)
+    offsets, _, ptrs = rt._get_scratch_ptrs(
+        scratch.data_ptr(), rows, spec.route_out_fp16, spec.arm, include_masked_ids=True,
+    )
+    w1, off1, rate1, scale1, w2, off2, rate2, scale2, lut = rt._get_static_ptrs()
+    stream = current_cuda_stream(source.device)
+    masked, act = ptrs["d_masked_ids"], ptrs["d_act_raw"]
+    n = Int32(count)
+    if phase == "w1":
+        # W2 offsets stay negative until the tail arrives. Filter on W1 alone.
+        progs.mask_inactive(ptr(ids), off1, off1, masked, n, stream)
+        packed, scales = ptrs["packed_a"], ptrs["scale_flat"]
+        blocks = ((rt.intermediate + 31) // 32) * count
+        sms = get_active_sm_count(source.device, stream=stream) - binding.p8_reserve_sms
+        split_k = 1
+        if count <= 16 and progs.dec_w1_n16_splitk is not None:
+            if rt.hidden >= 512:
+                wave = sms * rt._dec_w1_wave_ctas
+                split_k = 4 if blocks * 4 <= wave else 2 if blocks * 2 <= wave else 1
+            elif blocks < sms:
+                split_k = 2
+        if split_k > 1:
+            partials = ptrs["d_w1_splitk"]
+            progs.dec_w1_n16_splitk(
+                w1, off1, rate1, lut, packed, scales, masked, partials, n, Int32(1), Int32(split_k), stream,
+            )
+            progs.dec_w1_splitk_reduce(partials, scale1, masked, act, n, Int32(split_k), stream)
+        else:
+            run = progs.select_w1_n16(blocks, sms, source.device)
+            run(w1, off1, rate1, scale1, lut, packed, scales, masked, act, n, Int32(1), stream)
+        return
+
+    if phase != "w2" or output is None:
+        raise ValueError("split BVT33 decode requires a W2 destination")
+    # One tile per CTA keeps both atoms of a single cold pick parallel.
+    run = progs.dec_w2_32 if count <= 8 else progs.dec_w2_64
+    run(w2, off2, rate2, scale2, lut, act, masked, ptrs["route_output"], n, Int32(1), stream)
+
+    def view(name, dtype):
+        start, size = offsets[name]
+        return scratch.narrow(0, start, size).view(dtype)
+
+    # W2 zeroes masked slots. Scatter only valid misses over resident FP16
+    # results, then round each atom's weighted sum once in the FEWFIX reducer.
+    _scatter_bvt33_misses[(count, triton.cdiv(rt.hidden, 512))](
+        view("d_masked_ids", torch.int32), view("route_output", torch.float16), routes, rt.hidden, 512,
+    )
+    progs.reduce_topk(ptr(routes), ptr(ids), ptr(weights), ptr(output), Int32(rows), stream)
+
+
+@_op_bvt33_few.register_fake
+def _fake_bvt33_few(source, ids, weights, routes, scratch, plan_handle, phase, output=None):
     pass
 
 
