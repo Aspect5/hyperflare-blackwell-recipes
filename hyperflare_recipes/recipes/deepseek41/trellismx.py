@@ -114,6 +114,8 @@ class TrellisMxSource:
     total_sidecar_bytes: int
     manifest_sha256: str
     num_layers: int = DS41_NUM_LAYERS
+    is_bvt32: bool = False
+    is_bvt33: bool = False
 
     @property
     def needs_tp2_to_tp1_merge(self) -> bool:
@@ -188,11 +190,28 @@ def resolve_trellismx_source(
 
     base = Path(snapshot).expanduser().resolve()
     if world_size is None:
-        candidates: tuple[tuple[str, int], ...] = (("trellismx_tp2", 2), ("trellismx_tp1", 1))
+        candidates: tuple[tuple[str, int], ...] = (
+            ("trellismx_bvt33_pair8k_tp2", 2),
+            ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
+            ("trellismx_bvt32_tp2", 2),
+            ("trellismx_tp2", 2),
+            ("trellismx_tp1", 1),
+        )
     elif world_size == 2:
-        candidates = (("trellismx_tp2", 2),)
+        candidates = (
+            ("trellismx_bvt33_pair8k_tp2", 2),
+            ("trellismx_bvt33_pair8k_260bpw_tp2", 2),
+            ("trellismx_bvt32_tp2", 2),
+            ("trellismx_tp2", 2),
+        )
     else:
-        candidates = ((f"trellismx_tp{world_size}", world_size), ("trellismx_tp2", 2))
+        candidates = (
+            (f"trellismx_bvt33_pair8k_tp{world_size}", world_size),
+            (f"trellismx_bvt33_pair8k_260bpw_tp{world_size}", world_size),
+            (f"trellismx_bvt32_tp{world_size}", world_size),
+            (f"trellismx_tp{world_size}", world_size),
+            ("trellismx_tp2", 2),
+        )
 
     for name, expected_src_tp in candidates:
         cand = base / name
@@ -223,6 +242,9 @@ def resolve_trellismx_source(
             )
         total_bytes = sum(path.stat().st_size for path in expected_files)
         manifest_sha256 = _compute_manifest_sha256(cand, expected_files)
+        schema_str = str(meta0.get("schema") or "")
+        is_bvt33 = schema_str.startswith("bvt33-pair8k-") or name.startswith("trellismx_bvt33_")
+        is_bvt32 = is_bvt33 or schema_str == "bvt32-e2m1-tp2.v1" or name.startswith("trellismx_bvt32_")
         return TrellisMxSource(
             root_dir=cand,
             source_tp_size=expected_src_tp,
@@ -230,6 +252,8 @@ def resolve_trellismx_source(
             total_sidecar_bytes=total_bytes,
             manifest_sha256=manifest_sha256,
             num_layers=num_layers,
+            is_bvt32=is_bvt32,
+            is_bvt33=is_bvt33,
         )
     return None
 
@@ -1114,6 +1138,53 @@ def load_ds41_trellis_experts(
             f"DS41 TrellisMX sidecars require world_size in {_SUPPORTED_WORLD_SIZES}, got {world_size}"
         )
     local_inter = global_intermediate_size // world_size
+    if getattr(source, "is_bvt32", False):
+        if source.source_tp_size != world_size:
+            raise ValueError(
+                f"DS41 BVT sidecars in {source.root_dir} have tp_size={source.source_tp_size} "
+                f"and cannot be loaded for world_size={world_size} without resharding"
+            )
+        if getattr(source, "is_bvt33", False):
+            from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE as _BvtRuntimeCls
+        else:
+            from b12x.moe._shared.p8.bvt32.runtime import Bvt32NativeTPMoE as _BvtRuntimeCls
+        from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
+
+        sidecar_path = source.root_dir / f"layer-{layer:03d}-rank-{rank}.safetensors"
+        if not sidecar_path.is_file():
+            raise FileNotFoundError(f"Missing DS41 BVT sidecar: {sidecar_path}")
+        with safe_open(str(sidecar_path), framework="pt", device="cpu") as fh:
+            metadata = dict(fh.metadata() or {})
+            cpu_tensors = {k: fh.get_tensor(k) for k in fh.keys()}
+        with layer_transient_scope():
+            runtime = _BvtRuntimeCls(
+                cpu_tensors,
+                metadata,
+                layer=layer,
+                tp_rank=rank,
+                world_size=world_size,
+                device=device,
+                topk=top_k,
+                hidden=hidden_size,
+                intermediate=local_inter,
+                swiglu_limit=float(swiglu_limit),
+                use_pdl=True,
+            )
+            del cpu_tensors
+            persist_p8_runtime_fields(runtime, include_streams=True)
+            runtime.sidecar_manifest_sha256 = source.manifest_sha256
+            attached = prepare_trellismx_bvt32_experts(
+                runtime,
+                metadata,
+                top_k=top_k,
+                global_intermediate_size=global_intermediate_size,
+                backend=in_tree_p8_backend(),
+            )
+            attached = _persist_tiny_prepared_fields(attached)
+            gc.collect()
+        release_trellismx_layer_page_cache(source, layer=layer, rank=rank, device=device)
+        return attached
+
     cpu_tensors, metadata = load_trellismx_layer_payload(source, layer=layer, rank=rank)
     has_all_sha256 = bool(cpu_tensors) and all(f"sha256_{k}" in metadata for k in cpu_tensors)
     if (not source.needs_tp2_reshard) and has_all_sha256:

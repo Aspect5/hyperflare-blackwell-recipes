@@ -2289,3 +2289,184 @@ def test_load_ds41_trellis_experts_cuda_parity_and_tamper_detection(tmp_path):
             swiglu_limit=10.0,
             device=device,
         )
+
+
+def test_bvt32_sidecar_resolution_world_size_guard_and_persist(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+    from hyperflare_recipes.recipes.deepseek41.trellismx import load_ds41_trellis_experts
+
+    sidecar_dir = tmp_path / "trellismx_bvt32_tp2"
+    sidecar_dir.mkdir()
+    for rank in (0, 1):
+        save_file(
+            {"w1_codes": torch.zeros((16,), dtype=torch.uint8)},
+            str(sidecar_dir / f"layer-000-rank-{rank}.safetensors"),
+            metadata={
+                "schema": "bvt32-e2m1-tp2.v1",
+                "tp_size": "2",
+                "rank": str(rank),
+                "layer": "0",
+            },
+        )
+
+    src_auto = resolve_trellismx_source(tmp_path, world_size=None, num_layers=1)
+    assert src_auto is not None
+    assert src_auto.is_bvt32 is True
+    assert src_auto.source_tp_size == 2
+    assert src_auto.root_dir == sidecar_dir.resolve()
+
+    src_tp2 = resolve_trellismx_source(tmp_path, world_size=2, num_layers=1)
+    assert src_tp2 is not None and src_tp2.is_bvt32 is True
+
+    # Mismatched world_size against a TP=2 BVT32 sidecar must fail closed instead of loading wrong shapes.
+    for bad_ws in (1, 4):
+        with pytest.raises(ValueError, match="cannot be loaded for world_size"):
+            load_ds41_trellis_experts(
+                src_auto,
+                layer=0,
+                rank=0,
+                world_size=bad_ws,
+                num_experts=384,
+                hidden_size=5120,
+                global_intermediate_size=2304,
+                top_k=8,
+                swiglu_limit=10.0,
+                device=torch.device("cpu"),
+            )
+
+    # persist_p8_runtime_fields(..., is_v9_e2m1=True) copies every CUDA persistent tensor into CoreStorage.
+    copied: list[str] = []
+    recorded: list[int] = []
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    fake_a = torch.zeros((8,), dtype=torch.uint8).as_subclass(_FakeCudaTensor)
+    fake_b = torch.ones((4,), dtype=torch.float16).as_subclass(_FakeCudaTensor)
+    fake_rt = SimpleNamespace(
+        is_v9_e2m1=True,
+        persistent_tensors=("w1_codes", "w1_row_scales"),
+        w1_codes=fake_a,
+        w1_row_scales=fake_b,
+    )
+    monkeypatch.setattr(
+        packer_mod,
+        "persistent_copy",
+        lambda t: (copied.append(str(t.dtype)), t.clone())[1],
+    )
+    monkeypatch.setattr(
+        packer_mod,
+        "record_numeric_tensor",
+        lambda t: recorded.append(int(t.numel())),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    packer_mod.persist_p8_runtime_fields(fake_rt, include_streams=True)
+    assert copied == ["torch.uint8", "torch.float16"]
+    assert recorded == [8, 4]
+    assert fake_rt.w1_codes is not fake_a
+    assert fake_rt.w1_row_scales is not fake_b
+
+
+def test_bvt33_pair8k_sidecar_discovery_and_tight_tp2_policy(tmp_path):
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+    from hyperflare_recipes.recipes.deepseek41.trellismx import load_ds41_trellis_experts
+
+    for dirname in ("trellismx_bvt33_pair8k_tp2", "trellismx_bvt33_pair8k_260bpw_tp2"):
+        root = tmp_path / f"snap_{dirname}"
+        sidecar_dir = root / dirname
+        sidecar_dir.mkdir(parents=True)
+        for rank in (0, 1):
+            save_file(
+                {"w1_codes": torch.zeros((16,), dtype=torch.uint8)},
+                str(sidecar_dir / f"layer-000-rank-{rank}.safetensors"),
+                metadata={
+                    "schema": "bvt33-pair8k-e4m3-tp2.v1",
+                    "tp_size": "2",
+                    "rank": str(rank),
+                    "layer": "0",
+                },
+            )
+        src = resolve_trellismx_source(root, world_size=None, num_layers=1)
+        assert src is not None
+        assert src.is_bvt32 is True
+        assert src.is_bvt33 is True
+        assert src.source_tp_size == 2
+        assert src.root_dir == sidecar_dir.resolve()
+
+        with pytest.raises(ValueError, match="cannot be loaded for world_size"):
+            load_ds41_trellis_experts(
+                src,
+                layer=0,
+                rank=0,
+                world_size=1,
+                num_experts=384,
+                hidden_size=5120,
+                global_intermediate_size=2304,
+                top_k=8,
+                swiglu_limit=10.0,
+                device=torch.device("cpu"),
+            )
+
+    # Discrete SM120 TP=2 resident TrellisMX enables tight_tmx_tp2 policy; SM121 / spans_hosts / >100 GiB disable it.
+    pol_tight = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=16384,
+        trellismx=True,
+        tiered_offload=False,
+        resident_budget_bytes=96 << 30,
+    )
+    assert pol_tight.memory.engram_projection_gather is True
+    assert pol_tight.memory.tight_vram_export is True
+    assert pol_tight.memory.unmap_dynamic_during_compile is True
+    assert pol_tight.memory.tuning_growth_mib == 320
+    assert pol_tight.memory.compiler_worker_device_bytes == (768 << 20)
+
+    for kw in (
+        {"is_sm121": True, "resident_budget_bytes": 96 << 30},
+        {"multi_tp": True, "resident_budget_bytes": 96 << 30},
+        {"shared_extents": True, "resident_budget_bytes": 96 << 30},
+        {"resident_budget_bytes": 128 << 30},
+        {"world_size": 4, "resident_budget_bytes": 96 << 30},
+    ):
+        opts = {"world_size": 2, "prefill_chunk_size": 16384, "trellismx": True, "tiered_offload": False}
+        opts.update(kw)
+        pol = DeepSeek41TP3Policy.resolve(**opts)
+        assert pol.memory.engram_projection_gather is False
+        assert pol.memory.tight_vram_export is False
+        assert pol.memory.unmap_dynamic_during_compile is False
+        assert pol.memory.tuning_growth_mib is None
+        assert pol.memory.compiler_worker_device_bytes is None
+
+    # _declaration_scratch_pools enables deferred scratch for discrete TP2 TrellisMX <=100 GiB only.
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _declaration_scratch_pools
+
+    fake_storage = SimpleNamespace(scratch_pool=lambda: object())
+    off_disabled = SimpleNamespace(enabled=False, uses_shared_extents=False)
+    dec_pools, vis_pool = _declaration_scratch_pools(
+        fake_storage,
+        world_size=2,
+        total_memory=96 << 30,
+        spans_hosts=False,
+        offload_params=off_disabled,
+        is_exl3=False,
+        tmx_source=src,
+        vision=True,
+    )
+    assert len(dec_pools) == 2 and vis_pool is not None
+    dec_roce, vis_roce = _declaration_scratch_pools(
+        fake_storage,
+        world_size=2,
+        total_memory=96 << 30,
+        spans_hosts=True,
+        offload_params=off_disabled,
+        is_exl3=False,
+        tmx_source=src,
+        vision=True,
+    )
+    assert dec_roce == () and vis_roce is None
