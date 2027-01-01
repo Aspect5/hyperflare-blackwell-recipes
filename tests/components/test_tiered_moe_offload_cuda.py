@@ -2029,7 +2029,11 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
         fc1_b = torch.zeros((R,), dtype=torch.bfloat16, device=device)
         fc2_w = torch.zeros((E, R), dtype=torch.bfloat16, device=device)
         fc2_b = torch.full((E,), -5.0, dtype=torch.bfloat16, device=device)
-        for e in range(400, 410):
+        # Completed bypass copies stay pinned. Give each replay fresh slots
+        # and leave eight eligible experts for the final full batch.
+        free_slots_per_replay = [0] + [1] * 8 + [8]
+        hot_experts = range(400, 400 + sum(free_slots_per_replay))
+        for e in hot_experts:
             fc2_b[e] = 8.0
         w_router_zero = torch.zeros((E, H), dtype=torch.bfloat16, device=device)
 
@@ -2039,7 +2043,7 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                0, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
+                0, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, len(hot_experts),
             )
         compute_stream.synchronize()
         worker.wait_idle()
@@ -2049,7 +2053,7 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
+                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, len(hot_experts),
             )
 
         # Saturate the queue before the first eligible layer.
@@ -2070,7 +2074,8 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
         with torch.cuda.graph(graph, stream=compute_stream):
             prefetch()
 
-        for first, free in ((0, 0), (0, 1), (1, 8)):
+        first = 0
+        for free in free_slots_per_replay:
             with torch.cuda.stream(compute_stream):
                 pins.fill_(step)
                 pins[first : first + free].zero_()
@@ -2084,11 +2089,12 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
             }
             for opcode, expert, _, offset in copies:
                 assert opcode == OPCODE_DISK_TO_DEV
-                assert E + 400 <= expert < E + 410
+                assert expert - E in hot_experts
                 slot = offset // slab_bytes
                 assert state[5][expert].item() == slot
                 assert torch.equal(device_pool[slot].cpu(), disk_slabs[expert])
             cmds_before += free
+            first += free
     finally:
         worker.stop()
         control.close()
