@@ -907,7 +907,8 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
     const uint64_t ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
     const uint32_t comp_slots = hdr->completion_slots;
-    if (pooled && (!comp_slot_expected || uint32_t(w_cnt) > comp_slots / 2)) __trap();
+    // A pooled wave must never wrap around and reuse a live bypass slot.
+    if (pooled && (w_cnt > bypass_cap || !comp_slot_expected || uint32_t(w_cnt) > comp_slots / 2)) __trap();
     const int base_off = buf_idx * wave_cap;
     const int64_t slot_off = (bypass_cap >= static_cast<int64_t>(2 * wave_cap))
         ? static_cast<int64_t>(base_off)
