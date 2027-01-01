@@ -178,7 +178,10 @@ alongside universal `ignition` flags (`--max-concurrency`,
   copies, so `--offload-predictor auto` selects `none`. It supports one GPU.
   Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
-  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
+  can use; startup prints the reason. Steps of more than eight rows compute
+  the experts already on the GPU while missing ones are copied, then add a
+  second pass for the rest in BF16, so the last bits of an answer can depend
+  on which experts were already there. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
