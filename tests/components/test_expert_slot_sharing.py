@@ -9,6 +9,7 @@ functions the CUDA kernels call. Eviction, copies, and slot ownership run only o
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import math
 import random
@@ -22,7 +23,7 @@ import torch
 from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout, TieredMoeConfig
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, TieredMoeRuntime
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
-from hyperflare_recipes.recipes.deepseek41.recipe import _DeepSeek41OffloadParameters
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, _DeepSeek41OffloadParameters
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 
@@ -179,6 +180,20 @@ def test_sharing_is_refused_before_weights_are_packed(tmp_path):
             _DeepSeek41OffloadParameters(**options).validate(context)
     with pytest.raises(ValueError, match="requires one GPU and single-extent"):
         _attachment(tmp_path, lcm_shards=6, share_expert_slots=True)
+
+
+def test_sharing_plans_one_gpu_and_refuses_an_explicit_second():
+    options = _DeepSeek41OffloadParameters(enabled=True, share_expert_slots=True)
+    shared = replace(RECIPE.parameters, tiered_moe_offload=options)
+    default = replace(RECIPE.parameters, tiered_moe_offload=replace(options, share_expert_slots=False))
+    context = ParameterContext(
+        recipe=RECIPE, checkpoint=SimpleNamespace(alias=None, trellismx_sidecar_bytes=1), world_size=1
+    )
+    assert default.filter_world_sizes((1, 2), context) == (1, 2)
+    assert shared.filter_world_sizes((1, 2), context) == (1,)
+    with pytest.raises(UsageError, match="supports one GPU"):
+        options.validate(ParameterContext(root=replace(shared, tensor_parallel=2)))
+    options.validate(ParameterContext(root=replace(shared, tensor_parallel=1)))
 
 
 def test_unified_export_shares_slots_only_in_the_offload_variant(tmp_path):

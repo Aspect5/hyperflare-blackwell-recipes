@@ -162,7 +162,9 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
             return
         if not self.enabled:
             raise UsageError("--offload-share-expert-slots requires --enable-offload")
-        if any(size > 1 for size in (context.world_size or 1, *(getattr(context, "tp_sizes", None) or ()))):
+        requested = getattr(context.root, "tensor_parallel", None)
+        tp_sizes = getattr(context, "tp_sizes", None) or ()
+        if any((size or 1) > 1 for size in (context.world_size, requested, *tp_sizes)):
             raise UsageError("--offload-share-expert-slots supports one GPU")
         if context.checkpoint is not None and _trellismx_sidecar_bytes(context.checkpoint) is None:
             raise UsageError("--offload-share-expert-slots requires a TrellisMX checkpoint")
@@ -672,6 +674,8 @@ class DeepSeek41Parameters(RecipeParameters):
             allow_tp1 = self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
             allowed_duo = (1, 2) if allow_tp1 else (2,)
             sizes = tuple(size for size in sizes if size in allowed_duo)
+        if self.tiered_moe_offload.share_expert_slots:
+            sizes = tuple(size for size in sizes if size == 1)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
