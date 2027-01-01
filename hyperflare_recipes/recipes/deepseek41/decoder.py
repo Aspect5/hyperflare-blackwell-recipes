@@ -6442,6 +6442,7 @@ class PreparedLayer:
         packed_engram_blk0_prefetch=None,
         dcp_recon_kv=None,
         dcp_recon_index=None,
+        pending_lookahead=None,
     ):
         run_fn = getattr(self, "_run", None)
         incoming, next_mix, records, selection, _ = (
@@ -6494,8 +6495,27 @@ class PreparedLayer:
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
             dcp_recon_kv=dcp_recon_kv,
             dcp_recon_index=dcp_recon_index,
+            **({} if pending_lookahead is None else {"pending_lookahead": pending_lookahead}),
         )
         return incoming, next_mix, records, selection
+
+    @property
+    def defers_lookahead_join(self) -> bool:
+        """Whether this layer's lookahead can still run while the next layer's attention starts.
+
+        Only the plain path calls the experts once per step. The sharded, halved and persistent paths
+        keep the join inside the experts.
+        """
+        runtime = getattr(self.experts, "runtime", None)
+        return (
+            getattr(self.experts, "_supports_defer_join", False)
+            and not getattr(self.experts, "is_tiled_prefill", False)
+            and getattr(getattr(runtime, "config", None), "predictor_mode", "none") != "none"
+            and getattr(self, "persistent_decode", None) is None
+            and not getattr(self, "pipelined_ffn", False)
+            and not getattr(self, "row_shard_dma", False)
+            and not getattr(self, "row_shard_roce", False)
+        )
 
     def _prepare_attn_shard(self, normalized):
         if self.attn_quantizer_plan is None:
@@ -10828,6 +10848,7 @@ class PreparedLayer:
         packed_engram_blk0_prefetch=None,
         dcp_recon_kv=None,
         dcp_recon_index=None,
+        pending_lookahead=None,
     ):
         if getattr(self, "row_shard_dma", False):
             if getattr(self, "attention_plane_gather", None) is not None:
@@ -11646,6 +11667,13 @@ class PreparedLayer:
             and prequant_v is None
             and not has_draft_ctx
         )
+        if pending_lookahead is not None:
+            # The previous layer's lookahead shares the slot directory and the copy queue with this
+            # layer's demand, so it has to finish here and no earlier.
+            if pending_lookahead[0] is not None:
+                self.experts.runtime.join_pending_predict(pending_lookahead[0], ids)
+                pending_lookahead[0] = None
+            prequant_kw["defer_join"] = True
         prefetched_shared = None
         if split_tiered_shared:
             # Launch PCIe demand DMA before running the dense shared expert so shared MLP
@@ -11667,6 +11695,8 @@ class PreparedLayer:
                 image_mask=image_mask,
                 **prequant_kw,
             )
+            if pending_lookahead is not None:
+                routed, pending_lookahead[0] = routed
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
@@ -14107,6 +14137,7 @@ class PreparedDecoder:
         )
         decoder_start = self.weights.config.decoder_start
         captured_aux_layers: set[int] = set()
+        pending_lookahead = [None]
         for index, layer in enumerate(self.layers):
             boundary = None
             if layer.boundary is not None:
@@ -14271,6 +14302,11 @@ class PreparedDecoder:
                 layer_image_mask = image_mask_sh
             else:
                 layer_image_mask = image_mask
+            if getattr(layer, "defers_lookahead_join", False):
+                layer_kw["pending_lookahead"] = pending_lookahead
+            elif pending_lookahead[0] is not None:
+                self._offload_runtime.join_pending_predict(pending_lookahead[0], incoming[0])
+                pending_lookahead[0] = None
             incoming, pre_mix, record, selection = layer(
                 incoming,
                 pre_mix,
@@ -14346,6 +14382,9 @@ class PreparedDecoder:
             if packed_blk0_handoff:
                 packed_engram_blk0_by_consumer[packed_blk0_consumer] = packed_blk0_handoff[0]
             records.append(record)
+        if pending_lookahead[0] is not None:
+            self._offload_runtime.join_pending_predict(pending_lookahead[0], incoming[0])
+            pending_lookahead[0] = None
         if self.encoder_only:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
