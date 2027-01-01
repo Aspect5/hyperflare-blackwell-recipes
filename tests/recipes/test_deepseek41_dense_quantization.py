@@ -239,6 +239,36 @@ def sm120_session():
     )
 
 
+def test_wo_a_binding_does_not_copy_unbacked_declarations(sm120_session):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoDeclarationCopies(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (torch.ops.aten.clone.default, torch.ops.aten.copy_.default):
+                raise AssertionError(f"{func} reads unbacked declaration storage during binding")
+            return func(*args, **(kwargs or {}))
+
+    rows, groups, n, k = 8192, 8, 1024, 4096
+    name = "prefill8192.layer0.attention.output.wo_a"
+    with FakeTensorMode():
+        source = torch.empty((rows, groups * k), dtype=torch.bfloat16, device="cuda:0")
+        weight = MXFP6LinearWeight(
+            source.new_empty((groups * n, 3 * k // 4), dtype=torch.uint8),
+            source.new_empty((groups, n // 128, k // 128, 32, 4, 4), dtype=torch.uint8),
+        )
+        projection = PreparedMXFP6Projection(
+            source, weight, source.new_empty((rows, groups * n)), session=sm120_session, name=name,
+            examples={}, example_role="attention.wo_a",
+        )
+        projection.functional(session=sm120_session)
+        assert sm120_session.prime is False
+        request = sm120_session._recorded_requests[name]
+        with NoDeclarationCopies():
+            call = request.prepare_call(None)
+        assert callable(call.run)
+
+
 @pytest.mark.parametrize("rows,groups,n,k,pipelined", [
     (1, 1, 1792, 5120, False),
     (64, 1, 1792, 5120, True),

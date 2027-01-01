@@ -122,12 +122,18 @@ class PreparedMXFP6Projection:
 
         operands = partial(_operands, bases[0], bases[2], *self.parts, output)
 
-        def prepare_projection(state, *, benchmark=False):
-            if benchmark:
-                views = benchmark_resource(session, ("mxfp6", name), partial(operands, trial=True))
-            else:
-                views = operands()
+        def run_projection(state, views):
             a, sa, b, sb, out = views
+            return state.run(a, sa, b, sb, None, out, None, torch.bfloat16, None)
+
+        def prepare_projection(state):
+            # Declaration storage can be unmapped during binding. Grouping the
+            # activations and scales reads both buffers, so defer it to execution.
+            return PreparedCall(run=lambda: run_projection(state, operands()))
+
+        def benchmark_projection(state):
+            views = benchmark_resource(session, ("mxfp6", name), partial(operands, trial=True))
+            a, sa, _, _, out = views
 
             def produce():
                 # E4M3FN 1.0 with unit UE8M0 scales, using the actual packed weights.
@@ -135,17 +141,14 @@ class PreparedMXFP6Projection:
                 sa.view(torch.uint8).fill_(127)
 
             return PreparedCall(
-                run=lambda: state.run(a, sa, b, sb, None, out, None, torch.bfloat16, None),
-                produce=produce if benchmark else None, output=out if benchmark else None,
-                priming_owners=views,
+                run=partial(run_projection, state, views), produce=produce, output=out, priming_owners=views,
             )
 
         declare(session, (
             self.quantizer_plan.request(name=name + ".activation", prepare_call=lambda state: PreparedCall(
                 run=lambda: state.run(source, encoded.values, encoded.scale_rows, encoded.scale_mma),
             )),
-            self.plan.request(name=name, prepare_call=prepare_projection,
-                              benchmark_call=partial(prepare_projection, benchmark=True)),
+            self.plan.request(name=name, prepare_call=prepare_projection, benchmark_call=benchmark_projection),
         ))
 
     def functional(self, *, session):
