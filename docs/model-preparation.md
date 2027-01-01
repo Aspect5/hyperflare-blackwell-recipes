@@ -179,7 +179,10 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--offload-predictor direct-one`, so `--offload-predictor auto` selects
   `none`. It supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
-  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
+  can use; startup prints the reason. Steps of nine or more rows compute
+  the experts already on the GPU while missing ones are copied, then add a
+  second pass for the rest in BF16, so the last bits of an answer can depend
+  on which experts were already there. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`.
 
   `--offload-predictor direct-one` projects up to 16 live decode rows

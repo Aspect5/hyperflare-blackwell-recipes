@@ -259,7 +259,13 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._has_size_classes:
+        # Shared slots keep repeated misses on the tiled path as well. That path computes the
+        # resident experts while the misses are copied, so wider decode steps stay on it.
+        if (
+            runtime.config.predictor_mode == "none"
+            and self._has_size_classes
+            and not getattr(runtime.config, "share_expert_slots", False)
+        ):
             # Demand-only external pools never use the MAX_T=8 lookahead predictor scratch, so any
             # batch whose worst-case active experts fit within s_active_decode runs in a single pass
             # instead of falling into multi-wave tiled prefill.
@@ -1594,8 +1600,12 @@ class PreparedTieredRoutedExperts:
             _validate_size_classes(
                 rt.expert_rate_all, rt.rate_bytes, rt.num_classes, expected_experts=rt.config.num_layers * E,
             )
-            wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
             max_active = min(E, self.tokens * self.top_k)
+            if self._atoms_per_expert <= 1 and max_active <= rt.config.s_active_max:
+                # The bypass ring holds every expert the step can miss, so one wave is enough.
+                wave_cap = max_active
+            else:
+                wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
             k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
             pass0_ids = torch.empty_like(ids)
             pass0_weights = torch.empty_like(weights)
