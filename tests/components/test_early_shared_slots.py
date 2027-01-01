@@ -116,7 +116,7 @@ def _prepare_layer(tmp_path, monkeypatch, layer, calls, *, share=True, mode="dir
         active_count=count, feat_scratch=torch.zeros((1,), dtype=torch.bfloat16),
         vram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
         ram_slot_byte_off=torch.zeros((EXPERTS,), dtype=torch.int64),
-        expert_rate_all=torch.zeros((EXPERTS,), dtype=torch.int32), rate_bytes=torch.zeros((2,), dtype=torch.int64),
+        expert_rate_all=torch.zeros((LAYERS * EXPERTS,), dtype=torch.int32), rate_bytes=torch.zeros((2,), dtype=torch.int64),
         num_rates=2, device_pool=byte, trellis_unpack_scratch=byte, cache_dir=str(tmp_path / "cache"),
         prefill_wave_cap=64, **{f"prefill_{name}": count for name in (
             "cold_experts", "cold_count", "wave_slots", "wave_comp", "wave_cookies", "wave_rslots", "active_flag")},
@@ -150,8 +150,8 @@ def _run_layer(tmp_path, monkeypatch, layer, *, share=True, mode="direct-one", r
 
 
 @pytest.mark.parametrize("layer", [0, 1])
-def test_a_layer_keeps_its_early_copy_after_asking_for_the_next(tmp_path, monkeypatch, layer):
-    calls, early = _run_layer(tmp_path, monkeypatch, layer)
+def test_a_one_row_step_keeps_its_early_copy_after_asking_for_the_next(tmp_path, monkeypatch, layer):
+    calls, early = _run_layer(tmp_path, monkeypatch, layer, rows=1)
     assert calls.names() == [
         "_op_demand_and_remap", "_op_fork_direct_prefetch", "_op_early_keep", "_op_wait_and_bind_p8", "experts", "join",
         "_op_early_publish",
@@ -163,8 +163,8 @@ def test_a_layer_keeps_its_early_copy_after_asking_for_the_next(tmp_path, monkey
     assert args["_op_early_publish"][-4:-1] == (layer, EXPERTS, 0)
 
 
-def test_the_last_layer_asks_for_nothing_and_drains(tmp_path, monkeypatch):
-    calls, early = _run_layer(tmp_path, monkeypatch, LAYERS - 1)
+def test_the_last_layer_of_a_one_row_step_asks_for_nothing_and_drains(tmp_path, monkeypatch):
+    calls, early = _run_layer(tmp_path, monkeypatch, LAYERS - 1, rows=1)
     assert calls.names() == [
         "_op_demand_and_remap", "_op_wait_and_bind_p8", "experts", "_op_early_keep", "_op_early_publish",
     ]
@@ -174,9 +174,10 @@ def test_the_last_layer_asks_for_nothing_and_drains(tmp_path, monkeypatch):
     assert args["_op_early_publish"][-2] == 1
 
 
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
 @pytest.mark.parametrize("layer", [0, 1])
-def test_a_wide_step_asks_for_the_next_expert_before_its_own_experts_run(tmp_path, monkeypatch, layer):
-    calls, early = _run_layer(tmp_path, monkeypatch, layer, rows=16)
+def test_a_step_asks_for_the_next_expert_before_its_own_experts_run(tmp_path, monkeypatch, layer, rows):
+    calls, early = _run_layer(tmp_path, monkeypatch, layer, rows=rows)
     assert calls.names() == [
         "_op_trellis_tiled_plan", "_op_fork_direct_prefetch", "experts", "_op_trellis_tiled_wave_prepare",
         "_op_early_keep", "experts", "_op_add_bf16_if_active", "join", "_op_early_publish",
@@ -189,9 +190,10 @@ def test_a_wide_step_asks_for_the_next_expert_before_its_own_experts_run(tmp_pat
     assert args["_op_early_publish"][-4:-1] == (layer, EXPERTS, 0)
 
 
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
 @pytest.mark.parametrize("layer", [0, LAYERS - 1])
-def test_a_wide_step_adds_its_routes_once(tmp_path, monkeypatch, layer):
-    calls, _ = _run_layer(tmp_path, monkeypatch, layer, rows=16, ordered=True)
+def test_a_step_adds_its_routes_once(tmp_path, monkeypatch, layer, rows):
+    calls, _ = _run_layer(tmp_path, monkeypatch, layer, rows=rows, ordered=True)
     last = layer == LAYERS - 1
     assert calls.names() == [
         "_op_trellis_tiled_plan", *([] if last else ["_op_fork_direct_prefetch"]), "_op_start_p8_routes",
@@ -205,11 +207,12 @@ def test_a_wide_step_adds_its_routes_once(tmp_path, monkeypatch, layer):
     assert any(a is start[1] for a in plan) and any(a is start[2] for a in plan)
     assert finish[1] is start[1] and finish[2] is start[2] and finish[7] is start[5]
     assert any(a is finish[3] for a in wave) and any(a is finish[4] for a in wave)
-    assert start[5].numel() == 4096 + 16 * TOP_K * HIDDEN * 4
+    assert start[5].numel() == 4096 + rows * TOP_K * HIDDEN * 4
 
 
-def test_the_last_layer_of_a_wide_step_asks_for_nothing_and_drains(tmp_path, monkeypatch):
-    calls, _ = _run_layer(tmp_path, monkeypatch, LAYERS - 1, rows=16)
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
+def test_the_last_layer_asks_for_nothing_and_drains(tmp_path, monkeypatch, rows):
+    calls, _ = _run_layer(tmp_path, monkeypatch, LAYERS - 1, rows=rows)
     assert calls.names() == [
         "_op_trellis_tiled_plan", "experts", "_op_trellis_tiled_wave_prepare", "experts", "_op_add_bf16_if_active",
         "_op_early_keep", "_op_early_publish",
@@ -229,10 +232,16 @@ def test_other_modes_launch_what_they_did_before(tmp_path, monkeypatch, share, m
     calls, early = _run_layer(tmp_path, monkeypatch, layer, share=share, mode=mode)
     assert early is None
     assert not {"_op_early_keep", "_op_early_publish"} & set(calls.names())
+    if share:
+        # Sharing computes the resident experts while the misses are copied, in every predictor mode.
+        assert calls.names() == [
+            "_op_trellis_tiled_plan", "experts", "_op_trellis_tiled_wave_prepare", "experts", "_op_add_bf16_if_active",
+        ]
+        return
     assert dict(calls)["_op_demand_and_remap"][-1] == 1  # direct_p8_mode is still the last argument
 
 
-@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("layer", [0, 1, LAYERS - 1])
 def test_a_layer_compiles_when_its_handles_are_symbolic(tmp_path, monkeypatch, layer, rows):
     """Preparation compiles with every ``*handle`` attribute unbacked, so none may decide a branch or a flag."""

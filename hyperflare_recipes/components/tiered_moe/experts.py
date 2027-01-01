@@ -254,9 +254,10 @@ class PreparedTieredRoutedExperts:
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
         # Shared slots keep repeated misses on the tiled path as well. That path computes the
-        # resident experts while the misses are copied, so wider decode steps stay on it.
-        if getattr(runtime.config, "early_slots", 0):
-            max_dec_toks = min(max_dec_toks, 8)
+        # resident experts while the misses are copied. The single pass waits for every copy
+        # first, so only a one-row step, which has little to compute meanwhile, stays on it.
+        if getattr(runtime.config, "share_expert_slots", False) and self._is_trellis_p8:
+            max_dec_toks = 1
         if (
             runtime.config.predictor_mode == "none"
             and self._is_trellis_p8
