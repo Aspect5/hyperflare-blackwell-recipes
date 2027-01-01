@@ -425,6 +425,8 @@ class TieredMoeRuntime:
             expected = config.num_layers * config.num_experts
             if len(class_ids) != expected or any(not 0 <= c < self.num_classes for c in class_ids):
                 raise ValueError(f"expected {expected} tiered expert class IDs in [0, {self.num_classes})")
+        if config.share_expert_slots and not (self.is_trellis_p8 and not self.layout.atoms_per_expert):
+            raise ValueError("share_expert_slots requires single-extent TrellisMX experts")
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer, ...]
         if isinstance(self.layout, Bvt33SlabLayout):
             self.layer_scales = tuple(packer.bvt33_layers)
@@ -1146,6 +1148,7 @@ class TieredMoeRuntime:
                     self.device_pool, self.trellis_unpack_scratch,
                     atoms_per_expert, self.config.hidden_size, 1,
                     self.comp_slot_expected,
+                    int(self.config.share_expert_slots),
                 )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
@@ -1839,6 +1842,9 @@ class TieredMoeAttachment:
             else Path(kernel_cache) / "tiered-moe-extents" / default_subdir
         )
         extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
+        share_expert_slots = bool(getattr(params, "share_expert_slots", False))
+        if share_expert_slots and (world_size > 1 or (lcm_shards or 1) > 1):
+            raise ValueError("share_expert_slots requires one GPU and single-extent TrellisMX experts")
         cfg = TieredMoeConfig(
             num_layers=num_layers,
             num_experts=num_experts,
@@ -1862,6 +1868,7 @@ class TieredMoeAttachment:
             model_tag=effective_tag,
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
+            share_expert_slots=share_expert_slots,
         )
         return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
 
@@ -1899,6 +1906,8 @@ class TieredMoeAttachment:
         }
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if getattr(params, "share_expert_slots", False):
+            fields["tiered_moe_share_expert_slots"] = "1"
         return fields
 
     def identity_fields(self) -> dict[str, str]:

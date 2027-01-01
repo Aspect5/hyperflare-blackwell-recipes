@@ -159,6 +159,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     BVT v4 HYB-E4M3 sidecars (`trellismx_bvt4_hyb_n32k64_tp2/`) offload the same
     way. Every shard must carry its own pair table, and FlashInfer must provide
     the `hyb_n32k64` kernels. HYB-E4M3 offload has not run on a GPU.
+  - `--offload-share-expert-slots`: with `--enable-offload` on a TrellisMX
+    checkpoint and one GPU, let resident expert slots move between layers. See
+    [model preparation](../model-preparation.md).
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
