@@ -57,6 +57,7 @@ from hyperflare_recipes.components.expert_overlap import (
     update_shared_expert_schedule_target_key,
     weight_format_signature,
 )
+from hyperflare_recipes.components.fused_router import PreparedFusedRouter, sm120_router_layout
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
@@ -5923,22 +5924,35 @@ class PreparedLayer:
                 )
             if getattr(self.attention_reduce, "dynamic_live_rows", False):
                 self.dynamic_live_rows = True
-            self.router_projection = UnquantizedProjection(
-                s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
-            )
-            self.router = PreparedRouter(
-                s.router_logits,
-                s.router,
+            router_options = dict(
                 session=session,
-                name=name + ".topk",
                 score_func=text["scoring_func"],
                 renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"],
                 correction_bias=weights.experts.correction,
-                image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                image_mask=self.image_mask,
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
             )
+            if (
+                mode in ("decode", "verify") and shard.world_size == 1 and tokens <= 8
+                and getattr(weights.experts.experts, "_is_offloaded_layer_scales", False)
+                and sm120_router_layout(
+                    s.ffn_hc.normalized, weights.experts.router, weights.experts.correction, top_k=s.router.ids.shape[1]
+                )
+            ):
+                self.router_projection = None
+                self.router = PreparedFusedRouter(
+                    s.ffn_hc.normalized, weights.experts.router, s.router_logits, s.router,
+                    name=name + ".router_topk", **router_options,
+                )
+            else:
+                self.router_projection = UnquantizedProjection(
+                    s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
+                )
+                self.router = PreparedRouter(
+                    s.router_logits, s.router, name=name + ".topk", **router_options,
+                    image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                    image_mask=self.image_mask,
+                )
             self.experts = PreparedRoutedExperts(
                 s.ffn_hc.normalized,
                 weights.experts.experts,
@@ -6567,6 +6581,26 @@ class PreparedLayer:
         full_srows = full_srows_2d.view(1, full_rows, hidden // 32)
         full_smma = pack_mxfp8_scale_mma(full_srows_2d, hidden)
         return full_vals, (full_vals, full_srows, full_smma)
+
+    def _route_and_start_shared(self, normalized, image_mask, valid_tokens, allow_concurrent_shared=True):
+        options = {"image_mask": image_mask}
+        if valid_tokens is not None:
+            options["num_valid_tokens"] = valid_tokens
+        # A fused projection publishes logits and IDs together. A separate projection
+        # can start the shared expert while top-k runs on the main stream.
+        after_route = self.router_projection is None or getattr(self, "_split_shared_after_route", False)
+        start_shared = allow_concurrent_shared and self.concurrent_shared is not None
+        pending = None
+        if self.router_projection is None:
+            logits, route = self.router(normalized, **options)
+        else:
+            logits = self.router_projection(normalized)
+            if start_shared and not after_route:
+                pending = self.concurrent_shared.start(normalized, anchors=(logits,))
+            route = self.router(logits, **options)
+        if start_shared and after_route:
+            pending = self.concurrent_shared.start(normalized, anchors=(logits, route.ids))
+        return logits, route, pending
 
     def _prepare_ffn_shard(self, normalized, mask, num_valid_tokens):
         logits = self.router_projection(normalized)
@@ -11687,25 +11721,13 @@ class PreparedLayer:
                 dependencies=(normalized,),
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
-        router_logits = self.router_projection(normalized)
-        split_shared_after_route = (
-            self.concurrent_shared is not None
-            and projection_prefetch is None
-            and bool(getattr(self, "_split_shared_after_route", False))
+        valid_tokens = metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None
+        router_logits, route, pending = self._route_and_start_shared(
+            normalized,
+            image_mask,
+            valid_tokens,
+            allow_concurrent_shared=projection_prefetch is None,
         )
-        pending = (
-            None
-            if (self.concurrent_shared is None or split_shared_after_route or projection_prefetch is not None)
-            else self.concurrent_shared.start(normalized, anchors=(router_logits,))
-        )
-        router_kwargs = {"image_mask": image_mask}
-        if getattr(self, "has_valid_tokens", False):
-            router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
-        route = self.router(router_logits, **router_kwargs)
-        if split_shared_after_route:
-            pending = self.concurrent_shared.start(
-                normalized, anchors=(router_logits, route.ids)
-            )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
@@ -11765,7 +11787,7 @@ class PreparedLayer:
             local_ids, local_weights = self.experts.launch_demand(
                 ids,
                 route.weights,
-                num_valid_tokens=router_kwargs.get("num_valid_tokens"),
+                num_valid_tokens=valid_tokens,
             )
             prefetched_shared = self.shared(normalized)
             routed = self.experts.finish_staged(normalized, local_ids, local_weights)
