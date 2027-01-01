@@ -128,7 +128,7 @@ def test_bvt33_joined_precision_at_preparation():
             assert arms <= {"m16_8w", "m16_4w"}
 
 
-def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
+def _tiered_pool():
     atoms, joined, layer, layout = _pool_tables(32, torch.device("cpu"))
     _, multi, attach = get_bvt33_external_runtime_classes()
     physical = multi(atoms=atoms, tp_rank=0, world_size=1)
@@ -137,7 +137,7 @@ def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
     rt = TieredMoeRuntime.__new__(TieredMoeRuntime)
     rt.stream_handle = 0
     rt.layout, rt.layer_scales = layout, (layer,)
-    rt.is_bvt33 = True
+    rt.is_bvt33 = rt.is_varrate = True
     rt.k_dma, rt.k_nvme = 2, 4
     rt.router_weights = rt.router_biases = ()
     rt.bvt33_layer_experts = (attach(physical, top_k=6, global_intermediate_size=256),)
@@ -145,6 +145,11 @@ def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
         attach(joined, top_k=12, global_intermediate_size=256) if joined is not None else None,
     )
     layer.bind_runtime(rt)
+    return rt, layer
+
+
+def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
+    rt, layer = _tiered_pool()
     session = RecordedPreparationSession(
         device="cpu", checkpoint="synthetic", workload_schema="bvt33", numerical_policy="bf16",
     )
@@ -163,12 +168,76 @@ def test_tiered_bvt33_prepares_one_pass_within_the_active_list(tmp_path):
         assert op.s_active <= rt.config.s_active_max
         if not tiled:
             assert op.s_active >= min(32, 6 * rows)
-        use_both = joined is not None and rows <= 4 and not tiled
+        use_both = rt.bvt33_joined_experts[0] is not None and rows <= 4 and not tiled
         assert op.plan.query.top_k == (12 if use_both else 6)
         assert op.plan.query.num_experts == (64 if use_both else 32)
         assert op.staged.experts is (rt.bvt33_joined_experts if use_both else rt.bvt33_layer_experts)[0]
         if use_both:
             assert op.plan.query.joined_half_topk == 6
+
+
+@pytest.mark.parametrize("mode", ["direct", "learned", "none"])
+def test_tiered_bvt33_decode_graphs(tmp_path, mode):
+    """Trace the actual demand, predictor, binding and b12x operators with one live row."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    rt, layer = _tiered_pool()
+    rt.router_weights = tuple(torch.empty(32, 512, dtype=torch.bfloat16) for _ in range(5))
+    rt.cache_dir = str(tmp_path)
+    rt.has_ctx_predictor = False
+    rt.layer_pred_weights = {}
+    rt.dir_meta = torch.zeros(64, dtype=torch.int64)
+    rt.active_count = torch.zeros(1, dtype=torch.int32)
+    rt.feat_scratch = torch.empty(32, dtype=torch.bfloat16)
+    rt._active_reads = [torch.zeros(64, dtype=torch.int32) for _ in range(5)]
+    rt._state_reads = [torch.zeros(64, dtype=torch.int32) for _ in range(28)]
+    rt._pred_reads = [torch.zeros(32) for _ in range(5)]
+    rt.vram_slot_byte_off = torch.arange(32, dtype=torch.int64)
+    rt.ram_slot_byte_off = rt.vram_slot_byte_off.clone()
+    rt.expert_rate_all = torch.zeros(160, dtype=torch.int32)
+    rt.rate_bytes = torch.tensor(rt.layout.rate_bytes)
+    rt.rate_w1_bytes = torch.tensor(rt.layout.rate_w1_bytes)
+    rt.rate_atom_bytes = torch.tensor(rt.layout.rate_atom_bytes)
+    rt.num_rates = 1
+    session = RecordedPreparationSession(
+        device="cpu", checkpoint="synthetic", workload_schema="bvt33", numerical_policy="bf16",
+    )
+    rt.config = TieredMoeConfig(
+        5, 32, 512, 256, 6, tmp_path, s_active_decode=64, s_active_prefill=64,
+        predictor_mode=mode, predictor_weights_path=tmp_path / "pred" if mode == "learned" else None,
+    )
+    flare = torch.ops.flare
+    moe = torch.ops.b12x.prepared_moe_out.default
+    wait = flare.tiered_moe_wait_and_bind_bvt33.default
+    for rows in (1, 2, 3, 4, 5, 8, 9):
+        x, ids, weights = _inputs(32, rows, "cpu")
+        op = PreparedRoutedExperts(
+            x, layer, ids, weights, torch.empty_like(x), session=session, name=f"experts.{rows}",
+        ).functional(session=session)
+        # Fake execution needs the output and scratch layouts, without tuning a CUDA plan.
+        op.staged.workspace_nbytes = 256
+        op.staged.scale_layouts = ()
+        op.staged.scale_inputs = []
+        op.staged.supports_preinit_scatter = True
+
+        def forward(x, ids, weights, valid):
+            return op(x, ids, weights, num_valid_tokens=valid)
+
+        graph = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)(
+            x, ids, weights, torch.tensor([1], dtype=torch.int32),
+        )
+        calls = [n.target for n in graph.graph.nodes if getattr(n.target, "namespace", None) in ("flare", "b12x")]
+        expected = [flare.tiered_moe_demand_and_remap.default]
+        predict = mode != "none" and 4 < rows <= 8
+        if predict:
+            expected.append(flare.tiered_moe_fork_direct_prefetch.default if mode == "direct"
+                            else flare.tiered_moe_fork_predict_shadow_recur_handle.default)
+        if rows > 4:
+            expected.extend([flare.tiered_moe_bind_bvt33_hits.default, moe])
+        expected.extend([wait, moe])
+        if predict:
+            expected.append(flare.tiered_moe_join_predict.default)
+        assert calls == expected
 
 
 def _require_sm120():

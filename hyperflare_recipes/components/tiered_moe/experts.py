@@ -44,6 +44,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     precompile_staged_csf_scales,
     register_pred_params,
     require_nvfp4_w1_rows,
+    skip_few_row_lookahead,
     validate_and_slice_resident_csf,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
@@ -1409,6 +1410,7 @@ class PreparedTieredRoutedExperts:
             do_pred = (
                 rt.config.predictor_mode != "none"
                 and self._predictor_fits
+                and not skip_few_row_lookahead(self.tokens, is_varrate=self._is_varrate)
                 and not skip_single_tok_pred
                 and self._has_tl_dma
             )

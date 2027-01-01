@@ -2184,6 +2184,7 @@ def _make_mock_runtime(
     rt.pred_router_weights = rt.router_weights
     rt.router_biases = (None,) * cfg.num_layers
     rt.is_trellis_p8 = False
+    rt.is_varrate = False
     rt.atoms_per_expert = 0
     rt.atom_bytes = 0
     rt.sfb_bytes = 0
@@ -2714,6 +2715,66 @@ def test_prepare_step_context_skip_embed_prefetch_preserves_shadow_init_ctx(tmp_
     assert embed_calls == []
 
 
+def test_few_row_direct_prefetch_leaves_the_directory_unchanged(tmp_path):
+    from hyperflare_recipes.components.tiered_moe.ops import _op_fork_direct_prefetch
+
+    cfg = TieredMoeConfig(5, 8, 32, 16, 2, tmp_path, predictor_mode="direct")
+    rt = _make_mock_runtime(cfg, tmp_path, has_ctx=False)
+    rt.dir_meta = torch.arange(16, dtype=torch.int64)
+    rt.feat_scratch.fill_(1)
+    before = [t.clone() for t in (rt.dir_meta, *rt.pred_scratch)]
+    offsets = torch.arange(8, dtype=torch.int64)
+    for rows in range(1, 5):
+        src = torch.zeros(rows, 32, dtype=torch.bfloat16)
+        _op_fork_direct_prefetch(
+            rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads, src,
+            torch.tensor([rows], dtype=torch.int32), torch.zeros(rows, 2, dtype=torch.int32),
+            rt.router_weights[1], None, None, None, 1, 1, 0, 0, 8, 0, 4, 0, rt.cache_dir,
+            2, 0, 0, offsets, offsets.clone(), torch.zeros(40, dtype=torch.int32),
+            torch.ones(1, dtype=torch.int64), 1,
+        )
+    for old, tensor in zip(before, (rt.dir_meta, *rt.pred_scratch), strict=True):
+        assert torch.equal(tensor, old)
+
+
+def test_few_row_lookahead_omits_learned_context_and_embedding_ops(tmp_path):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    cfg = TieredMoeConfig(
+        5, 8, 32, 16, 2, tmp_path, predictor_mode="learned", predictor_weights_path=tmp_path / "pred",
+    )
+    rt = _make_mock_runtime(cfg, tmp_path, has_ctx=True, ctx_mode=2, has_embed_ctx=True)
+    rt.is_varrate = True
+    rt.vram_slot_byte_off = torch.zeros(8, dtype=torch.int64)
+    rt.ram_slot_byte_off = torch.zeros_like(rt.vram_slot_byte_off)
+    rt.expert_rate_all = torch.zeros(40, dtype=torch.int32)
+    rt.rate_bytes = torch.ones(1, dtype=torch.int64)
+    table = torch.randn(16, 32, dtype=torch.bfloat16)
+    valid = torch.tensor([1], dtype=torch.int32)
+
+    def step(ids, ctx, surv):
+        early = rt.prefetch_early_from_tokens(ids, table, draft_ctx=ctx, draft_surv=surv, spec_width=ids.shape[1])
+        rt.prepare_step_context(ctx, valid, draft_ctx=ctx, draft_surv=surv, skip_embed_prefetch=early)
+        return early
+
+    # The live count stays at one. Each graph selects by the flattened target shape.
+    for batch, width in ((1, 5), (1, 1), (1, 2), (1, 3), (2, 2), (1, 4), (2, 3), (1, 5)):
+        rows = batch * width
+        ids = torch.arange(rows).view(batch, width)
+        ctx = torch.randn(rows, 32, dtype=torch.bfloat16)
+        surv = torch.ones(rows)
+        graph = make_fx(step, tracing_mode="fake", _allow_non_fake_inputs=True)(ids, ctx, surv)
+        ops = [n.target for n in graph.graph.nodes if n.op == "call_function"]
+        if rows <= 4:
+            assert not ops
+            assert graph(ids, ctx, surv) is False
+            rt.embed_prefetch(ctx, valid, draft_ctx=ctx, spec_width=8)
+        else:
+            assert ops.count(torch.ops.flare.tiered_moe_set_tok_surv.default) == 2
+            assert ops.count(torch.ops.flare.tiered_moe_embed_prefetch.default) == 1
+            assert ops.count(torch.ops.flare.tiered_moe_shadow_init_ctx.default) == 1
+
+
 def test_decoder_early_prefetch_and_skip_embed_prefetch_wiring():
     import inspect
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoder as DS41Decoder
@@ -2746,6 +2807,12 @@ def test_decoder_early_prefetch_and_skip_embed_prefetch_wiring():
     assert ds_dec.supports_early_embed_prefetch is True
     assert ds_dec.prefetch_early_from_draft(toks, ctx, spec_width=4) is True
     assert len(seen_rt) == 1 and seen_rt[0][1] is emb_w and seen_rt[0][3] == 4
+
+    ds_dec._skip_draft_lookahead = True
+    assert not ds_dec.accepts_draft_ctx and not ds_dec.accepts_draft_surv
+    assert not ds_dec.prefetch_early_from_draft(toks, ctx, spec_width=4)
+    assert len(seen_rt) == 1
+    ds_dec._skip_draft_lookahead = False
 
     ds_dec._offload_runtime = _FakeRuntime(v2=True, mode="none")
     assert ds_dec.accepts_draft_surv is False
@@ -3039,6 +3106,14 @@ def test_parallel_draft_propose_early_embed_prefetch_overlap_and_guards(tmp_path
         {"head_hidden": hh_src}, batch=2, width=4, logit_offset=0,
     )
     assert torch.equal(op_embed_calls[0][27], expected_packed_ctx)
+
+    rt.is_varrate = True
+    small_round, _ = _make_round(
+        batch=1, width=4, block=4, decoder_obj=None, proposal_only=True, weights_obj=packed_weights,
+    )
+    assert small_round._early_embed_prefetcher is None
+    assert src_round._early_embed_prefetcher is not None
+    rt.is_varrate = False
 
     verify_calls.clear()
     tgt_round, _ = _make_round(batch=2, width=4, block=4, decoder_obj=_V2Decoder(), weights_obj=packed_weights)
@@ -3853,7 +3928,8 @@ def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
             )
 
 
-def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypatch):
+@pytest.mark.parametrize("rows", (4, 5))
+def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypatch, rows):
     from hyperflare_recipes.components.tiered_moe import experts as experts_mod
 
     assert experts_mod._P8_UNPACK_ARITY == 6
@@ -3903,10 +3979,10 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts._use_direct_pool_decode = False
         experts._slab_bytes = 128
         experts._shared_defer = 0
-        experts.tokens = 2
+        experts.tokens = rows
         experts._has_tl_dma = True
         experts._layer_handle = 0
-        experts.s_active = 4
+        experts.s_active = 2 * rows
         experts._w_router_dma = torch.zeros((1,))
         experts._bias_dma = torch.zeros((1,))
         experts._w_router_nvme = torch.zeros((1,))
@@ -3922,19 +3998,19 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts.staged = lambda src, local_ids, local_weights, **kwargs: src
         return experts
 
-    src = torch.zeros((2, 64), dtype=torch.bfloat16)
-    ids = torch.zeros((2, 2), dtype=torch.int32)
-    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    src = torch.zeros((rows, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((rows, 2), dtype=torch.int32)
+    wts = torch.full((rows, 2), 0.5, dtype=torch.float32)
 
     # Overlapped predictor decode path must force enable_ram_writeback=0 to prevent
     # concurrent AsyncTransfer ring mutation (hdr->cmd_tail / dir_meta[9,11]) with the predictor stream.
     overlapped = _make_experts(predictor_mode="direct")
     out, pending = overlapped(src, ids, wts, defer_join=True)
-    assert out is src and pending is not None
+    assert out is src and (pending is not None) == (rows > 4)
     assert len(recorded_wait_calls) == 1
     overlapped_unpack = recorded_wait_calls[0][-experts_mod._P8_UNPACK_ARITY :]
     assert overlapped_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
-    assert overlapped_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 0
+    assert overlapped_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == int(rows <= 4)
 
     # Non-overlapped decode path preserves enable_ram_writeback=1 for multi-atom canonical population.
     non_overlapped = _make_experts(predictor_mode="none")
@@ -4633,7 +4709,9 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
 
     demand_only = ["_op_demand_and_remap", "_op_wait_and_bind_p8"]
     for mode in ("learned", "direct", "none"):
-        assert _launched(mode, 16) == demand_only
+        for rows in (1, 2, 3, 4, 16):
+            assert _launched(mode, rows) == demand_only
+    assert "_op_fork_direct_prefetch" in _launched("direct", 5)
     assert "_op_fork_predict_shadow_recur_handle" in _launched("learned", 8)
 
 

@@ -22,6 +22,11 @@ _BVT33_RUNTIME_HANDLES = itertools.count(1)
 FEW_ROW_MAX_TOKENS = 4
 
 
+def skip_few_row_lookahead(num_tokens: int, *, is_varrate: bool) -> bool:
+    """Use demand alone for small P8 and BVT33 graphs, including any padding rows."""
+    return is_varrate and num_tokens <= FEW_ROW_MAX_TOKENS
+
+
 def register_bvt33_runtime(runtime: Any) -> int:
     """Register an external-pool BVT33 runtime behind an integer handle for AOT-safe dispatch."""
     handle = next(_BVT33_RUNTIME_HANDLES)
@@ -508,6 +513,9 @@ def _op_fork_direct_prefetch(
     if forecast_top_k:
         early["same_layer"] = True
     del pred_tok, order_dep
+    # A direct forecast can also start before routing, outside the layer's lookahead branch.
+    if skip_few_row_lookahead(source.shape[0], is_varrate=vram_slot_byte_off is not None):
+        return
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
     pred_nv: torch.Tensor | None = None

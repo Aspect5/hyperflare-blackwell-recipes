@@ -12171,6 +12171,7 @@ def build_dma_shard_attention_inputs(
 class PreparedDecoder:
     host_rows = None
     packing = None
+    _skip_draft_lookahead = False
     glue_pass2 = concatenated_feedback = False
     mma_pad_layouts = ()
     _mma_pads = None
@@ -12245,6 +12246,8 @@ class PreparedDecoder:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
             self._offload_runtime = TieredMoeRuntime.from_weights(weights)
+            if self._offload_runtime is not None:
+                self._skip_draft_lookahead = self._offload_runtime.skip_lookahead(encoder_tokens)
         self.vision = vision if mode == "prefill" and metadata.starts.numel() == 1 else None
         self.table_requests = PreparedTableRequests(
             tables,
@@ -13855,13 +13858,14 @@ class PreparedDecoder:
     @property
     def accepts_draft_ctx(self) -> bool:
         rt = getattr(self, "_offload_runtime", None)
-        return bool(rt is not None and getattr(rt, "uses_draft_ctx", False))
+        return bool(not self._skip_draft_lookahead and rt is not None and getattr(rt, "uses_draft_ctx", False))
 
     @property
     def accepts_draft_surv(self) -> bool:
         rt = getattr(self, "_offload_runtime", None)
         return bool(
-            rt is not None
+            not self._skip_draft_lookahead
+            and rt is not None
             and self.mode in ("decode", "verify")
             and getattr(getattr(rt, "config", None), "predictor_mode", None) == "learned"
         )
@@ -13871,7 +13875,8 @@ class PreparedDecoder:
         rt = getattr(self, "_offload_runtime", None)
         emb_weight = getattr(getattr(self, "weights", None), "embedding", None)
         return bool(
-            rt is not None
+            not self._skip_draft_lookahead
+            and rt is not None
             and self.mode in ("decode", "verify")
             and getattr(rt, "supports_early_embed_prefetch", False)
             and getattr(self.weights, "replicated_embedding", True)

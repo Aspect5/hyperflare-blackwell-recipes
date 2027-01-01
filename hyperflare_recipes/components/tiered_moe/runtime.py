@@ -22,6 +22,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_set_tok_surv,
     _op_shadow_init_ctx,
     nvfp4_w1_rows,
+    skip_few_row_lookahead,
 )
 import inspect
 
@@ -1452,6 +1453,10 @@ class TieredMoeRuntime:
             and any(el < self.k_dma or el < self.k_nvme for el in self.embed_pred_weights)
         )
 
+    def skip_lookahead(self, num_tokens: int) -> bool:
+        """Use the prepared row count so capture never reads a live device counter on the host."""
+        return skip_few_row_lookahead(num_tokens, is_varrate=getattr(self, "is_varrate", False))
+
     def step_shadow_params(self, has_draft_ctx: bool) -> tuple[int, int, int, int]:
         """Return ``(kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx)`` for this step."""
         if not self.has_ctx_predictor:
@@ -1481,7 +1486,7 @@ class TieredMoeRuntime:
         skip_embed_prefetch: bool = False,
     ) -> None:
         """Initialize optional Slot-0 draft context, per-token survival weights, and run ``embed_prefetch``."""
-        if self.config.predictor_mode != "learned":
+        if self.config.predictor_mode != "learned" or self.skip_lookahead(embedding.shape[0]):
             return
         if embedding.shape[0] > 8:
             # Clear persistent survival weights when running decode graphs wider than 8 tokens
@@ -1537,7 +1542,7 @@ class TieredMoeRuntime:
         spec_width: int,
     ) -> bool:
         """Look up candidate token embeddings and launch early-layer ``embed_prefetch``."""
-        if not self.supports_early_embed_prefetch:
+        if not self.supports_early_embed_prefetch or self.skip_lookahead(token_ids.numel()):
             return False
         flat_ids = token_ids.reshape(-1)
         if flat_ids.shape[0] > 8:
@@ -1579,6 +1584,8 @@ class TieredMoeRuntime:
     ) -> None:
         """Pre-warm Layers 0..3 from token embeddings right after the embedding lookup."""
         if self.config.predictor_mode != "learned" or not self.embed_pred_weights:
+            return
+        if self.skip_lookahead(embedding.shape[0]):
             return
         if embedding.shape[0] > max(8, self.config.max_decode_tokens):
             return  # Decode / low-concurrency speculative path only.

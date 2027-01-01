@@ -1026,15 +1026,15 @@ def test_bvt33_decode_passes(monkeypatch, mode: str, splittable: bool, share: bo
         runs = [args for name, args in calls if name == "experts"]
         return [name for name, _ in calls], wait, runs, pending
 
-    fork = {"learned": ["fork_predict_shadow_recur_handle"], "direct": ["fork_direct_prefetch"], "none": []}[mode]
     names, wait, runs, pending = run()
-    assert (pending is not None) == bool(fork)
-    assert names == ["demand_and_remap", *fork, "wait", "experts"]
+    assert pending is None
+    assert names == ["demand_and_remap", "wait", "experts"]
     assert wait[11] is rt.feat_scratch and wait[17] == 0
     assert runs == [(None, False)]
 
     experts.tokens = 5
     experts.s_active = experts.tokens * experts.top_k
+    fork = {"learned": ["fork_predict_shadow_recur_handle"], "direct": ["fork_direct_prefetch"], "none": []}[mode]
     names, wait, runs, pending = run()
     assert (pending is not None) == bool(fork)
     if splittable:

@@ -1133,7 +1133,11 @@ class PreparedParallelDraftRound:
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
         rt = TieredMoeRuntime.from_weights(weights)
-        if rt is not None and getattr(rt, "supports_early_embed_prefetch", False):
+        if (
+            rt is not None
+            and getattr(rt, "supports_early_embed_prefetch", False)
+            and not rt.skip_lookahead(self.batch * self.width)
+        ):
             return lambda cands, ctx, surv: bool(
                 rt.prefetch_early_from_tokens(
                     cands,
