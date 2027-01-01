@@ -14,6 +14,7 @@ import math
 import random
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -21,6 +22,7 @@ import torch
 from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout, TieredMoeConfig
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment, TieredMoeRuntime
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+from hyperflare_recipes.recipes.deepseek41.recipe import _DeepSeek41OffloadParameters
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 
@@ -145,7 +147,7 @@ def test_only_a_tagged_directory_with_resident_and_bypass_slots_is_shared(rule):
 
 def _attachment(tmp_path, lcm_shards=None, **kwargs):
     return TieredMoeAttachment.configure(
-        TieredMoeOffloadParameters(enabled=True, predictor_mode="none", **kwargs),
+        _DeepSeek41OffloadParameters(enabled=True, predictor_mode="none", **kwargs),
         model_tag="qwen38", num_layers=4, num_experts=8, hidden_size=64, intermediate_size=32, top_k=2,
         kernel_cache=tmp_path, s_active_decode=16, s_active_prefill=32, lcm_shards=lcm_shards,
     )
@@ -161,21 +163,48 @@ def test_sharing_is_off_by_default_and_changes_the_export_identity(tmp_path):
 
 def test_sharing_requires_offload():
     with pytest.raises(UsageError, match="--offload-share-expert-slots requires --enable-offload"):
-        TieredMoeOffloadParameters(share_expert_slots=True).validate(ParameterContext())
+        _DeepSeek41OffloadParameters(share_expert_slots=True).validate(ParameterContext())
 
 
 def test_sharing_is_refused_before_weights_are_packed(tmp_path):
-    from hyperflare_recipes.recipes.deepseek41.recipe import _DeepSeek41OffloadParameters
-
     options = dict(enabled=True, share_expert_slots=True)
-    with pytest.raises(UsageError, match="requires a recipe with single-extent TrellisMX experts"):
-        TieredMoeOffloadParameters(**options).validate(ParameterContext(world_size=1))
+    assert not hasattr(TieredMoeOffloadParameters, "share_expert_slots")
+    plain, trellis = (SimpleNamespace(alias=None, trellismx_sidecar_bytes=size) for size in (None, 1))
+    with pytest.raises(UsageError, match="requires a TrellisMX checkpoint"):
+        _DeepSeek41OffloadParameters(**options).validate(ParameterContext(world_size=1, checkpoint=plain))
+    _DeepSeek41OffloadParameters(**options).validate(ParameterContext(world_size=1, checkpoint=trellis))
     _DeepSeek41OffloadParameters(**options).validate(ParameterContext(world_size=1))
     for context in (ParameterContext(world_size=2), ParameterContext(tp_sizes=(1, 2))):
         with pytest.raises(UsageError, match="supports one GPU"):
             _DeepSeek41OffloadParameters(**options).validate(context)
     with pytest.raises(ValueError, match="requires one GPU and single-extent"):
         _attachment(tmp_path, lcm_shards=6, share_expert_slots=True)
+
+
+def test_unified_export_shares_slots_only_in_the_offload_variant(tmp_path):
+    group = _DeepSeek41OffloadParameters(enabled=True, share_expert_slots=True)
+    context = ParameterContext(command="export", world_size=1)
+    resident, offload = group.unified_export_variants(context, kernel_cache=tmp_path / "k")
+    assert (resident.group.share_expert_slots, offload.group.share_expert_slots) == (False, True)
+    assert "--offload-share-expert-slots" in resident.strip_flags
+    assert "--offload-share-expert-slots" not in offload.strip_flags
+    for variant in (resident, offload):
+        variant.group.validate(context)
+    plain = _DeepSeek41OffloadParameters(enabled=True).unified_export_variants(context, kernel_cache=tmp_path / "k")
+    assert all("--offload-share-expert-slots" not in variant.strip_flags for variant in plain)
+
+
+def test_sharing_is_reproduced_reported_and_runs_without_a_predictor():
+    context = ParameterContext(world_size=1)
+    default = _DeepSeek41OffloadParameters(enabled=True, default_predictor_model="deepseek41")
+    shared = _DeepSeek41OffloadParameters(
+        enabled=True, default_predictor_model="deepseek41", share_expert_slots=True)
+    assert shared.reproduction_args(context) == [*default.reproduction_args(context), "--offload-share-expert-slots"]
+    assert shared.status_parts(context) == ["tiered MoE offload (none)", "shared expert slots"]
+    assert default.status_parts(context) == ["tiered MoE offload (learned)"]
+    assert shared.uses_default_knapsack(world_size=1) and not default.uses_default_knapsack(world_size=1)
+    explicit = _DeepSeek41OffloadParameters(enabled=True, predictor_mode="learned", share_expert_slots=True)
+    assert explicit.resolved_predictor_mode(world_size=1) == "learned"
 
 
 def test_runtime_rejects_sharing_for_fixed_size_slabs(tmp_path):

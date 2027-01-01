@@ -56,7 +56,7 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
     `--offload-predictor auto|learned|direct|none`,
     `--offload-predictor-weights`, `--offload-extents-dir`,
-    `--offload-max-concurrency`, `--offload-share-expert-slots`): on SM120/SM121 packed FP4 MoE recipes,
+    `--offload-max-concurrency`): on SM120/SM121 packed FP4 MoE recipes,
     `--enable-offload` exports one unified core with fixed-residency and 3-tier
     offload deployments sharing 4 KiB-aligned routed-expert slabs. Unified
     exports strip resident `--max-concurrency`, `--speculative-token-capacity`,
