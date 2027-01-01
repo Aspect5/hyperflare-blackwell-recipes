@@ -3938,6 +3938,23 @@ class PreparedLayer:
                         name=f"{local_name}.persistent_decode",
                     )
 
+        # The shared direct-one directory can accept a forecast before this layer's attention.
+        # Limit this to the ordinary TP1 path with enough staging for an entire decode step.
+        expert_weights = getattr(getattr(weights, "experts", None), "experts", None)
+        offload = getattr(expert_weights, "runtime", None)
+        local_forecast = (
+            runtime is None
+            and shard.world_size == 1
+            and mode in ("decode", "verify")
+            and getattr(expert_weights, "_is_bvt33", False)
+            and getattr(offload, "early_state", None) is not None
+            and 1 <= tokens <= min(16, offload.config.max_decode_tokens)
+            and tokens * offload.config.top_k <= offload.config.s_active_decode
+            and source.shape[-1] == 5120
+            and getattr(metadata, "live_counts", None) is not None
+            and weights.residual["hc_attn_fn"].dtype == torch.float32
+            and weights.residual["hc_ffn_fn"].dtype == torch.float32
+        )
         self.split_mhc = (
             self.persistent_decode is None
             and mode in ("decode", "verify", "draft")
@@ -3946,14 +3963,17 @@ class PreparedLayer:
             and self.pipelined_attn is None
             and not self.row_shard_roce
             and boundary is None
-            and runtime is not None
-            and shard.world_size > 1
+            and (local_forecast or (runtime is not None and shard.world_size > 1))
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
             and (not collectives._roce(runtime) or tokens <= _roce_split_mhc_max_tokens(compile_readonly_fn_sinkhorn))
             and supports_split_lagged(source.device, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype)
             and supports_split_lagged(source.device, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype)
         )
+        self.early_router = local_forecast and self.split_mhc
+        if self.early_router:
+            self.router_norm = weights.residual["ffn_norm.weight"]
+            self.router_eps = float(text["rms_norm_eps"])
         self.attn_fused_mhc = None
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
@@ -4078,7 +4098,7 @@ class PreparedLayer:
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"), session=session, workspace=workspace, **options
             )
-            if carry and PreparedFusedMhcAllReducePostYNorm.fits(
+            if carry and not self.early_router and PreparedFusedMhcAllReducePostYNorm.fits(
                 runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype, device=source.device
             ):
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
@@ -4240,6 +4260,7 @@ class PreparedLayer:
         )
         if (
             (self.split_mhc or (isinstance(SplitLaggedMHC, type) and isinstance(self.attention_hc, SplitLaggedMHC)))
+            and not self.early_router
             and hasattr(self.attention, "projections")
             and "qkv_a" in self.attention.projections
         ):
@@ -5840,6 +5861,7 @@ class PreparedLayer:
             use_plain_reduce = use_padded_dma or _runtime_accepts(runtime, s.attention.output)
             use_ffn_fused_mhc = (
                 self.split_mhc
+                and not self.early_router
                 and use_plain_reduce
                 and not use_padded_dma
                 and PreparedFusedMhcAllReducePostYNorm.fits(
@@ -5938,7 +5960,7 @@ class PreparedLayer:
                     ffn_weights,
                     session=session,
                     workspace=workspace,
-                    experts=None if use_ffn_fused_mhc else self.experts,
+                    experts=None if use_ffn_fused_mhc or self.early_router else self.experts,
                     compile_post_y=not use_ffn_fused_mhc,
                     **options,
                 )
@@ -10995,6 +11017,7 @@ class PreparedLayer:
         pipelined_attn = getattr(self, "pipelined_attn", None)
         pipelined_attn_hc = getattr(self, "pipelined_attn_hc", False)
         pipelined_ffn = getattr(self, "pipelined_ffn", False)
+        early_router = getattr(self, "early_router", False)
         if pipelined_attn == "full":
             wo_pad = h_pad if h_pad > h else None
             if pipelined_attn_hc:
@@ -11222,7 +11245,7 @@ class PreparedLayer:
                         )
                     post = comb = attn_mix = None
                     ffn_fused = getattr(self, "ffn_fused_mhc", None)
-                    if ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False):
+                    if early_router or (ffn_fused is not None and not getattr(ffn_fused, "wait_sinkhorn_flag", False)):
                         if isinstance(attn_pq_0, tuple):
                             sinkhorn_anchors = tuple(t for t in attn_pq_0 if isinstance(t, torch.Tensor))
                         elif attn_pq_0 is not None and attn_pq_1 is not None:
@@ -11234,6 +11257,14 @@ class PreparedLayer:
                         pending_attn_hc = self.attention_hc.start_sinkhorn(
                             residual, normalized, anchors=sinkhorn_anchors
                         )
+                        if early_router:
+                            live = metadata.live_counts[:1]
+                            resident_mix = (residual, pending_attn_hc.comb_out, pending_attn_hc.pre_out)
+                            resident_estimate = self.experts.forecast_residents(
+                                *resident_mix, live, self.router_norm, self.router_eps,
+                                coefficient_stream=self.attention_hc.stream_handle,
+                                anchors=(normalized, *sinkhorn_anchors),
+                            )
                     if isinstance(attn_pq_0, tuple):
                         prequant_qkv_bases = attn_pq_0
                     elif attn_pq_0 is not None and attn_pq_1 is not None:
@@ -11603,7 +11634,8 @@ class PreparedLayer:
             next_mix = None
         else:
             if split_mhc:
-                pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
+                if pending_attn_hc is None:
+                    pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
                 att_reduce_deps = (*att_reduce_deps, pending_attn_hc.pre_out)
             att_src = _pad_rows(attended, full_pad)
             attention_output = (
@@ -11620,6 +11652,8 @@ class PreparedLayer:
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
                     attention_output, residual, post, comb, pre_mix=attn_mix
                 )
+                if early_router:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, normalized)
                 next_mix = None
             else:
                 next_mix = torch.empty_like(attn_mix)
@@ -11667,6 +11701,24 @@ class PreparedLayer:
             and prequant_v is None
             and not has_draft_ctx
         )
+        next_layer_mix = ()
+        if early_router:
+            # Demand is the first reader of the forecast's transfer record. Keep all transient
+            # mix inputs alive until the join and issue demand before the following forecast.
+            rt = self.experts.runtime
+            rt.join_pending_predict((resident_estimate, *resident_mix), ids)
+            order_barrier(ids, [live, rt.feat_scratch])
+            prequant_kw["num_valid_tokens"] = live
+            if getattr(self, "next_router_norm", None) is not None:
+                next_layer_mix = (residual, pending_ffn_hc.comb_out, *resident_mix[1:])
+
+                def forecast_next():
+                    return self.experts.mix_router(
+                        *next_layer_mix, live, self.next_router_norm, self.router_eps,
+                        coefficient_stream=self.ffn_hc.stream_handle,
+                    )
+
+                prequant_kw["early_forecast"] = forecast_next
         if pending_lookahead is not None:
             # The previous layer's lookahead shares the slot directory and the copy queue with this
             # layer's demand, so it has to finish here and no earlier.
@@ -11697,6 +11749,8 @@ class PreparedLayer:
             )
             if pending_lookahead is not None:
                 routed, pending_lookahead[0] = routed
+            if next_layer_mix:
+                order_barrier(routed, [*next_layer_mix, live, self.experts.runtime.feat_scratch])
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
@@ -11716,7 +11770,7 @@ class PreparedLayer:
             observations = {"attention." + key: value for key, value in observations.items()}
             observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
             return incoming, next_mix, records, selection, observations
-        if pending_ffn_hc is not None:
+        if pending_ffn_hc is not None and not early_router:
             shared = (
                 prefetched_shared
                 if prefetched_shared is not None
@@ -11741,7 +11795,8 @@ class PreparedLayer:
         if fuse_shared_residual:
             summed = self.shared(normalized, residual=routed)
             if split_mhc:
-                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
+                if pending_ffn_hc is None:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
                 fused_deps = (
                     (packed_blk0_dep, pending_ffn_hc.pre_out)
                     if packed_blk0_dep is not None
@@ -11771,7 +11826,8 @@ class PreparedLayer:
                 owner = self.shared if self.concurrent_shared is None else self.concurrent_shared
                 mlp_src = _steer_shared_output(owner, shared, routed, steering, token_scale, addend=routed)
                 if split_mhc:
-                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, mlp_src)
+                    if pending_ffn_hc is None:
+                        pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, mlp_src)
                     mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
                 output = (
                     self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
@@ -11783,7 +11839,8 @@ class PreparedLayer:
                     owner = self.shared if self.concurrent_shared is None else self.concurrent_shared
                     shared = _steer_shared_output(owner, shared, routed, steering, token_scale)
                 if split_mhc:
-                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                    if pending_ffn_hc is None:
+                        pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
                     mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
                 if getattr(self.mlp_reduce, "fused_addend", False):
                     output = (
@@ -13513,6 +13570,8 @@ class PreparedDecoder:
                                         engram_blk0_plan, p_comp, reserve_sms=engram_blk0_reserve_sms
                                     )
                     self.packed_engram_blk0_prefetches[index - 1] = (index, prepared_layer.engram)
+            if getattr(prepared_layer, "early_router", False) and index + 1 < len(active_layers):
+                prepared_layer.next_router_norm = active_layers[index + 1].residual["ffn_norm.weight"]
             self.layers.append(prepared_layer)
             carry = defer and getattr(prepared_layer, "persistent_decode", None) is None
             prev_defer_mlp_b = defer_mlp_b

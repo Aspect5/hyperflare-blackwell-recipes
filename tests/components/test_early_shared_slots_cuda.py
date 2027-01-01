@@ -139,6 +139,32 @@ def _quiet(h):
     return [h.residents(layer)[:1] for layer in range(LAYERS)]
 
 
+@pytest.mark.parametrize("correct", [True, False])
+def test_layer_zero_forecast_claim_or_discard(harness, correct):
+    h = harness
+    s, c = h.state, h.canon
+    needs = _quiet(h)
+    guess, other = h.absent(0)[:2]
+    if correct:
+        needs[0].append(guess)
+    # The same-layer issue cannot supersede a live prediction in the same slot.
+    for candidate in (guess, other):
+        router, valid = h._ask(0, candidate)
+        h.aux.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(h.aux):
+            h.mod.tiered_moe_direct_prefetch(
+                *s, h.hidden[:1], valid, h.scores, router, None, 0, 1, None, None, -1, 0, 1, 2, 48,
+                *c, 0, 0, 0, h.expected, h.vram_off, h.ram_off, h.rates, h.rate_bytes, 2,
+                one_expert_top_k=1, early_state=h.early, same_layer=True)
+        h.aux.synchronize()
+        assert h.early[0, 3].item() == guess
+    h.round(needs, [None] * LAYERS)
+    h.worker.wait_idle()
+    assert h.worker.device_copies == 1
+    assert (guess in h.residents(0)) == correct
+    h.check_directory()
+
+
 @pytest.mark.parametrize("rate", [0, 1])
 @pytest.mark.parametrize("target", [1, 2, LAYERS - 1])
 def test_a_right_guess_crosses_the_link_once_and_can_stay(harness, target, rate):

@@ -427,6 +427,44 @@ def _fake_tile_prepare(
 
 
 @torch.library.custom_op(
+    "flare::tiered_moe_fork_router_mix",
+    mutates_args=("history", "estimate"),
+)
+def _op_fork_router_mix(
+    residual: torch.Tensor,
+    ffn_comb: torch.Tensor | None,
+    attention_comb: torch.Tensor,
+    attention_pre: torch.Tensor,
+    live: torch.Tensor,
+    history: torch.Tensor,
+    norm: torch.Tensor,
+    estimate: torch.Tensor,
+    layer: int,
+    eps: float,
+    coefficient_stream: int,
+    auxiliary_stream: int,
+    cache_dir: str,
+    directory_dep: torch.Tensor,
+) -> None:
+    """The mix needs only the coefficient stream. The issue also waits for the directory."""
+    del directory_dep
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=residual.device)
+    auxiliary.wait_stream(torch.cuda.ExternalStream(coefficient_stream, device=residual.device))
+    with torch.cuda.stream(auxiliary):
+        _kernel_mod(cache_dir).tiered_moe_router_mix(
+            residual, ffn_comb, attention_comb, attention_pre, live, history, norm, estimate, layer, eps,
+        )
+
+
+@_op_fork_router_mix.register_fake
+def _fake_fork_router_mix(
+    residual, ffn_comb, attention_comb, attention_pre, live, history, norm, estimate, layer, eps,
+    coefficient_stream, auxiliary_stream, cache_dir, directory_dep,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
     "flare::tiered_moe_fork_direct_prefetch",
     mutates_args=("dir_meta", "pred_tok"),
 )
@@ -460,11 +498,14 @@ def _op_fork_direct_prefetch(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
     early_state: torch.Tensor | None = None,
+    forecast_top_k: int = 0,
 ) -> None:
-    # The dependency is the remapped [rows, top_k] route matrix. Only its
-    # shape is needed, so no transient storage crosses onto the auxiliary stream.
-    one_expert_top_k = order_dep.shape[1] if m_dma == 1 and m_nvme == 0 else 0
+    # The pre-attention forecast precedes routing, so it supplies top_k explicitly.
+    # Lookahead still takes it from the remapped [rows, top_k] route matrix.
+    one_expert_top_k = (forecast_top_k or order_dep.shape[1]) if m_dma == 1 and m_nvme == 0 else 0
     early = {} if early_state is None else {"early_state": early_state}
+    if forecast_top_k:
+        early["same_layer"] = True
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
@@ -508,7 +549,7 @@ def _fake_fork_direct_prefetch(
     auxiliary_stream, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1, early_state=None,
+    num_rates=1, early_state=None, forecast_top_k=0,
 ) -> None:
     pass
 

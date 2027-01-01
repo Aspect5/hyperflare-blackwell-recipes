@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 import torch
@@ -14,6 +15,7 @@ from b12x.preparation import PreparationSession, PreparedCall
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
+from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_add_bf16_if_active,
@@ -27,6 +29,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_expand_csf_scales,
     _op_fork_direct_prefetch,
     _op_fork_predict_shadow_recur_handle,
+    _op_fork_router_mix,
     _op_prefill_plan,
     _op_prefill_prefetch_tile,
     _op_prefill_wave_prepare,
@@ -1180,6 +1183,37 @@ class PreparedTieredRoutedExperts:
             prequant_a_scales=prequant_a_scales,
         )
 
+    def mix_router(
+        self, residual, ffn_comb, attention_comb, attention_pre, live, norm, eps, *, coefficient_stream,
+    ):
+        """Estimate the FFN input on the predictor stream after Sinkhorn has produced its coefficients."""
+        rt = self.runtime
+        estimate = rt.forecast_hidden[:self.tokens]
+        _op_fork_router_mix(
+            residual, ffn_comb, attention_comb, attention_pre, live, rt.shadow_state, norm,
+            estimate, self._layer_handle, eps, coefficient_stream, self.stream_handle, rt.cache_dir, rt.dir_meta,
+        )
+        return estimate
+
+    def forecast_residents(self, residual, comb, pre, live, norm, eps, *, coefficient_stream, anchors):
+        """Try the current layer's free early slot while attention runs. Demand still routes exact inputs."""
+        rt = self.runtime
+        estimate = self.mix_router(
+            residual, None, comb, pre, live, norm, eps, coefficient_stream=coefficient_stream,
+        )
+        _op_fork_direct_prefetch(
+            rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
+            estimate, live, estimate, rt.pred_router_weights[self.layer], rt.router_biases[self.layer], None, None,
+            self._layer_handle, 1, 0, 0, self._w_eff, rt.config.router_score_code,
+            rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
+            self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+            rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
+            rt.early_state, self.top_k,
+        )
+        for anchor in anchors:
+            order_barrier(anchor, [estimate, rt.feat_scratch])
+        return estimate
+
     def _keep_early(
         self, early_state: torch.Tensor, dep: torch.Tensor, *, auxiliary_stream: int, wait_main: int = 0,
     ) -> None:
@@ -1254,6 +1288,7 @@ class PreparedTieredRoutedExperts:
         prequant_a_scales: torch.Tensor | None = None,
         a_scales: torch.Tensor | None = None,
         predictor_hidden: torch.Tensor | None = None,
+        early_forecast: Callable[[], torch.Tensor] | None = None,
         defer_join: bool = False,
         has_draft_ctx: bool = False,
         prefill_acc: torch.Tensor | None = None,
@@ -1494,6 +1529,10 @@ class PreparedTieredRoutedExperts:
                     *var_args,
                 )
             else:
+                if early_forecast is not None:
+                    # Queue demand first. Mixing waits only for the FFN coefficients,
+                    # then issuing the next request waits for the directory mutation.
+                    pred_source = early_forecast()
                 _op_fork_direct_prefetch(
                     rt.dir_meta, rt._state_reads, rt.feat_scratch, rt._pred_reads,
                     pred_source, num_valid_tokens, local_ids,

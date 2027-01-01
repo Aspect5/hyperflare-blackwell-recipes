@@ -354,7 +354,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     if (shared_slots) {
         if (tid == 0 && early_state) {
             early::check_layout(dir_meta, layer, E);
-            if (layer == 0 && (early_state[0].phase || early_state[1].phase)) __trap();
+            if (layer == 0) {
+                // The preceding round drained both slots. Only this layer's
+                // pre-attention request may have arrived since that drain.
+                const auto& rec = early_state[0];
+                if (early_state[1].phase || (rec.phase &&
+                    (rec.phase != early::submitted || rec.step != dir_meta[7] - 1 ||
+                     rec.index < 0 || rec.index >= E || rec.slot != early::staging(dir_meta, 0)))) __trap();
+            }
         }
         expert_pool::begin_step(s_step_clock, dir_meta, admit_score);
     }

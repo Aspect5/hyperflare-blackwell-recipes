@@ -512,6 +512,12 @@ void tiered_moe_prefill_prefetch_tile(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
+void tiered_moe_router_mix(
+    torch::Tensor residual, c10::optional<torch::Tensor> ffn, torch::Tensor attention,
+    torch::Tensor pre, torch::Tensor live, torch::Tensor history, torch::Tensor norm,
+    torch::Tensor estimate, int layer, double eps
+);
+
 void tiered_moe_direct_prefetch(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -546,7 +552,8 @@ void tiered_moe_direct_prefetch(
     int num_rates = 1,
     c10::optional<torch::Tensor> tok_surv = c10::nullopt,
     int one_expert_top_k = 0,
-    c10::optional<torch::Tensor> early_state = c10::nullopt
+    c10::optional<torch::Tensor> early_state = c10::nullopt,
+    bool same_layer = false
 );
 
 void tiered_moe_set_tok_surv(

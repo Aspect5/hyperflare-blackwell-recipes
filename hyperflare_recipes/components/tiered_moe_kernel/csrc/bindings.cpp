@@ -145,6 +145,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
         py::arg("comp_slot_expected") = c10::nullopt);
 
+    m.def("tiered_moe_router_mix", &tiered_moe::tiered_moe_router_mix);
     m.def(
         "tiered_moe_direct_prefetch", &tiered_moe::tiered_moe_direct_prefetch,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
@@ -176,7 +177,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("num_rates") = 1,
         py::arg("tok_surv") = c10::nullopt,
         py::arg("one_expert_top_k") = 0,
-        py::arg("early_state") = c10::nullopt);
+        py::arg("early_state") = c10::nullopt, py::arg("same_layer") = false);
 
     m.def(
         "tiered_moe_set_tok_surv", &tiered_moe::tiered_moe_set_tok_surv,

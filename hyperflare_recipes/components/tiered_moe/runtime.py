@@ -804,7 +804,9 @@ class TieredMoeRuntime:
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
             # Two eight-row horizons, or one sixteen-row horizon for direct-one.
             self.logits_scratch = persistent_zeros((2 * 8 * E,), dtype=torch.float32, device=self.device)
-            self.shadow_state = persistent_zeros((1,), dtype=torch.float32, device=self.device)
+            # Direct forecasts remember the last nonempty attention matrix and pre vector per layer.
+            history_shape = (L, 20) if config.early_slots else (1,)
+            self.shadow_state = persistent_zeros(history_shape, dtype=torch.float32, device=self.device)
             self.shadow_kv_cache = persistent_zeros((1,), dtype=torch.float32, device=self.device)
         else:
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
@@ -818,6 +820,11 @@ class TieredMoeRuntime:
             self.pred_num_valid, self.step_tok_surv,
         ]
         self._pred_reads: list[torch.Tensor] = self.pred_scratch[1:]
+        # A following-layer mix can run before the main stream finishes demand.
+        # Keep its output out of the main stream's transient allocation arena.
+        if config.early_slots:
+            self.forecast_hidden = persistent_zeros((16, config.hidden_size), dtype=torch.bfloat16, device=self.device)
+            self.pred_scratch.append(self.forecast_hidden)
         for t in (*self.active_tensors, *self.prefill_wave_tensors, *self.pred_scratch):
             record_numeric_tensor(t)
 
@@ -1241,11 +1248,12 @@ class TieredMoeRuntime:
                 tensors.append(self.stg_csf_exp_w2s)
             if self.stg_csf_active_ids is not None:
                 tensors.append(self.stg_csf_active_ids)
+        if self.early_state is not None:
+            tensors.append(self.early_state)
         tensors.extend((
             *self.prefill_wave_tensors,
             self.wait_n_cmds,
-            self.feat_scratch, self.logits_scratch, self.shadow_state, self.shadow_kv_cache,
-            self.pred_num_valid, self.step_tok_surv,
+            *self.pred_scratch,
             self.vram_owner, self.vram_last_use, self.vram_pin_step, self.vram_slot_comp, self.vram_slot_cookie,
             self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
             self.vram_slot_n_cmds, self.ram_slot_n_cmds, self.inflight_n_cmds, self.ram_inflight_n_cmds,
@@ -1309,6 +1317,9 @@ class TieredMoeRuntime:
         needs_unpack = 0 if self.is_bvt33 else 1
 
         def _launch():
+            if self.early_state is not None:
+                self.early_state.zero_()
+                self.shadow_state.zero_()
             if self.is_varrate:
                 assert self.expert_rate_all is not None and self.rate_bytes is not None
                 assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None

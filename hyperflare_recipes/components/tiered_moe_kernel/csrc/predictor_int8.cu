@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <c10/cuda/CUDAException.h>
+#include <type_traits>
+
 #include "abi_ring.cuh"
 #include "early_copy.cuh"
 #include "kernels_decl.cuh"
@@ -2707,12 +2710,16 @@ __global__ void issue_prefetch_kernel(
     int num_rates = 1,
     const float* __restrict__ tok_surv = nullptr,
     bool one_expert = false,
-    early::Record* early_state = nullptr
+    early::Record* early_state = nullptr,
+    bool same_layer = false
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const bool pooled = expert_pool::active(dir_meta, vram_last_use);
+    // The ordinary per-layer directory already has its own lookahead policy.
+    // Only shared slots can accept a second forecast for the same target.
+    if (same_layer && !pooled) return;
     if (pooled) {
         if (!early_state || !one_expert) return;
         early::check_layout(dir_meta, target_layer, E);
@@ -3936,6 +3943,129 @@ __global__ void embed_reshaper_feat_kernel(
 }
 
 
+// mHC has four channels. For the current layer we know the attention
+// coefficients already. For lookahead use the next layer's last nonempty
+// means. Only the predictor stream ever reads or updates that history.
+template <typename Norm>
+__global__ void early_router_mix_kernel(
+    const __nv_bfloat162* residual, const float* ffn, const float* attention, const float* pre,
+    const int32_t* live, float* history, const Norm* norm, __nv_bfloat162* estimate, int rows, float eps
+) {
+    constexpr int pairs = 5120 / 2;
+    constexpr int threads = 256;
+    const int row = blockIdx.x, t = threadIdx.x;
+    const int count = max(0, min(*live, rows));
+    if (row >= count) {
+        for (int d = t; d < pairs; d += threads)
+            estimate[row * pairs + d] = __float2bfloat162_rn(0.f);
+        return;
+    }
+
+    if (!ffn && row == 0 && t < 20) {
+        float total = 0.f;
+        for (int i = 0; i < count; ++i)
+            total += t < 16 ? attention[i * 16 + t] : pre[i * 4 + t - 16];
+        history[t] = total / count;
+    }
+    __shared__ float blend[4], partial[8];
+    if (t < 4) {
+        const float* matrix = ffn ? history : attention + row * 16;
+        const float* vector = ffn ? history + 16 : pre + row * 4;
+        float weight = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            weight += matrix[t * 4 + j] * vector[j];
+        blend[t] = weight;
+    }
+    __syncthreads();
+
+    float weights[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (!ffn) {
+            weights[i] = blend[i];
+        } else {
+            weights[i] = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                weights[i] += ffn[row * 16 + i * 4 + j] * blend[j];
+        }
+    }
+    float2 values[pairs / threads];
+    float square = 0.f;
+    #pragma unroll
+    for (int k = 0; k < pairs / threads; ++k) {
+        float2 v = make_float2(0.f, 0.f);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 r = __bfloat1622float2(residual[(row * 4 + i) * pairs + t + k * threads]);
+            v.x += weights[i] * r.x;
+            v.y += weights[i] * r.y;
+        }
+        values[k] = v;
+        square += v.x * v.x + v.y * v.y;
+    }
+    square = warp_sum(square);
+    if (!(t & 31)) partial[t >> 5] = square;
+    __syncthreads();
+    if (t < 32) {
+        const float total = warp_sum(t < 8 ? partial[t] : 0.f);
+        if (t == 0) partial[0] = rsqrtf(total / 5120.f + eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < pairs / threads; ++k) {
+        const int d = t + k * threads;
+        const float2 v = values[k];
+        float2 scale;
+        if constexpr (std::is_same_v<Norm, float>)
+            scale = make_float2(norm[2 * d], norm[2 * d + 1]);
+        else
+            scale = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(norm)[d]);
+        estimate[row * pairs + d] = __floats2bfloat162_rn(
+            v.x * partial[0] * scale.x, v.y * partial[0] * scale.y);
+    }
+}
+
+void tiered_moe_router_mix(
+    torch::Tensor residual, c10::optional<torch::Tensor> ffn, torch::Tensor attention,
+    torch::Tensor pre, torch::Tensor live, torch::Tensor history, torch::Tensor norm,
+    torch::Tensor estimate, int layer, double eps
+) {
+    TORCH_CHECK(residual.is_cuda() && residual.dim() == 3 && residual.size(1) == 4 && residual.size(2) == 5120,
+                "router forecast requires [rows, 4, 5120] CUDA residuals");
+    const auto rows = residual.size(0);
+    TORCH_CHECK(rows >= 1 && rows <= 16 && eps > 0, "invalid router forecast rows or RMS epsilon");
+    const int dest = layer + int(ffn.has_value());
+    TORCH_CHECK(history.dim() == 2 && history.size(1) == 20 && layer >= 0 && dest < history.size(0),
+                "missing router forecast history");
+    auto check = [&](const torch::Tensor& x, at::ScalarType dtype, int64_t n, const char* name) {
+        TORCH_CHECK(x.device() == residual.device() && x.is_contiguous() && x.scalar_type() == dtype &&
+                    x.numel() == n && (reinterpret_cast<uintptr_t>(x.data_ptr()) & 3) == 0,
+                    "invalid router forecast ", name);
+    };
+    check(residual, at::kBFloat16, rows * 4 * 5120, "residual");
+    if (ffn) check(*ffn, at::kFloat, rows * 16, "FFN combination");
+    check(attention, at::kFloat, rows * 16, "attention combination");
+    check(pre, at::kFloat, rows * 4, "attention pre");
+    check(live, at::kInt, 1, "live count");
+    check(history, at::kFloat, history.size(0) * 20, "history");
+    TORCH_CHECK(norm.scalar_type() == at::kFloat || norm.scalar_type() == at::kBFloat16, "invalid router norm dtype");
+    check(norm, norm.scalar_type(), 5120, "norm");
+    check(estimate, at::kBFloat16, rows * 5120, "estimate");
+
+    auto launch = [&](auto* weight) {
+        early_router_mix_kernel<<<rows, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
+            static_cast<const __nv_bfloat162*>(residual.data_ptr()), ffn ? ffn->data_ptr<float>() : nullptr,
+            attention.data_ptr<float>(), pre.data_ptr<float>(), live.data_ptr<int32_t>(),
+            history.data_ptr<float>() + 20 * dest, weight,
+            static_cast<__nv_bfloat162*>(estimate.data_ptr()), int(rows), float(eps));
+    };
+    if (norm.scalar_type() == at::kFloat) launch(norm.data_ptr<float>());
+    else launch(static_cast<const __nv_bfloat16*>(norm.data_ptr()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void tiered_moe_direct_prefetch(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -3970,7 +4100,8 @@ void tiered_moe_direct_prefetch(
     int num_rates,
     c10::optional<torch::Tensor> tok_surv,
     int one_expert_top_k,
-    c10::optional<torch::Tensor> early_state
+    c10::optional<torch::Tensor> early_state,
+    bool same_layer
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch",
@@ -4070,7 +4201,7 @@ void tiered_moe_direct_prefetch(
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             16.05f, -0.83f, one_expert, one_expert_top_k, one_expert ? 3 : 5, atom_cfg,
-            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, one_expert, early_ptr);
+            vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr, one_expert, early_ptr, same_layer);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
