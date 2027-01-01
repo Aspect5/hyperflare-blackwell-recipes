@@ -1463,38 +1463,10 @@ class PreparedTieredRoutedExperts:
                     prequant_a_scales=prequant_a_scales,
                 )
             elif self._is_bvt33:
-                assert self.staged is not None
-                assert self._bvt33_w1_offsets_0 is not None and self._bvt33_w2_offsets_0 is not None
-                assert (
-                    rt.vram_slot_byte_off is not None
-                    and rt.expert_rate_all is not None
-                    and rt.rate_w1_bytes is not None
-                    and rt.rate_atom_bytes is not None
-                )
-                # 3. Wait for any Layer l misses and bind zero-copy int64 BVT33 offsets into device_pool.
-                _op_wait_and_bind_bvt33(
-                    rt.dir_meta,
-                    rt._state_reads,
-                    rt.active_count,
-                    rt._active_reads,
-                    rt.vram_slot_byte_off,
-                    rt.expert_rate_all,
-                    rt.rate_w1_bytes,
-                    rt.rate_atom_bytes,
-                    self._bvt33_w1_offsets_0,
-                    self._bvt33_w2_offsets_0,
-                    local_ids,
-                    rt.feat_scratch,
-                    self._layer_handle,
-                    E,
-                    rt.cache_dir,
-                    self._bvt33_w1_offsets_1,
-                    self._bvt33_w2_offsets_1,
-                    0,
-                )
-                _sync_eager_cuda_stream(source)
-                # 4. Run BVT33 Routed Experts directly over device_pool (single-launch megakernel).
-                out = self.staged() if not self._is_functional else self.staged(source, local_ids, local_weights)
+                # 3. Run the resident experts while this layer's misses land, then wait, bind and add them.
+                #    The lookahead stream never writes the offsets or the slots of active experts.
+                # 4. A bound or unsplittable plan waits for every miss and runs once.
+                out = self._run_bvt33_overlapped_hit_miss(source, local_ids, local_weights, rt.feat_scratch)
             else:
                 assert self.staged is not None
                 # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.

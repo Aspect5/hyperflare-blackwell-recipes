@@ -917,3 +917,70 @@ def test_release_ckpt_scan_bvt_rate_classes() -> None:
     assert len(src.layers) == 40
     classes = scan_bvt_rate_classes(src, verify_ranks=True)
     assert classes == DS41_BVT33_RATE_CLASSES
+
+
+@pytest.mark.parametrize("mode", ("learned", "direct", "none"))
+@pytest.mark.parametrize("splittable", (True, False))
+def test_bvt33_decode_runs_resident_experts_before_waiting(monkeypatch, mode: str, splittable: bool) -> None:
+    """Every predictor mode computes resident experts before it waits for this layer's copies."""
+    from hyperflare_recipes.components.tiered_moe import experts as experts_mod
+    from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
+
+    calls: list[tuple[str, object]] = []
+    for name in ("demand_and_remap", "fork_predict_shadow_recur_handle", "fork_direct_prefetch", "bind_bvt33_hits"):
+        monkeypatch.setattr(experts_mod, f"_op_{name}", lambda *a, _n=name, **kw: calls.append((_n, None)))
+    monkeypatch.setattr(experts_mod, "_op_wait_and_bind_bvt33", lambda *a: calls.append(("wait", a)))
+
+    class AnyField(SimpleNamespace):
+        def __getattr__(self, name: str):
+            value = object()
+            setattr(self, name, value)
+            return value
+
+    rt = AnyField(
+        config=SimpleNamespace(num_experts=8, predictor_mode=mode, router_score_code=0, max_bg_inflight=4),
+        step_shadow_params=None,
+        join_pending_predict=lambda *a, **kw: None,
+    )
+    offsets = [torch.zeros(8, dtype=torch.int64) for _ in range(4)]
+
+    class Staged:
+        supports_preinit_scatter = splittable
+
+        def __call__(self, source, ids, weights, output=None, skip_zero_scatter=False):
+            calls.append(("experts", (output, skip_zero_scatter)))
+            return source.clone() if output is None else output
+
+    experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+    for name in (
+        "_w_router_dma", "_bias_dma", "_w_router_nvme", "_bias_nvme", "_shadow_shared_weights", "_pred_weights_list",
+        "_pred_params_handle", "_tl_dma_handle", "_m_dma", "_tl_nvme_handle", "_m_nvme", "_w_eff", "stream_handle",
+        "_atom_bytes", "_sfb_bytes", "_slab_bytes",
+    ):
+        setattr(experts, name, object())
+    experts.__dict__.update(
+        runtime=rt, staged=Staged(), _is_trellis_p8=False, _is_bvt33=True, _atoms_per_expert=2, _hidden_size=64,
+        is_tiled_prefill=False, _predictor_fits=True, _use_direct_pool_decode=False, tokens=2, top_k=2,
+        _has_tl_dma=True, _is_layer_zero=False, _layer_handle=0, s_active=4,
+        _bvt33_w1_offsets_0=offsets[0], _bvt33_w2_offsets_0=offsets[1],
+        _bvt33_w1_offsets_1=offsets[2], _bvt33_w2_offsets_1=offsets[3],
+    )
+    experts(
+        torch.zeros((2, 64), dtype=torch.bfloat16), torch.zeros((2, 2), dtype=torch.int32), torch.full((2, 2), 0.5),
+        defer_join=True,
+    )
+
+    fork = {"learned": ["fork_predict_shadow_recur_handle"], "direct": ["fork_direct_prefetch"], "none": []}[mode]
+    names = [name for name, _ in calls]
+    wait, = (args for name, args in calls if name == "wait")
+    runs = [args for name, args in calls if name == "experts"]
+    if splittable:
+        assert names == ["demand_and_remap", *fork, "bind_bvt33_hits", "experts", "wait", "experts"]
+        # The wait depends on the first pass, binds only the misses, and the second pass adds to its output.
+        first, second = runs
+        assert first == (None, False)
+        assert second[0] is not None and second[1] is True
+        assert wait[11] is second[0] and wait[-1] == 1
+    else:
+        assert names == ["demand_and_remap", *fork, "wait", "experts"]
+        assert wait[11] is rt.feat_scratch and wait[-1] == 0
