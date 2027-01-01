@@ -293,7 +293,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     for (int u = U + tid; u < s_cap; u += 256) {
         active_expert_ids[u] = -1;
     }
-    if (!full_res && expert_pool::active(dir_meta, vram_last_use)) {
+    // Read the tag once, before the block can start updating per-layer ages.
+    const bool shared_slots = !full_res && expert_pool::active(dir_meta, vram_last_use);
+    if (shared_slots) {
         expert_pool::begin_step(s_step_clock, dir_meta, admit_score);
     }
     if (U == 0) return;
@@ -325,7 +327,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
 
-    if (expert_pool::active(dir_meta, vram_last_use)) {
+    if (shared_slots) {
         // A full host mirror never changes owner. No prediction or disk
         // transfer can be outstanding in this mode.
         const int first = layer * E;
