@@ -6905,8 +6905,10 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
             zeros(D, 2 * D), zeros(D), zeros(D, 2 * D), zeros(D), zeros(D, 2 * D), zeros(D),
             ones(D), zeros(D_attn, D), zeros(2 * D_attn, D), zeros(D, D_attn),
         ]
-        for _ in range(5):  # Four recurrent blocks, then the second-horizon block.
+        for _ in range(4):
             shared_w.extend([ones(D), zeros(D, D), zeros(D), zeros(D, D), zeros(D), zeros(D, D)])
+        # The second-horizon block adds D * 0.25 * silu(1) to its input, so a skipped gate kernel shows.
+        shared_w.extend([ones(D), zeros(D, D), ones(D), zeros(D, D), ones(D), ones(D, D) * 0.25])
         shared_w = [weight(t) if t.ndim == 2 else t for t in shared_w]
 
         # A resident expert pairs with the target, so the top-2 margin threshold falls below both.
@@ -6946,7 +6948,9 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
         worker.wait_idle()
 
         assert int(state[2][4].item()) > 0, "a mirrored host tier is not disjoint"
-        assert (feat[1, :rows] != 777.0).all(), "second-horizon features were not computed"
+        added = feat[1, :rows].float() - feat[0, :rows].float()
+        expected = D * 0.25 * torch.nn.functional.silu(torch.tensor(1.0)).item()
+        assert (added - expected).abs().max().item() < 0.1, "second-horizon features were not computed"
         for row in range(rows):
             assert logits[(8 + row) * E : (9 + row) * E].argmax().item() == target
         fetched = [cmd[1] for cmd in worker.commands_seen[cmds_before:] if cmd[0] == OPCODE_DISK_TO_HOST]
