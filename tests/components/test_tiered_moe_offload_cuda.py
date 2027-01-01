@@ -2045,30 +2045,50 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before
 
-        # 2. Layer 1 with synthetic saturation `active_inflight = 20` (>= nvme_cap=20) -> 0 commands!
-        struct.pack_into("<Q", worker.host_buf, 248, 20)
-        cmds_before = len(worker.commands_seen)
-        with torch.cuda.stream(compute_stream):
+        def prefetch():
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
                 1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
             )
+
+        # Saturate the queue before the first eligible layer.
+        struct.pack_into("<Q", worker.host_buf, 248, 20)
+        with torch.cuda.stream(compute_stream):
+            prefetch()
         compute_stream.synchronize()
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before, "saturated NVMe queue must pause speculative prefetch"
 
-        # 3. Clear saturation (`active_inflight = 0`) -> high-confidence predictions issue DISK_TO_DEV!
+        # A single graph must stop before the first copy, partway through a
+        # batch and at its normal limit as temporary slots become available.
         struct.pack_into("<Q", worker.host_buf, 248, 0)
-        with torch.cuda.stream(compute_stream):
-            mod.tiered_moe_embed_prefetch(
-                *state, h_in, nv, feat_scratch, logits_scratch,
-                fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
-            )
-        compute_stream.synchronize()
-        worker.wait_idle()
-        assert len(worker.commands_seen) > cmds_before
+        base, capacity, step = state[2][5:8].tolist()
+        assert capacity == s_active and step > 0
+        pins = state[15][base : base + capacity]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=compute_stream):
+            prefetch()
+
+        for first, free in ((0, 0), (0, 1), (1, 8)):
+            with torch.cuda.stream(compute_stream):
+                pins.fill_(step)
+                pins[first : first + free].zero_()
+                graph.replay()
+            compute_stream.synchronize()
+            worker.wait_idle()
+            copies = worker.commands_seen[cmds_before:]
+            assert len(copies) == free
+            assert {offset for _, _, _, offset in copies} == {
+                slot * slab_bytes for slot in range(base + first, base + first + free)
+            }
+            for opcode, expert, _, offset in copies:
+                assert opcode == OPCODE_DISK_TO_DEV
+                assert E + 400 <= expert < E + 410
+                slot = offset // slab_bytes
+                assert state[5][expert].item() == slot
+                assert torch.equal(device_pool[slot].cpu(), disk_slabs[expert])
+            cmds_before += free
     finally:
         worker.stop()
         control.close()
