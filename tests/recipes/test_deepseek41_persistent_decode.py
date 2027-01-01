@@ -1463,7 +1463,7 @@ def test_offload_prefill_launch_bound_enters_the_trellis_identity(tmp_path):
     from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
     from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 
-    layout = TrellisSlabLayout(rate_bytes=(64,), max_slab_bytes=64, total_model_bytes=256)
+    layout = TrellisSlabLayout(rate_bytes=(12288,), max_slab_bytes=12288, total_model_bytes=4 * 12288)
     params = TieredMoeOffloadParameters(enabled=True, predictor_mode="none", extents_dir=str(tmp_path / "ext"))
     fields = {}
     for tokens in (0, 4096, 8192, 8256, 32768):
