@@ -12,6 +12,7 @@ import pytest
 
 PREAMBLE = r"""
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <cstdint>
