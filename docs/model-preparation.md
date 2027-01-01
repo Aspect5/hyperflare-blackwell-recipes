@@ -201,7 +201,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   one for the next. A right guess is used from its temporary slot. If the
   layer's replacement rule also gives that expert a resident slot, the bytes
   are copied there on the GPU, so they cross the host link once. A guess never
-  evicts a resident expert. A wrong guess keeps its temporary slot until its
+  evicts a resident expert. Steps of 9 to 16 rows are tiled in this mode: the
+  guess is sent before the resident experts run, and one later pass runs the
+  experts that were still being copied. A wrong guess keeps its temporary slot until its
   copy lands, and the last layer waits for any that are left. An export with
   an offloaded draft layer is refused.
 
