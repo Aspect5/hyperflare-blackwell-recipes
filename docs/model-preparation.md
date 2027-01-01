@@ -173,11 +173,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
   performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
   `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
-  TrellisMX only, default off) lets resident slots of equal size move
-  between layers by the recent rounds that used them and turns off lookahead
-  copies other than those of `--offload-predictor direct-one`, so
-  `--offload-predictor auto` selects `none`. It supports one GPU.
-  Slots stay per layer when host RAM cannot hold
+  TrellisMX only, default off, for experts stored whole in size classes) lets
+  resident slots of equal size move between layers by the recent rounds that
+  used them. It turns off lookahead copies other than those of
+  `--offload-predictor direct-one`, so `--offload-predictor auto` selects
+  `none`. It supports one GPU. Slots stay per layer when host RAM cannot hold
   every expert or when there are fewer temporary slots than experts one step
   can use; startup prints the reason. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`.

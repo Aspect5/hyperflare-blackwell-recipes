@@ -419,6 +419,10 @@ class TieredMoeRuntime:
         self.has_size_classes = isinstance(self.layout, SizeClassLayout)
         self.num_classes = self.layout.num_classes if self.has_size_classes else 0
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
+        if config.share_expert_slots and (
+            not self.has_size_classes or getattr(self.layout, "atoms_per_expert", 0)
+        ):
+            raise ValueError("share_expert_slots requires experts stored whole in size classes")
         if self.has_size_classes:
             class_ids = self.layout.class_ids
             if not class_ids:
@@ -430,8 +434,6 @@ class TieredMoeRuntime:
             expected = config.num_layers * config.num_experts
             if len(class_ids) != expected or any(not 0 <= c < self.num_classes for c in class_ids):
                 raise ValueError(f"expected {expected} tiered expert class IDs in [0, {self.num_classes})")
-        if config.share_expert_slots and not (self.is_trellis_p8 and not self.layout.atoms_per_expert):
-            raise ValueError("share_expert_slots requires single-extent TrellisMX experts")
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer, ...]
         if isinstance(self.layout, Bvt33SlabLayout):
             self.layer_scales = tuple(packer.bvt33_layers)
@@ -1859,7 +1861,7 @@ class TieredMoeAttachment:
         extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
         share_expert_slots = bool(getattr(params, "share_expert_slots", False))
         if share_expert_slots and (world_size > 1 or (lcm_shards or 1) > 1):
-            raise ValueError("share_expert_slots requires one GPU and single-extent TrellisMX experts")
+            raise ValueError("share_expert_slots requires one GPU and experts stored whole")
         if mode == "direct-one":
             # The single horizon can score both halves of the prepared scratch.
             max_decode_tokens = 16
