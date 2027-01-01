@@ -27,10 +27,12 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_prefill_plan,
     _op_prefill_prefetch_tile,
     _op_prefill_wave_prepare,
+    _op_split_p8,
     _op_tile_prepare,
     _op_trellis_tiled_plan,
     _op_trellis_tiled_wave_prepare,
     _op_wait_and_bind_p8,
+    _op_wait_and_bind_p8_late,
     _op_wait_and_gather,
     _op_wait_only,
     _validate_size_classes,
@@ -38,6 +40,11 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     register_pred_params,
     require_nvfp4_w1_rows,
     validate_and_slice_resident_csf,
+)
+from hyperflare_recipes.components.tiered_moe.ordered_p8 import (
+    _op_finish_p8_routes,
+    _op_start_p8_routes,
+    use_ordered_p8,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     OffloadedBvt33Layer,
@@ -87,6 +94,8 @@ class PreparedTieredRoutedExperts:
     _use_direct_pool_w4a8_decode: bool = False
     accepts_draft_ctx: ClassVar[bool] = True
     _is_functional: bool = True
+    _ordered_plan: bool = False
+    # Byte offset of every BVT part inside its expert, [parts, experts]. None for TrellisMX.
     _part_offsets: torch.Tensor | None = None
     _other_half: PreparedRoutedExperts | None = None
 
@@ -839,6 +848,8 @@ class PreparedTieredRoutedExperts:
             self.staged.functional(session=session)
             if self._other_half is not None:
                 self._other_half.functional(session=session)
+            if self._can_order_routes():
+                register_finalizer(session, self._finalize_ordered_p8, workspace=self.preparation_arena)
         elif self._use_direct_pool_decode or self._use_direct_pool_w4a8_decode or self._use_direct_pool_prefill:
             register_finalizer(
                 session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
@@ -846,6 +857,20 @@ class PreparedTieredRoutedExperts:
         self._example_local_ids = None
         self._example_local_weights = None
         return self
+
+    def _can_order_routes(self) -> bool:
+        """True when resident experts can run while this layer's copies are still in flight."""
+        # With shared slots the demand kernel returns only after every copy has landed, so a
+        # second pass would never have any routes.
+        return (
+            self._has_size_classes and self._part_offsets is None and not self.is_tiled_prefill and 2 <= self.tokens <= 8
+            and not getattr(self.runtime.config, "share_expert_slots", False)
+        )
+
+    def _finalize_ordered_p8(self) -> None:
+        self._ordered_plan = use_ordered_p8(
+            self.staged, self.tokens, self.top_k, self._hidden_size, self._layer_w13_base_upload, self._layer_w2_base,
+        )
 
     @property
     def can_split_demand(self) -> bool:
@@ -1085,6 +1110,19 @@ class PreparedTieredRoutedExperts:
         early_args: tuple[Any, ...] = () if early_state is None else (early_state,)
         if early_state is not None and defer_join:
             raise ValueError("early copies with shared slots require joining the predictor inside the layer")
+        ordered = self._has_size_classes and self._ordered_plan
+        if ordered:
+            if (
+                prequant_a_values is not None or prequant_a_scales is not None or source.dtype != torch.bfloat16
+                or source.shape != (self.tokens, self._hidden_size) or not source.is_contiguous()
+            ):
+                raise ValueError("ordered P8 overlap requires contiguous BF16 source activations")
+            if (
+                ids.shape != (self.tokens, self.top_k) or ids.dtype != torch.int32 or ids.device != source.device
+                or weights.shape != ids.shape or weights.dtype != torch.float32 or weights.device != source.device
+                or not ids.is_contiguous() or not weights.is_contiguous()
+            ):
+                raise ValueError("ordered P8 overlap requires contiguous int32 IDs and FP32 weights on the input device")
         if self._has_size_classes:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
@@ -1126,6 +1164,60 @@ class PreparedTieredRoutedExperts:
             )
             if not use_direct_pool and self.staged is None:
                 raise RuntimeError("direct-pool decode does not accept prequantized MXFP8 activations")
+
+            def _run_trellis_decode(unpack_args: tuple[Any, ...]) -> torch.Tensor:
+                assert self.staged is not None
+                assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
+                assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
+                finish_ids, finish_weights = local_ids, local_weights
+                resident = None
+                wait_op = _op_wait_and_bind_p8
+                wait_extra = ()
+                wait_kw = {} if self._part_offsets is None else {"part_offsets": self._part_offsets}
+                if ordered:
+                    # Run the two complementary route masks on the demand stream. The predictor
+                    # only uses the original routes. It never touches these per-call buffers.
+                    finish_ids = torch.empty_like(local_ids)
+                    finish_weights = torch.empty_like(local_weights)
+                    _op_split_p8(
+                        rt.dir_meta, rt.active_count, rt._active_reads,
+                        rt.vram_slot_needs_unpack if self._atoms_per_expert > 1 else None,
+                        rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
+                        self._layer_w13_base_upload, self._layer_w2_base,
+                        local_ids, local_weights, finish_ids, finish_weights, rt.prefill_active_flag,
+                        self._layer_handle, E, rt.cache_dir,
+                    )
+                    route_bytes = local_ids.numel() * source.size(1) * 4
+                    resident = torch.empty(
+                        self.staged.workspace_nbytes + route_bytes, dtype=torch.uint8, device=source.device,
+                    )
+                    _op_start_p8_routes(
+                        source, local_ids, local_weights, self._layer_w13_base_upload,
+                        self._layer_w2_base, resident, self.staged.plan.handle,
+                    )
+                    wait_op = _op_wait_and_bind_p8_late
+                    wait_extra = (resident, finish_weights)
+                    wait_kw = {}  # The second pass binds the parts itself.
+                wait_op(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
+                    self._layer_w13_base_upload, self._layer_w2_base,
+                    finish_ids, rt.feat_scratch,
+                    self._layer_handle, E, rt.cache_dir,
+                    *unpack_args, *wait_extra, **wait_kw,
+                )
+                if ordered:
+                    assert resident is not None
+                    output = torch.empty_like(source, memory_format=torch.contiguous_format)
+                    _op_finish_p8_routes(
+                        source, local_ids, local_weights, finish_ids, finish_weights, self._layer_w13_base_upload,
+                        self._layer_w2_base, resident, output, self.staged.plan.handle,
+                    )
+                    return output
+                return self._run_p8(
+                    source, local_ids, local_weights,
+                    prequant_a_values=prequant_a_values, prequant_a_scales=prequant_a_scales,
+                )
 
             def _run_direct_pool() -> torch.Tensor:
                 if self._use_direct_pool_w4a8_decode:
@@ -1187,9 +1279,6 @@ class PreparedTieredRoutedExperts:
                         _sync_eager_cuda_stream(source)
                     out = _run_direct_pool()
                 elif self._has_size_classes:
-                    assert self.staged is not None
-                    assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
-                    assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
                     _op_demand_and_remap(
                         rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                         ids, weights, num_valid_tokens,
@@ -1198,23 +1287,7 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         *demand_extra,
                     )
-                    part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
-                    _op_wait_and_bind_p8(
-                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                        rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
-                        self._layer_w13_base_upload, self._layer_w2_base,
-                        local_ids, rt.feat_scratch,
-                        self._layer_handle, E, rt.cache_dir,
-                        *p8_unpack_args,
-                        **part_kw,
-                    )
-                    out = self._run_p8(
-                        source,
-                        local_ids,
-                        local_weights,
-                        prequant_a_values=prequant_a_values,
-                        prequant_a_scales=prequant_a_scales,
-                    )
+                    out = _run_trellis_decode(p8_unpack_args)
                     if early_state is not None:
                         # The last layer predicts nothing, but may have received an early copy.
                         self._keep_early(early_state, out, auxiliary_stream=0)
@@ -1319,11 +1392,7 @@ class PreparedTieredRoutedExperts:
                 # 4. Run zero-copy direct-pool decode MoE directly over device_pool.
                 out = _run_direct_pool()
             elif self._has_size_classes:
-                assert self.staged is not None
-                assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
-                assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
-                # 3. Wait for any Layer l misses and bind zero-copy P8 pointers into device_pool.
-                #    Disable lazy RAM writeback here because the lookahead predictor stream
+                # 3. Disable lazy RAM writeback here because the lookahead predictor stream
                 #    (issue_prefetch_kernel) is concurrently mutating the AsyncTransfer ring
                 #    (hdr->cmd_tail / dir_meta[9,11]); startup canonicalization and non-overlapped
                 #    prefill/decode paths handle canonical RAM population without ring contention.
@@ -1338,23 +1407,7 @@ class PreparedTieredRoutedExperts:
                     )
                 else:
                     overlapped_p8_unpack_args = p8_unpack_args
-                part_kw = {"part_offsets": self._part_offsets} if self._part_offsets is not None else {}
-                _op_wait_and_bind_p8(
-                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
-                    rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
-                    self._layer_w13_base_upload, self._layer_w2_base,
-                    local_ids, rt.feat_scratch,
-                    self._layer_handle, E, rt.cache_dir,
-                    *overlapped_p8_unpack_args,
-                    **part_kw,
-                )
-                out = self._run_p8(
-                    source,
-                    local_ids,
-                    local_weights,
-                    prequant_a_values=prequant_a_values,
-                    prequant_a_scales=prequant_a_scales,
-                )
+                out = _run_trellis_decode(overlapped_p8_unpack_args)
             else:
                 assert self.staged is not None
                 # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.
