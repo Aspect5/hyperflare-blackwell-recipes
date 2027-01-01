@@ -7,6 +7,7 @@
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
 
+#include <ATen/MemoryOverlap.h>
 #include <atomic>
 
 namespace tiered_moe {
@@ -1897,6 +1898,124 @@ void tiered_moe_wait_only(
         layer, E);
 }
 
+// P8 stores each expert as three equal projections and addresses them in uint32 words.
+__device__ __forceinline__ void bind_p8_expert(
+    int e, int idx, int slot, int64_t slab_bytes,
+    const int64_t* vram_slot_byte_off, const int32_t* expert_rate_all, const int64_t* rate_bytes,
+    int64_t* w13, int64_t* w2
+) {
+    const int64_t base = static_cast<int64_t>(slot_byte_off(slot, slab_bytes, vram_slot_byte_off)) >> 2;
+    const int64_t stride = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes)) / 12;
+    w13[2 * e] = base;
+    w13[2 * e + 1] = base + stride;
+    w2[e] = base + 2 * stride;
+}
+
+// Demand has already deduplicated the routes, pinned their slots and submitted all misses.
+// Use that snapshot even if a transfer finishes during this kernel. Only the normal wait
+// retires tickets, unpacks canonical atoms and publishes the newly resident experts.
+__global__ void tiered_moe_split_p8_kernel(
+    const int64_t* dir_meta,
+    const int32_t* active_count, const int32_t* active_expert_ids,
+    const int32_t* gather_src_slots, const int32_t* wait_comp_slots,
+    const uint8_t* needs_unpack,
+    const int64_t* vram_slot_byte_off, const int32_t* expert_rate_all, const int64_t* rate_bytes,
+    int64_t* w13, int64_t* w2,
+    int32_t* ids, float* weights, int32_t* late_ids, float* late_weights, int32_t* has_late,
+    int layer, int E, int routes, int slots
+) {
+    const int tid = threadIdx.x;
+    const bool live = dir_meta[0] > 0;
+    // 0 also masks failed submissions. During graph warmup there is no live directory.
+    enum : uint8_t { Missing, Ready, Late };
+    __shared__ uint8_t phase[SMEM_CAP];
+    for (int e = tid; e < E; e += blockDim.x) {
+        phase[e] = live ? Missing : Ready;
+        if (!live) {
+            w13[2 * e] = 0;
+            w13[2 * e + 1] = 0;
+            w2[e] = 0;
+        }
+    }
+    __syncthreads();
+    if (live && tid < *active_count && tid < routes) {
+        const int e = active_expert_ids[tid];
+        const int s = gather_src_slots[tid];
+        if (e >= 0 && e < E && s >= 0 && s < slots && s < dir_meta[3]) {
+            const bool ready = wait_comp_slots[tid] < 0 && !(needs_unpack && needs_unpack[s]);
+            phase[e] = ready ? Ready : Late;
+            if (ready) {
+                bind_p8_expert(e, layer * E + e, s, dir_meta[2],
+                               vram_slot_byte_off, expert_rate_all, rate_bytes, w13, w2);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Preserve route order and multiplicity. Both P8 calls keep the original [rows, top_k].
+    bool late = false;
+    if (tid < routes) {
+        const int e = ids[tid];
+        const int pass = (e >= 0 && e < E) ? phase[e] : Missing;
+        late = pass == Late;
+        late_ids[tid] = late ? e : -1;
+        late_weights[tid] = late ? weights[tid] : 0.0f;
+        if (pass != Ready) {
+            ids[tid] = -1;
+            weights[tid] = 0.0f;
+        }
+    }
+    const int any_late = __syncthreads_or(late);
+    if (tid == 0) *has_late = any_late;
+}
+
+void tiered_moe_split_p8(
+    torch::Tensor dir_meta,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots,
+    c10::optional<torch::Tensor> needs_unpack,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor w13, torch::Tensor w2,
+    torch::Tensor ids, torch::Tensor weights, torch::Tensor late_ids, torch::Tensor late_weights,
+    torch::Tensor has_late, int layer, int E
+) {
+    const int64_t routes = ids.numel();
+    TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.size(0) >= 2 && ids.size(0) <= 8 &&
+                routes > 0 && routes <= MAX_STAGING_SLOTS && E > 0 && E <= SMEM_CAP && layer >= 0,
+                "split_p8 requires 2 to 8 rows within the decode staging capacity");
+    TORCH_CHECK(ids.sizes() == weights.sizes() && ids.sizes() == late_ids.sizes() &&
+                ids.sizes() == late_weights.sizes(), "split_p8 requires matching route buffers");
+    at::assert_no_overlap(ids, late_ids);
+    at::assert_no_overlap(weights, late_weights);
+    const auto check = [&](const torch::Tensor& t, int64_t n) {
+        TORCH_CHECK(t.device() == ids.device() && t.is_contiguous() && t.numel() >= n,
+                    "split_p8 expects contiguous tensors on the route device with sufficient capacity");
+    };
+    for (const auto& t : {ids, weights, late_ids, late_weights, active_expert_ids, gather_src_slots, wait_comp_slots}) {
+        check(t, routes);
+    }
+    check(dir_meta, 13);
+    check(active_count, 1);
+    check(has_late, 1);
+    check(w13, 2 * E);
+    check(w2, E);
+    check(vram_slot_byte_off, 1);
+    check(expert_rate_all, (static_cast<int64_t>(layer) + 1) * E);
+    check(rate_bytes, 1);
+    if (needs_unpack) check(*needs_unpack, vram_slot_byte_off.numel());
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_split_p8_kernel<<<1, MAX_STAGING_SLOTS, 0, stream>>>(
+        dir_meta.data_ptr<int64_t>(),
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
+        needs_unpack ? needs_unpack->data_ptr<uint8_t>() : nullptr,
+        vram_slot_byte_off.data_ptr<int64_t>(), expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
+        w13.data_ptr<int64_t>(), w2.data_ptr<int64_t>(),
+        ids.data_ptr<int32_t>(), weights.data_ptr<float>(), late_ids.data_ptr<int32_t>(),
+        late_weights.data_ptr<float>(), has_late.data_ptr<int32_t>(),
+        layer, E, static_cast<int>(routes), static_cast<int>(vram_slot_byte_off.numel()));
+}
+
 // Zero-copy TrellisMX P8 wait + 64-bit u32 stream-base pointer binder.
 // Waits on any pending DEMAND cookies (single or multi-extent via wait_cookie_group),
 // retires inflight directory state, and updates layer_w13_base_upload[2*e + 0/1] &
@@ -1930,7 +2049,8 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
     const int64_t* rate_bytes,
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
-    int layer, int E
+    int layer, int E,
+    int32_t* late_ids, float* late_weights, int routes
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -1984,7 +2104,11 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
                             if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rhit] = 0;
                         }
                     }
-                    // Preserve existing bindings on worker abort rather than corrupting to slot 0.
+                    // A stale binding must not be read in the late pass after a worker abort.
+                    // Several tickets can fail together. Only the owner of a route clears its weight.
+                    for (int i = 0; i < routes; ++i) {
+                        if (atomicCAS(late_ids + i, e, -1) == e) late_weights[i] = 0.0f;
+                    }
                     continue;
                 }
                 int32_t s = inflight_slot[idx];
@@ -2020,15 +2144,8 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
         }
         const int32_t src_slot = gather_src_slots[u];
         if (src_slot < 0) continue;
-        const int64_t byte_off = static_cast<int64_t>(
-            slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off));
-        const int64_t nbytes = static_cast<int64_t>(
-            expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
-        const int64_t base_u32 = byte_off >> 2;
-        const int64_t proj_u32 = nbytes / 12;
-        layer_w13_base_upload[2 * e + 0] = base_u32;
-        layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
-        layer_w2_base[e] = base_u32 + 2 * proj_u32;
+        bind_p8_expert(e, idx, src_slot, slab_bytes, vram_slot_byte_off, expert_rate_all,
+                       rate_bytes, layer_w13_base_upload, layer_w2_base);
     }
 }
 
@@ -2517,8 +2634,17 @@ void tiered_moe_wait_and_bind_p8(
     int atoms_per_expert,
     int hidden_size,
     int enable_ram_writeback,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    c10::optional<torch::Tensor> late_ids,
+    c10::optional<torch::Tensor> late_weights
 ) {
+    TORCH_CHECK(late_ids.has_value() == late_weights.has_value(), "P8 late routes require both ids and weights");
+    if (late_ids) {
+        TORCH_CHECK(late_ids->device() == dir_meta.device() && late_weights->device() == dir_meta.device() &&
+                    late_ids->is_contiguous() && late_weights->is_contiguous() &&
+                    late_ids->sizes() == late_weights->sizes() && late_ids->numel() <= MAX_STAGING_SLOTS,
+                    "invalid P8 late route buffers");
+    }
     uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
@@ -2558,7 +2684,10 @@ void tiered_moe_wait_and_bind_p8(
         rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(),
         layer_w2_base.data_ptr<int64_t>(),
-        layer, E);
+        layer, E,
+        late_ids ? late_ids->data_ptr<int32_t>() : nullptr,
+        late_weights ? late_weights->data_ptr<float>() : nullptr,
+        late_ids ? static_cast<int>(late_ids->numel()) : 0);
 
     if (atoms_per_expert > 1) {
         launch_trellis_unpack_active(

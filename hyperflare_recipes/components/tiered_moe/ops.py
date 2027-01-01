@@ -1148,6 +1148,102 @@ def _fake_embed_prefetch(
 
 
 @torch.library.custom_op(
+    "flare::tiered_moe_split_p8",
+    mutates_args=(
+        "layer_w13_base_upload", "layer_w2_base", "ids", "weights", "late_ids", "late_weights", "has_late",
+    ),
+)
+def _op_split_p8(
+    dir_meta: torch.Tensor,
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    needs_unpack: torch.Tensor | None,
+    vram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_bytes: torch.Tensor,
+    layer_w13_base_upload: torch.Tensor,
+    layer_w2_base: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    late_ids: torch.Tensor,
+    late_weights: torch.Tensor,
+    has_late: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+) -> None:
+    _kernel_mod(cache_dir).tiered_moe_split_p8(
+        dir_meta, active_count, active_reads[0], active_reads[1], active_reads[2],
+        needs_unpack, vram_slot_byte_off, expert_rate_all, rate_bytes,
+        layer_w13_base_upload, layer_w2_base,
+        ids, weights, late_ids, late_weights, has_late, layer, num_experts,
+    )
+
+
+@_op_split_p8.register_fake
+def _fake_split_p8(
+    dir_meta, active_count, active_reads, needs_unpack, vram_slot_byte_off, expert_rate_all,
+    rate_bytes, layer_w13_base_upload, layer_w2_base, ids, weights, late_ids, late_weights,
+    has_late, layer, num_experts, cache_dir,
+) -> None:
+    pass
+
+
+def _wait_and_bind_p8(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    vram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_bytes: torch.Tensor,
+    layer_w13_base_upload: torch.Tensor,
+    layer_w2_base: torch.Tensor,
+    local_ids_dep: torch.Tensor,
+    pred_order_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+    device_pool: torch.Tensor | None = None,
+    unpack_scratch: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    atoms_per_expert: int = 0,
+    hidden_size: int = 0,
+    enable_ram_writeback: int = 1,
+    resident_dep: torch.Tensor | None = None,
+    late_weights: torch.Tensor | None = None,
+) -> None:
+    # The resident result orders the wait after its last read of the bound P8 bases.
+    # Mutating the late routes orders their consumption after all tickets and unpacking.
+    del pred_order_dep, resident_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
+        state_reads[8], state_reads[9],
+        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
+        active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
+        vram_slot_byte_off, expert_rate_all, rate_bytes,
+        layer_w13_base_upload, layer_w2_base,
+        layer, num_experts,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
+        device_pool, unpack_scratch,
+        state_reads[16], ram_slot_byte_off, state_reads[20],
+        atoms_per_expert, hidden_size, enable_ram_writeback,
+        comp_expected,
+        local_ids_dep if late_weights is not None else None, late_weights,
+    )
+
+
+# Keep the original wait schema (including its functionalized graph) for single-pass calls.
+_op_wait_and_bind_p8_late = torch.library.custom_op(
+    "flare::tiered_moe_wait_and_bind_p8_late",
+    _wait_and_bind_p8,
+    mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep", "late_weights"),
+)
+
+
+@torch.library.custom_op(
     "flare::tiered_moe_wait_and_bind_p8",
     mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep"),
 )
@@ -1173,25 +1269,15 @@ def _op_wait_and_bind_p8(
     hidden_size: int = 0,
     enable_ram_writeback: int = 1,
 ) -> None:
-    del local_ids_dep, pred_order_dep
-    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
-        state_reads[0], state_reads[1], dir_meta,
-        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
-        state_reads[8], state_reads[9],
-        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
-        active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
-        vram_slot_byte_off, expert_rate_all, rate_bytes,
-        layer_w13_base_upload, layer_w2_base,
-        layer, num_experts,
-        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
-        device_pool, unpack_scratch,
-        state_reads[16], ram_slot_byte_off, state_reads[20],
-        atoms_per_expert, hidden_size, enable_ram_writeback,
-        comp_expected,
+    _wait_and_bind_p8(
+        dir_meta, state_reads, active_count, active_reads,
+        vram_slot_byte_off, expert_rate_all, rate_bytes, layer_w13_base_upload, layer_w2_base,
+        local_ids_dep, pred_order_dep, layer, num_experts, cache_dir,
+        device_pool, unpack_scratch, ram_slot_byte_off, atoms_per_expert, hidden_size, enable_ram_writeback,
     )
 
 
+@_op_wait_and_bind_p8_late.register_fake
 @_op_wait_and_bind_p8.register_fake
 def _fake_wait_and_bind_p8(
     dir_meta, state_reads, active_count, active_reads, vram_slot_byte_off, expert_rate_all, rate_bytes,
@@ -1199,6 +1285,7 @@ def _fake_wait_and_bind_p8(
     layer, num_experts, cache_dir,
     device_pool=None, unpack_scratch=None, ram_slot_byte_off=None,
     atoms_per_expert=0, hidden_size=0, enable_ram_writeback=1,
+    resident_dep=None, late_weights=None,
 ) -> None:
     pass
 

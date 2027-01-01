@@ -212,6 +212,17 @@ void tiered_moe_wait_only(
     c10::optional<torch::Tensor> gather_src_slots = c10::nullopt
 );
 
+void tiered_moe_split_p8(
+    torch::Tensor dir_meta,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots,
+    c10::optional<torch::Tensor> needs_unpack,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor w13, torch::Tensor w2,
+    torch::Tensor ids, torch::Tensor weights, torch::Tensor late_ids, torch::Tensor late_weights,
+    torch::Tensor has_late, int layer, int E
+);
+
 void tiered_moe_wait_and_bind_p8(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -239,7 +250,9 @@ void tiered_moe_wait_and_bind_p8(
     int atoms_per_expert = 0,
     int hidden_size = 0,
     int enable_ram_writeback = 1,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    c10::optional<torch::Tensor> late_ids = c10::nullopt,
+    c10::optional<torch::Tensor> late_weights = c10::nullopt
 );
 
 void prematerialize_trellis_unpack_kernels();

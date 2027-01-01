@@ -235,6 +235,17 @@ alongside universal `ignition` flags (`--max-concurrency`,
   descriptors (falling back to `Opaque` for tail-padded vocabulary partitions,
   online rank-local `draft_head`, and online rank-local BF16-to-NVFP4 draft
   projections).
+- **TrellisMX P8 decode with offloaded experts.** For two to eight rows,
+  including packed speculative positions, deterministic direct P8 plans
+  compute resident routes while the other experts transfer. The first call
+  keeps its FP32 route vectors in scratch. After the transfer wait, the
+  second call computes the remaining routes. The prepared reducer receives
+  all contributions in their original order and rounds to BF16 once.
+  The extra route plane uses four bytes per hidden element per route
+  (960 KiB for eight rows, six routes per row and 5,120 hidden elements).
+  Both calls run even when every route is resident. Other plans, one-row
+  decode, larger batches and tiled prefill keep the single-pass or tiled
+  schedule for their shape.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
