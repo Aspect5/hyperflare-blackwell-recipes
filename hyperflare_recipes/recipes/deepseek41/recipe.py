@@ -139,13 +139,14 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
         default_label="disabled",
         help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
              "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
-             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies; "
+             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies except "
+             "those of --offload-predictor direct-one; "
              "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
              "fewer than the experts one step can use",
     )
 
     def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
-        # Shared slots never start lookahead copies, so a predictor would only cost memory and launches.
+        # Shared slots start lookahead copies only for direct-one, so auto's predictor would only cost memory and launches.
         if self.share_expert_slots and self.predictor_mode == "auto":
             return "none"
         return super().resolved_predictor_mode(world_size=world_size)

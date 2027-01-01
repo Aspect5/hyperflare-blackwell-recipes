@@ -1178,7 +1178,12 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
-    if (pooled) expert_pool::begin_step(step_clock, dir_meta, admit_score);
+    if (pooled) {
+        // Tiled demand borrows the full bypass area after the last decode join.
+        if (tid == 0 && (vram_slot_comp[dir_meta[3] - 1] >= 0 ||
+                         vram_slot_comp[dir_meta[3] - 2] >= 0)) __trap();
+        expert_pool::begin_step(step_clock, dir_meta, admit_score);
+    }
 
     for (int e = tid; e < E; e += 256) {
         if (s_active[e] == 0) continue;
