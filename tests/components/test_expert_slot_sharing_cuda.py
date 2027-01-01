@@ -97,6 +97,9 @@ class _SlowWorker(_VarRateHostTransferWorker):
 class _Harness:
     init_args: dict[str, int] = {}
 
+    def _extents(self):
+        return self.weights
+
     def __init__(self, mod, share: bool, layers: int = LAYERS, early_slots: int = 0):
         self.mod, self.share, self.device = mod, share, torch.device("cuda:0")
         self.layers, temporary = layers, ACTIVE + early_slots
@@ -114,7 +117,7 @@ class _Harness:
         self.expected = torch.zeros((512,), dtype=torch.int64, device=self.device)
         self.worker = _SlowWorker(
             control=self.control, device_pool=self.pool, device_completions=self.state[1],
-            disk_extents=self.weights, host_pool_bytes=sum(RATE_BYTES[r] for r in rates))
+            disk_extents=self._extents(), host_pool_bytes=sum(RATE_BYTES[r] for r in rates))
         # With sharing on, the demand kernel waits on the device for its copies. Load the bind
         # kernel first: loading it behind that wait would hold the GIL the worker thread needs.
         bound = [torch.ones((n,), dtype=torch.int64, device=self.device) for n in (2 * EXPERTS, EXPERTS)]

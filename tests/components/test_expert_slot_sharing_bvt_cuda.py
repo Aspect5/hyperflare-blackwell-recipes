@@ -39,24 +39,31 @@ class _BvtHarness(base._Harness):
     two_passes = True
 
     def __init__(self, mod, share: bool, parts: int):
-        self.parts, self.init_args = parts, {"atoms_per_expert": parts, "needs_unpack": 0}
+        self._set_parts(parts)
+        super().__init__(mod, share)
+
+    def _set_parts(self, parts: int):
+        # Two parts need a tile count, sizes that split into 4 KiB parts, and one disk extent for each part.
+        self.parts, self.init_args = parts, {"atoms_per_expert": parts, "needs_unpack": 0, "hidden_size": 64}
         device = torch.device("cuda:0")
         part = torch.tensor(base.RATE_BYTES, dtype=torch.int64, device=device) // parts
         self.part_bytes, self.w1_bytes = part, part * 2 // 3
         self.bypassed = self.passes = 0
-        super().__init__(mod, share)
+
+    def _extents(self):
+        return [part for w in self.weights for part in w.chunk(self.parts)]
 
     def _tables(self):
         return [torch.full((base.EXPERTS,), -1, dtype=torch.int64, device=self.device) for _ in range(2 * self.parts)]
 
-    def _bind(self, layer: int, tables, misses_only: int = 0):
+    def _bind(self, layer: int, tables, misses_only: int = 0, **early):
         # The base class loads the kernel through this call before the copy worker starts.
         t = tables if len(tables) == 2 * self.parts and tables[0].numel() == base.EXPERTS else self._tables()
         s, a, c = self.state, self.active, self.canon
         self.mod.tiered_moe_wait_and_bind_bvt33(
             *s[:7], s[9], s[10], s[13], s[16], s[18], s[20], *a[:5],
             self.vram_off, self.rates, self.w1_bytes, self.part_bytes, t[0], t[1], layer, base.EXPERTS,
-            *(t[2:] or (None, None)), *c[:4], a[5], misses_only, s[14], s[17], s[21])
+            *(t[2:] or (None, None)), *c[:4], a[5], misses_only, s[14], s[17], s[21], **early)
         if t is not tables:
             self._bind_hits(0, self._tables())
             for x in tables:
@@ -174,8 +181,13 @@ class _BvtHarness(base._Harness):
         self._check_idle()
 
 
+def _sizes(parts: int) -> list[int]:
+    return [12288 * parts, 24576 * parts]
+
+
 @pytest.fixture(params=[1, 2], ids=["one_part", "two_parts"])
-def parts(request):
+def parts(request, monkeypatch):
+    monkeypatch.setattr(base, "RATE_BYTES", _sizes(request.param))
     return request.param
 
 
@@ -267,6 +279,7 @@ def test_sharing_copies_less_than_fixed_slots(kernel_mod, parts):
 
 
 def _failed_copy(cache_dir, parts):
+    base.RATE_BYTES = _sizes(parts)  # a fresh process, without the fixture
     h = _BvtHarness(init_tiered_kernel(cache_dir), True, parts)
     missing = next(e for e in range(base.EXPERTS) if e not in h.resident())
     h.worker.fail = True

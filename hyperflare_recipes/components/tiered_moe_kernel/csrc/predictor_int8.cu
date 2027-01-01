@@ -2701,8 +2701,11 @@ __global__ void issue_prefetch_kernel(
     if (pooled) {
         if (!early_state || !one_expert) return;
         early::check_layout(dir_meta, target_layer, E);
+        // The pooled directory admits native one- or two-atom BVT33 data.
+        // Its RAM extent is already in the compute layout.
         if (!comp_slot_expected || !vram_slot_byte_off || !ram_slot_byte_off ||
-            !expert_rate_all || !rate_bytes || canonical_needs_unpack(atom_cfg)) __trap();
+            !expert_rate_all || !rate_bytes ||
+            !expert_pool::supported_layout(atom_cfg.atoms_per_expert, atom_cfg.sfb_bytes != 0)) __trap();
     }
 
     const int tid = threadIdx.x;
@@ -3238,7 +3241,7 @@ __global__ void issue_prefetch_kernel(
         if (!submit_expert_host_to_dev(
                 hdr, s_ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
                 tail, head, dir_meta, atom_cfg, idx, h, s, dir_meta[2], PRIO_PREFETCH,
-                dir_meta[10], false, ram_slot_format, vram_slot_needs_unpack, ticket, cookie, commands,
+                dir_meta[10], false, ram_slot_format, nullptr, ticket, cookie, commands,
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) return;
         vram_slot_comp[s] = ram_slot_comp[h] = ticket;
         vram_slot_cookie[s] = ram_slot_cookie[h] = cookie;

@@ -118,7 +118,25 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
     int direct_p8_mode = 0,
-    int shared_defer = 0
+    int shared_defer = 0,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
+);
+
+void tiered_moe_early_keep(
+    torch::Tensor dir_meta, torch::Tensor device_pool, torch::Tensor early_state,
+    torch::Tensor vram_slot_byte_off, int layer, int num_experts
+);
+
+void tiered_moe_early_publish(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor vram_owner, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> comp_slot_expected,
+    torch::Tensor early_state, int layer, int num_experts, int drain
 );
 
 void tiered_moe_demand_and_wait(
@@ -255,7 +273,8 @@ void tiered_moe_wait_and_bind_bvt33(
     int misses_only = 0,
     c10::optional<torch::Tensor> vram_last_use = c10::nullopt,
     c10::optional<torch::Tensor> vram_slot_cookie = c10::nullopt,
-    c10::optional<torch::Tensor> ram_slot_cookie = c10::nullopt
+    c10::optional<torch::Tensor> ram_slot_cookie = c10::nullopt,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
 );
 
 void prematerialize_trellis_unpack_kernels();
@@ -525,7 +544,9 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    c10::optional<torch::Tensor> tok_surv = c10::nullopt
+    c10::optional<torch::Tensor> tok_surv = c10::nullopt,
+    int one_expert_top_k = 0,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
 );
 
 void tiered_moe_set_tok_surv(
