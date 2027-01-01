@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -378,8 +380,17 @@ def count_expert_steps(steps: Iterable[tuple[torch.Tensor, int]], *, num_experts
     return counts
 
 
+def expert_size_digest(
+    rate_bytes: Sequence[int], expert_rates: Sequence[Sequence[int]], *, world_size: int = 1,
+) -> str:
+    """Hash the byte size of each rate over all ranks and the rate index of every expert, in layer order."""
+    payload = json.dumps([[size * world_size for size in rate_bytes], expert_rates], separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def write_offload_placement(
     path: str | Path, counts: torch.Tensor, *, predictor: str | Path | None = None,
+    rate_bytes: Sequence[int] | None = None, expert_rates: Sequence[Sequence[int]] | None = None,
 ) -> None:
     """Write the startup placement that ``--offload-predictor-weights`` reads, ranked by ``counts``.
 
@@ -387,6 +398,8 @@ def write_offload_placement(
     avoided per resident byte are that step count. The ranking therefore holds for experts of any size.
     Each layer's share of the pool is its share of all counts and does not depend on expert sizes.
     ``predictor`` names a learned predictor checkpoint whose other tensors are copied unchanged.
+    To bind a table to specific experts, supply full expert sizes in bytes and each expert's
+    zero-based size class in packed order. The same table then works across equal TP slices.
     """
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -408,6 +421,15 @@ def write_offload_placement(
             tensors = {key: checkpoint.get_tensor(key) for key in checkpoint.keys()}
         # This digest ties the replaced table to one set of expert sizes.
         metadata.pop("rate_sha256", None)
+    if rate_bytes is not None or expert_rates is not None:
+        if (
+            not rate_bytes or any(type(size) is not int or size <= 0 for size in rate_bytes)
+            or expert_rates is None or len(expert_rates) != counts.shape[0]
+            or any(len(row) != counts.shape[1] or any(type(r) is not int or not 0 <= r < len(rate_bytes) for r in row)
+                   for row in expert_rates)
+        ):
+            raise ValueError("expected positive rate_bytes and a valid size class for every expert in counts")
+        metadata["rate_sha256"] = expert_size_digest(rate_bytes, expert_rates)
     demand = counts.cpu().double().sum(dim=1)
     tensors["knapsack.layer_weights"] = (demand / demand.sum()).float()
     # A stable sort ranks the lower expert ID first when counts are equal.

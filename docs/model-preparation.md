@@ -171,9 +171,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
   while still loading published knapsack placement priorities, whereas standard
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
-  performs no network fetch). TrellisMX and BVT33 decode steps with more than eight rows
-  skip lookahead in every mode. Also available: `--offload-max-concurrency
-  N|TP:N,...`, and
+  performs no network fetch). TrellisMX and BVT33 skip lookahead beyond
+  eight decode rows except with `direct-one`, which supports up to 16.
+  Offload deployments also accept `--offload-max-concurrency N|TP:N,...` and
   `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
   TrellisMX and BVT v4.1, default off) lets resident slots of equal size move
   between layers by the recent rounds that used them and turns off lookahead
@@ -309,6 +309,14 @@ Each layer's share of the pool is proportional to its total count, and its
 experts load from the highest count down. Every layer needs at least one
 request. The same table works for any mix of expert sizes and on every rank. It
 sets only the initial contents, and later replacement follows demand.
+
+To restrict a placement to a TrellisMX or BVT33 layout, pass `rate_bytes`
+and `expert_rates` to `write_offload_placement`. Use the full byte sizes
+of whole experts in class order and the class index of every expert in
+packed layer order. The exporter checks their `rate_sha256` against the
+packed checkpoint, including both E4M3 atoms on one GPU or equal slices
+on multiple GPUs. It also checks that every priority row lists each expert
+once and that every layer has a positive share.
 
 A table without predictor tensors works with `--offload-predictor none`,
 `direct`, or `direct-one`. To keep a learned predictor, pass its checkpoint as

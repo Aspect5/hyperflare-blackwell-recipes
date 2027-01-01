@@ -156,6 +156,49 @@ def _make_bvt33_synthetic_fixture(
     return global_classes, atom_data
 
 
+def test_seven_class_e4m3_startup_placement_matches_both_atoms(tmp_path):
+    from hyperflare_recipes.components.expert_placement import count_expert_steps, write_offload_placement
+    from hyperflare_recipes.components.tiered_moe.packer import load_offload_checkpoint
+
+    parts = [bvt33_rate_w1_w2_bytes(5120, 1152, *rates, gated=True) for rates in DS41_BVT33_RATE_CLASSES]
+    w1, w2 = zip(*parts, strict=True)
+    atoms = tuple(a + b for a, b in parts)
+    sizes = tuple(2 * n for n in atoms)
+    assert len(set(sizes)) == 7
+    layers, experts = 40, 384
+    rates = torch.arange(layers * experts, dtype=torch.int32).view(layers, experts) % 7
+    layout = Bvt33SlabLayout(
+        rate_classes=DS41_BVT33_RATE_CLASSES, rate_w1_bytes=w1, rate_w2_bytes=w2, rate_atom_bytes=atoms,
+        rate_bytes=sizes, max_slab_bytes=max(sizes), total_model_bytes=int(torch.tensor(sizes)[rates].sum()),
+        atoms_per_expert=2, atom_intermediate_size=1152,
+    )
+    # The most requested expert varies by layer. The second row repeats it and the third is padding.
+    ids = torch.arange(layers).view(-1, 1, 1) + torch.tensor([[[1, 2, 3, 4, 5, 6], [1, 7, 8, 9, 10, 11]]])
+    padded = torch.cat((ids, torch.full_like(ids[:, :1], -1)), dim=1)
+    counts = count_expert_steps([(padded, 2), (ids[:, :1] + 5, 1)], num_experts=experts)
+    path = tmp_path / "bvt41.safetensors"
+    write_offload_placement(path, counts, rate_bytes=sizes, expert_rates=rates.tolist())
+
+    def load(packed, rows, world):
+        return load_offload_checkpoint(
+            path, packed, rows, world_size=world, num_layers=layers, num_experts=experts,
+            hidden_size=5120, require_shadow_recur=False,
+        )[0]
+
+    table = load(layout, rates, 1)
+    assert table["knapsack.priority_order"][:, 0].tolist() == [i + 6 for i in range(layers)]
+    torch.testing.assert_close(table["knapsack.layer_weights"], torch.full((layers,), 1 / layers))
+    half = replace(layout, atoms_per_expert=1, rate_bytes=atoms, max_slab_bytes=max(atoms),
+                   total_model_bytes=layout.total_model_bytes // 2)
+    torch.testing.assert_close(load(half, rates, 2), table)
+    with pytest.raises(ValueError, match="other expert sizes"):
+        load(half, rates, 1)
+    with pytest.raises(ValueError, match="other expert sizes"):
+        load(layout, rates.roll(1, dims=1), 1)
+    with pytest.raises(ValueError, match="size class"):
+        write_offload_placement(tmp_path / "bad.safetensors", counts, rate_bytes=sizes[:-1], expert_rates=rates.tolist())
+
+
 def test_bvt33_rate_byte_math_and_4k_alignment() -> None:
     """Verify exact 4 KiB-aligned byte sizes and C=1/C=2 layout math for DS4.1 geometry."""
     H = 5120
