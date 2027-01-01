@@ -1438,7 +1438,11 @@ class PreparedTieredRoutedExperts:
                 and rt.rate_bytes is not None
             )
             max_active = min(E, self.tokens * self.top_k)
-            if self._atoms_per_expert <= 1 and max_active <= rt.config.s_active_max:
+            if (
+                getattr(rt.config, "share_expert_slots", False)
+                and self._atoms_per_expert <= 1
+                and max_active <= rt.config.s_active_max
+            ):
                 # The bypass ring holds every expert the step can miss, so one wave is enough.
                 wave_cap = max_active
             else:

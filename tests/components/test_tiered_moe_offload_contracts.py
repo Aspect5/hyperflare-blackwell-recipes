@@ -2856,15 +2856,19 @@ def test_trellismx_rate_grouped_resident_strided_init_zero_duplication_roundtrip
 
 
 @pytest.mark.parametrize(
-    "tokens,atoms_per_expert,waves",
-    [(64, 2, (64, 6)), (64, 0, (64, 6)), (22, 0, (64, 3)), (21, 0, (126, 1)), (16, 0, (96, 1)), (16, 2, (64, 2))],
+    "tokens,atoms_per_expert,share,waves",
+    [
+        (64, 2, False, (64, 6)), (64, 0, True, (64, 6)), (22, 0, True, (64, 3)),
+        (21, 0, True, (126, 1)), (16, 0, True, (96, 1)), (16, 2, True, (64, 2)),
+        (21, 0, False, (64, 2)), (16, 0, False, (64, 2)),
+    ],
 )
 def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_for_double_buffering(
-    tmp_path, monkeypatch, tokens, atoms_per_expert, waves
+    tmp_path, monkeypatch, tokens, atoms_per_expert, share, waves
 ):
     """TrellisMX P8 prefill must size waves from rt.prefill_wave_cap (64) rather than s_active (128)
-    so min_bypass (128) >= 2 * wave_cap enables Cold Wave w / w+1 double-buffering. A step whose
-    possible misses all fit in the bypass ring runs one wave."""
+    so min_bypass (128) >= 2 * wave_cap enables Cold Wave w / w+1 double-buffering. With shared
+    slots, a step whose possible misses all fit in the bypass ring runs one wave."""
     import hyperflare_recipes.components.tiered_moe.experts as experts_mod
     from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
 
@@ -2880,6 +2884,7 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
         predictor_mode="none",
         s_active_decode=48,
         s_active_prefill=128,
+        share_expert_slots=share,
     )
     expected_wave_cap = max(1, min(E, cfg.s_active_max) // 2)
     assert expected_wave_cap == 64
