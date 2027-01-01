@@ -254,10 +254,12 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_varrate:
-            # Demand-only TrellisMX P8 / BVT33 never runs the MAX_T=8 lookahead predictor scratch,
-            # so any batch whose worst-case active experts fit within s_active_decode runs in a
-            # single decode pass instead of falling into multi-wave tiled prefill.
+        # The lookahead predictor's scratch holds at most this many rows.
+        self._predictor_fits = self.tokens <= max_dec_toks
+        if self._is_varrate:
+            # Any TrellisMX P8 or BVT33 batch whose worst-case active experts fit within s_active_decode
+            # runs in a single pass, which keeps its misses resident. Multi-wave tiled prefill drops them.
+            # Batches too wide for the predictor scratch skip lookahead, as tiled prefill does.
             max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
         self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
@@ -1275,6 +1277,7 @@ class PreparedTieredRoutedExperts:
             )
             do_pred = (
                 rt.config.predictor_mode != "none"
+                and self._predictor_fits
                 and not skip_single_tok_pred
                 and self._has_tl_dma
             )
