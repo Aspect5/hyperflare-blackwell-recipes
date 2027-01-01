@@ -11,6 +11,9 @@ import triton.language as tl
 
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+# FlashInfer's direct P8 kernels keep one FP32 result per route up to this many rows by default.
+MAX_ORDERED_ROWS = 16
+
 
 @triton.jit
 def _restore_routes(ready_ids, ready_weights, ready_words, ids, weights, words, HIDDEN: tl.constexpr):
@@ -58,7 +61,7 @@ def ordered_p8_layout(spec, rows):
     from b12x.moe._shared.p8.plan import p8_scratch_layout_for, select_arm
 
     if not (
-        2 <= rows <= 8 and spec.full_coupled and spec.deterministic_output
+        2 <= rows <= MAX_ORDERED_ROWS and spec.full_coupled and spec.deterministic_output
         and select_arm(spec, rows) == (True, True)
     ):
         return None

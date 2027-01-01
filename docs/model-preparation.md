@@ -243,9 +243,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   all contributions in their original order and rounds to BF16 once.
   The extra route plane uses four bytes per hidden element per route
   (960 KiB for eight rows, six routes per row and 5,120 hidden elements).
-  Both calls run even when every route is resident. Other plans, one-row
-  decode, larger batches and tiled prefill keep the single-pass or tiled
-  schedule for their shape.
+  Both calls run even when every route is resident. Tiled steps of up to 16
+  rows use the same two calls when one wave holds all of their possible
+  misses, so the pass that computes a route doesn't affect the result. With
+  `--offload-share-expert-slots`, steps of up to eight rows use one call,
+  because their copies finish first. Other plans, one-row decode, larger
+  batches and tiled prefill keep the schedule for their shape.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

@@ -69,7 +69,7 @@ def _setup(monkeypatch, calls):
 
 
 @pytest.mark.parametrize("calls", [1, 2])
-@pytest.mark.parametrize("rows", [2, 3, 8])
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
 @pytest.mark.parametrize("ready_share", [0.0, 0.6, 1.0])
 def test_two_passes_match_one_pass(monkeypatch, rows, calls, ready_share):
     part_offsets, bound, runtimes, log = _setup(monkeypatch, calls)
@@ -131,8 +131,8 @@ def test_schedule_follows_the_final_plan(monkeypatch):
     part_offsets, bound, runtimes, _ = _setup(monkeypatch, 2)
     experts = [_State(plan=_State(handle=h)) for h in range(2)]
     choose = lambda rows=4, k=K, h=H: ordered_bvt.use_ordered_bvt(experts, rows, k, h, part_offsets, bound)
-    assert choose()
-    assert not choose(rows=1) and not choose(rows=9) and not choose(k=K + 1) and not choose(h=2 * H)
+    assert choose() and choose(rows=16)
+    assert not choose(rows=1) and not choose(rows=17) and not choose(k=K + 1) and not choose(h=2 * H)
     runtimes[1].arm = "ws_fp16"
     assert not choose()
     runtimes[1].arm = "auto"
