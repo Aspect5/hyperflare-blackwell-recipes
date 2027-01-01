@@ -48,3 +48,18 @@ def test_invalid_csf_contract_is_rejected(configuration, field, value):
     configuration["quantization_config"][field] = value
     with pytest.raises(ValueError):
         ModelConfig.from_dict(configuration)
+
+
+def test_bvt_e4m3_section_is_accepted_and_an_unknown_contract_is_not(configuration):
+    native = ModelConfig.from_dict(configuration)
+    # The section LIL's published 2.54-bit and 2.45-bit HYB-E4M3 checkpoints carry.
+    quant = dict(quant_method="bvt", codec_contract="bvt_pair_e4m3_v1", format="bvt_v4_n32k64",
+        codebook="hyb_e4m3", tp_degree=2, bvt_manifest="bvt_manifest.json",
+        activation_scheme="dynamic", weight_block_size=[32, 32], scale_fmt="ue8m0")
+    configuration["quantization_config"] = quant
+    bvt = ModelConfig.from_dict(configuration)
+    assert (bvt.text, bvt.sources, bvt.draft) == (native.text, native.sources, native.draft)
+    for contract in ("bvt_pair_e4m3_v2", None):
+        quant["codec_contract"] = contract
+        with pytest.raises(ValueError, match="codec_contract"):
+            ModelConfig.from_dict(configuration)
