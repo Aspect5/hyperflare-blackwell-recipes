@@ -245,7 +245,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   (960 KiB for eight rows, six routes per row and 5,120 hidden elements).
   Both calls run even when every route is resident. Tiled steps of up to 16
   rows use the same two calls when one wave holds all of their possible
-  misses, so the pass that computes a route doesn't affect the result. With
+  misses, so the pass that computes a route doesn't affect the result. If
+  such a step can't use this method, the export warns and names the row
+  count, because copy timing can then change the last bits of an answer. With
   `--offload-share-expert-slots`, steps of up to eight rows use one call,
   because their copies finish first. Other plans, one-row decode, larger
   batches and tiled prefill keep the schedule for their shape.

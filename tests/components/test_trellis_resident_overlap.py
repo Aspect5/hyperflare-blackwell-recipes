@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
 
 import pytest
@@ -200,8 +201,11 @@ def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, share, act
     p.preparation_arena = workspace
     p.top_k, p._hidden_size = spec.topk, spec.hidden
     p._layer_w13_base_upload, p._layer_w2_base = object(), object()
-    p.functional(session=owner)
+    with warnings.catch_warnings(record=True) as prepared:
+        warnings.simplefilter("always")
+        p.functional(session=owner)
     assert not p._ordered_plan and calls.pop(0) == "prepared"
+    assert len(prepared) == (tiled and not eligible and 2 <= rows <= 16)
     if not eligible:
         assert not calls
         return
@@ -216,8 +220,13 @@ def test_schedule_uses_the_final_plan(monkeypatch, spec, rows, tiled, share, act
     ):
         monkeypatch.setattr(ordered_p8, "_prepared", lambda *args, spec=plan: (None, None, spec))
         p.staged.workspace_nbytes = nbytes
-        finalize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            finalize()
         assert p._ordered_plan is expected
+        # Only a tiled step adds rounded results without this method. A narrow step then runs one pass.
+        assert len(caught) == (tiled and not expected)
+        assert all(f"steps of {rows} rows do NOT" in str(w.message) for w in caught)
 
 
 @pytest.mark.parametrize("rows", [*range(2, 10), 16])

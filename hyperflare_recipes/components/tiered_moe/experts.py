@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, ClassVar
 
 import torch
@@ -831,6 +832,8 @@ class PreparedTieredRoutedExperts:
             self.staged.functional(session=session)
             if self._can_order_routes():
                 register_finalizer(session, self._finalize_ordered_p8, workspace=self.preparation_arena)
+            elif self._is_trellis_p8 and self.is_tiled_prefill and 2 <= self.tokens <= MAX_ORDERED_ROWS:
+                self._warn_unordered("its possible misses don't fit in one wave")
         elif self._use_direct_pool_decode or self._use_direct_pool_w4a8_decode or self._use_direct_pool_prefill:
             register_finalizer(
                 session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
@@ -908,9 +911,22 @@ class PreparedTieredRoutedExperts:
             self._ordered_plan = use_ordered_bvt(
                 self._bvt_experts(), self.tokens, self.top_k, self._hidden_size, self._part_offsets, self._layer_w2_base,
             )
-            return
-        self._ordered_plan = use_ordered_p8(
-            self.staged, self.tokens, self.top_k, self._hidden_size, self._layer_w13_base_upload, self._layer_w2_base,
+        else:
+            self._ordered_plan = use_ordered_p8(
+                self.staged, self.tokens, self.top_k, self._hidden_size,
+                self._layer_w13_base_upload, self._layer_w2_base,
+            )
+        # A narrow step without this method waits for every copy and runs one pass, which is exact too.
+        if self.is_tiled_prefill and not self._ordered_plan:
+            self._warn_unordered("its tuned expert plan doesn't keep one result per route")
+
+    def _warn_unordered(self, reason: str) -> None:
+        # Every layer gives the same text, so Python prints it once for each row count.
+        warnings.warn(
+            f"Expert offload: steps of {self.tokens} rows do NOT add expert results in a fixed order, because {reason}. "
+            "They add rounded BF16 results from separate passes, so copy timing can change the last bits of an answer. "
+            "Don't expect two runs to match exactly.",
+            RuntimeWarning, stacklevel=2,
         )
 
     @property
