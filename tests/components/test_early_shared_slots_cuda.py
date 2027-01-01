@@ -161,7 +161,8 @@ class _EarlyHarness(_Harness):
                 s[0], s[1], s[2], s[3], s[4], s[13], s[15], s[16], s[17], s[18], s[20], s[21],
                 c[0], c[1], self.expected, self.early, layer, EXPERTS, int(last))
 
-        held = (tables, router, valid, wave, wave_cmds, cold, cold_count, flag)
+        # The wave reads the IDs again after the copies land.
+        held = (ids, tables, router, valid, wave, wave_cmds, cold, cold_count, flag)
 
         def check(_held=held):
             hits, late = ({e for e in t.flatten().tolist() if e >= 0} for t in (hit_ids, out_ids))
