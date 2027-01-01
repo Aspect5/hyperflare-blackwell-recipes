@@ -4701,6 +4701,51 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
                 assert torch.equal(acc_bf16, (before.float() + 2.0).to(torch.bfloat16))
         assert seen_mask.all().item()
         assert torch.all(acc_bf16 == 7.0).item()
+
+        # A second use of a miss keeps it: one copy, straight into the resident slot of its size.
+        if C == 1:
+            r_ids = torch.tensor([[1, 5, -1]] * 4, dtype=torch.int32, device=device)
+            for misses in (2, 0):
+                with torch.cuda.stream(compute_stream):
+                    mod.tiered_moe_trellis_tiled_plan(
+                        *state,
+                        r_ids, r_wts, None,
+                        pass0_ids, pass0_wts,
+                        cold_experts, cold_count,
+                        wave_slots, wave_comp, wave_cookies, wave_rslots,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                        layer_w13_base, layer_w2_base,
+                        0, E, wave_cap,
+                        *canon_meta, wave_n_cmds, C,
+                    )
+                    mod.tiered_moe_trellis_tiled_wave_prepare(
+                        state[0], state[1], state[2],
+                        state[3], state[4], state[5], state[6],
+                        state[13], state[14], state[15], state[16], state[17],
+                        state[18], state[19], state[20], state[21],
+                        r_ids, r_wts, None,
+                        wave_ids, wave_wts,
+                        active_flag,
+                        active[0], active[1], active[2],
+                        cold_experts, cold_count,
+                        wave_slots, wave_comp, wave_cookies, wave_rslots,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                        layer_w13_base, layer_w2_base,
+                        0, E, 0, wave_cap,
+                        canon_meta[0], canon_meta[1], canon_meta[2],
+                        canon_meta[4], canon_meta[5], wave_n_cmds,
+                        None, None, C, H, 0,
+                    )
+                compute_stream.synchronize()
+                assert int(cold_count.item()) == misses
+                assert torch.equal(wave_ids if misses else pass0_ids, r_ids)
+                assert [int(state[3][e].item()) for e in (0, 4)] == [-1, -1]
+                for e in (1, 5):
+                    slot = int(state[3][e].item())
+                    nb = rate_list[expert_rates[e]]
+                    g_off = int(vram_slot_byte_off[slot].item())
+                    assert int(layer_w13_base[2 * e].item()) * 4 == g_off
+                    assert torch.equal(device_pool[g_off : g_off + nb].cpu(), canonical_expected[e])
     finally:
         worker.stop()
         control.close()

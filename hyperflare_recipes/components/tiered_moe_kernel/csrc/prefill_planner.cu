@@ -853,6 +853,101 @@ void tiered_moe_prefill_prefetch_tile(
 
 // ==================== TrellisMX P8 Resident-First Overlapped Tiled Execution ====================
 
+// Steps of at most this many rows are decode steps. They may change which experts stay resident.
+// Longer prompt steps stream their misses through the bypass ring only.
+constexpr int KEEP_MISSES_MAX_ROWS = 64;
+
+// A cold-list entry is an expert id. When a resident slot is reserved for the expert, the entry
+// also holds that slot plus one, in multiples of SMEM_CAP.
+__device__ __forceinline__ int32_t cold_entry(int expert, int32_t kept_slot) {
+    return expert + (kept_slot + 1) * SMEM_CAP;
+}
+__device__ __forceinline__ int cold_entry_expert(int32_t entry) { return entry % SMEM_CAP; }
+__device__ __forceinline__ int32_t cold_entry_kept_slot(int32_t entry) { return entry / SMEM_CAP - 1; }
+
+// Give repeatedly used misses a resident slot of their own layer and size, so that the copy they
+// need anyway lands there. A victim loses its mapping here, before any copy can overwrite it. The
+// new mapping appears in wave_prepare once the copy has landed, so a failed copy leaves the slot
+// empty. Every resident expert of this step is pinned at step_clock and can't be a victim.
+__device__ void reserve_kept_slots(
+    ControlHeader* hdr,
+    const uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    int64_t* dir_meta,
+    int32_t* vram_slot,
+    const int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    uint8_t* inflight_n_cmds,
+    int32_t* admit_score,
+    int32_t* vram_owner,
+    const uint64_t* vram_last_use,
+    uint64_t* vram_pin_step,
+    int32_t* vram_slot_comp,
+    const uint64_t* vram_slot_cookie,
+    uint8_t* vram_slot_n_cmds,
+    const int32_t* expert_rate_all,
+    int32_t* cold_experts,
+    int n_cold, int layer, int E, int num_rates, uint64_t step_clock
+) {
+    __shared__ uint64_t s_score[SMEM_CAP];
+    __shared__ uint64_t s_red_v[8];
+    __shared__ int32_t s_red_i[8];
+    const int tid = threadIdx.x;
+    const int L = static_cast<int>(dir_meta[0]);
+    const int64_t vbase = m_vram_base(dir_meta, layer);
+    const int vcap = static_cast<int>(min(m_vram_cap(dir_meta, layer), static_cast<int64_t>(SMEM_CAP)));
+    for (int i = tid; i < vcap; i += 256) {
+        const int32_t s = static_cast<int32_t>(vbase + i);
+        uint64_t score = UINT64_MAX;
+        if (vram_pin_step[s] < step_clock) {
+            const int32_t cs = vram_slot_comp[s];
+            const bool busy = cs >= 0 && !slot_group_done(
+                comp, comp_slots, cs, read_n_cmds(vram_slot_n_cmds, s), vram_slot_cookie[s], is_dev);
+            const int32_t own = vram_owner[s];
+            if (!busy && (own < 0 || ram_slot[layer * E + own] >= 0)) {
+                score = vram_evict_score(own, vram_last_use[s], own >= 0 ? admit_score[layer * E + own] : 0, L);
+            }
+        }
+        s_score[i] = score;
+    }
+    __syncthreads();
+
+    for (int m = 0; m < n_cold; ++m) {
+        const int e = cold_entry_expert(cold_experts[m]);
+        const int idx = layer * E + e;
+        if (admit_score[idx] < ADMIT_THRESHOLD || ram_slot[idx] < 0 || vram_slot[idx] >= 0) continue;
+        const RateBucketSlice bucket = load_rate_bucket_slice(
+            dir_meta, L, num_rates, layer, idx, num_rates > 1, expert_rate_all, vbase, vcap, 0, 0, SMEM_CAP);
+        if (bucket.vr_cap <= 0) continue;
+        int32_t best = -1;
+        uint64_t best_score = UINT64_MAX;
+        smem_pick_min_u64(s_score + bucket.vr_off, bucket.vr_cap, tid, s_red_v, s_red_i, best, best_score);
+        if (tid == 0 && best >= 0) {
+            const int32_t slot = static_cast<int32_t>(bucket.vr_base + best);
+            const int32_t old_e = vram_owner[slot];
+            if (old_e >= 0) {
+                const int old_idx = layer * E + old_e;
+                if (vram_slot[old_idx] == slot) vram_slot[old_idx] = -1;
+                if (inflight_slot[old_idx] == slot) {
+                    inflight_slot[old_idx] = -1;
+                    inflight_is_bypass[old_idx] = 0;
+                    if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
+                }
+                admit_score[old_idx] = ADMIT_THRESHOLD;
+            }
+            vram_owner[slot] = -1;
+            vram_slot_comp[slot] = -1;
+            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[slot] = 0;
+            admit_score[idx] = ADMIT_THRESHOLD;
+            cold_experts[m] = cold_entry(e, slot);
+            s_score[bucket.vr_off + best] = UINT64_MAX;
+        }
+        __syncthreads();
+    }
+}
+
 __device__ __forceinline__ void issue_trellis_wave_dma(
     ControlHeader* hdr,
     uint64_t* comp,
@@ -906,7 +1001,8 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
 
     for (int i = 0; i < w_cnt; ++i) {
-        const int e = cold_experts[w_start + i];
+        const int e = cold_entry_expert(cold_experts[w_start + i]);
+        const int32_t kept_slot = cold_entry_kept_slot(cold_experts[w_start + i]);
         const int idx = layer * E + e;
 
         // Rare multi-atom TP=1 case: expert is already in persistent VRAM but needs in-place unpack.
@@ -922,7 +1018,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
             continue;
         }
 
-        if (bypass_cap <= 0) {
+        if (kept_slot < 0 && bypass_cap <= 0) {
             wave_slots[base_off + i] = -1;
             wave_comp[base_off + i] = -1;
             wave_cookies[base_off + i] = 0;
@@ -931,7 +1027,9 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
             continue;
         }
 
-        const int32_t dst_slot = static_cast<int32_t>(bypass_base + slot_off + (i % bypass_cap));
+        const int32_t dst_slot = kept_slot >= 0
+            ? kept_slot
+            : static_cast<int32_t>(bypass_base + slot_off + (i % bypass_cap));
         int32_t prev_cs = vram_slot_comp[dst_slot];
         if (prev_cs >= 0) {
             if (tail > start_tail) {
@@ -1064,7 +1162,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     const int64_t* rate_bytes,
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
-    int layer, int E, int T_cap, int top_k, int wave_cap,
+    int layer, int E, int num_rates, int T_cap, int top_k, int wave_cap,
     CanonicalAtomConfig atom_cfg
 ) {
     if (blockIdx.x != 0) return;
@@ -1161,6 +1259,9 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
+    // With a host copy of every expert, a resident slot can change hands without a writeback.
+    const bool keep_misses = T_cap <= KEEP_MISSES_MAX_ROWS && !canonical_needs_unpack(atom_cfg)
+        && dir_meta[4] >= dir_meta[0] * E;
 
     for (int e = tid; e < E; e += 256) {
         if (s_active[e] == 0) continue;
@@ -1247,7 +1348,19 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         }
         dir_meta[13] += n_hits;
         *cold_count = n_cold;
-        const int w0_cnt = min(n_cold, wave_cap);
+    }
+    __syncthreads();
+
+    if (keep_misses) {
+        reserve_kept_slots(
+            hdr, comp, comp_slots, is_dev, dir_meta, vram_slot, ram_slot,
+            inflight_slot, inflight_is_bypass, inflight_n_cmds, admit_score,
+            vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie, vram_slot_n_cmds,
+            expert_rate_all, cold_experts, *cold_count, layer, E, num_rates, step_clock);
+    }
+
+    if (tid == 0) {
+        const int w0_cnt = min(*cold_count, wave_cap);
         if (w0_cnt > 0) {
             issue_trellis_wave_dma(
                 hdr, comp, is_dev, dir_meta, vram_slot, ram_slot,
@@ -1281,7 +1394,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
     int64_t* dir_meta,
-    const int32_t* vram_slot,
+    int32_t* vram_slot,
     const int32_t* ram_slot,
     int32_t* inflight_slot,
     int32_t* inflight_is_bypass,
@@ -1388,7 +1501,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     const int base_off = buf_idx * wave_cap;
 
     for (int u = tid; u < w_cnt; u += 256) {
-        const int e = cold_experts[w_start + u];
+        const int e = cold_entry_expert(cold_experts[w_start + u]);
         const int idx = layer * E + e;
         const int32_t s = wave_slots[base_off + u];
         const int32_t cs = wave_comp[base_off + u];
@@ -1419,6 +1532,10 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
             }
         }
         if (ok) {
+            if (cold_entry_kept_slot(cold_experts[w_start + u]) == s) {
+                vram_owner[s] = e;
+                vram_slot[idx] = s;
+            }
             active_expert_ids[u] = e;
             gather_src_slots[u] = s;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(s, slab_bytes, vram_slot_byte_off));
@@ -1574,7 +1691,7 @@ void tiered_moe_trellis_tiled_plan(
         vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
-        layer, E, T_cap, top_k, wave_cap, atom_cfg);
+        layer, E, static_cast<int>(rate_bytes.numel()), T_cap, top_k, wave_cap, atom_cfg);
 }
 
 void tiered_moe_trellis_tiled_wave_prepare(
