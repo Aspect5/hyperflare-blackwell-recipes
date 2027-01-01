@@ -191,9 +191,12 @@ def test_bvt_keeps_its_early_copy_after_the_bind_kernel_accepts_it(tmp_path, mon
 def test_early_bvt_binds_physical_ids_and_computes_both_atoms(tmp_path, monkeypatch, two_pass):
     calls = _Calls()
     calls.install(monkeypatch)
-    layer, (source, ids, weights), early = _prepare_layer(tmp_path, monkeypatch, 1, calls, bvt=True, rows=1)
+    # A wide joined decode can run hits ahead of misses. A one-row plan
+    # may bind both in a single pass regardless of scatter support.
+    rows = 16 if two_pass else 1
+    layer, (source, ids, weights), early = _prepare_layer(tmp_path, monkeypatch, 1, calls, bvt=True, rows=rows)
     layer._joined_atoms = True
-    ids[0] = torch.tensor([0, EXPERTS - 1, -1, EXPERTS])
+    ids[:] = torch.tensor([0, EXPERTS - 1, -1, EXPERTS])
 
     class Joined:
         supports_preinit_scatter = two_pass
@@ -212,7 +215,7 @@ def test_early_bvt_binds_physical_ids_and_computes_both_atoms(tmp_path, monkeypa
     passes = [args for name, args in calls if name == "experts"]
     assert len(passes) == (2 if two_pass else 1)
     for expanded, scales in passes:
-        assert expanded.tolist() == [[0, EXPERTS - 1, -1, -1, EXPERTS, 2 * EXPERTS - 1, -1, -1]]
+        assert expanded.tolist() == [[0, EXPERTS - 1, -1, -1, EXPERTS, 2 * EXPERTS - 1, -1, -1]] * rows
         assert torch.equal(scales, weights.repeat(1, 2))
 
 

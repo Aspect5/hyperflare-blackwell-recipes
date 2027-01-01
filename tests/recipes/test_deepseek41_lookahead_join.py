@@ -78,10 +78,10 @@ def _layer(calls, runtime, index, *, predicts=True, **overrides):
     return layer
 
 
-def _run(layers, runtime, *, projection_prefetch=(), hidden=HIDDEN):
+def _run(layers, runtime, *, projection_prefetch=(), hidden=HIDDEN, tokens=TOKENS, live_tokens=None):
     """Run the real decoder loop over ``layers`` and return its residual."""
-    state = torch.ones((TOKENS, hidden), dtype=torch.bfloat16)
-    incoming = (state, state.clone(), torch.zeros((TOKENS, 4)), torch.zeros((TOKENS, 4, 4)))
+    state = torch.ones((tokens, hidden), dtype=torch.bfloat16)
+    incoming = (state, state.clone(), torch.zeros((tokens, 4)), torch.zeros((tokens, 4, 4)))
     results = []
     stand_in = SimpleNamespace(
         weights=SimpleNamespace(config=SimpleNamespace(decoder_start=None)),
@@ -93,12 +93,13 @@ def _run(layers, runtime, *, projection_prefetch=(), hidden=HIDDEN):
         allocate_staging=lambda device: None, window_metadata=lambda metadata: None, host_rows=None, vision=None,
         glue_pass2=False, row_shard_attention=False, row_shard_roce_attn=False, row_shard_dma=False,
         row_shard_roce=False, dfly2_indices=False, _offload_runtime=runtime,
-        _embed_incoming=lambda *args, **kwargs: (incoming, torch.zeros((TOKENS, 4)), None),
+        _embed_incoming=lambda *args, **kwargs: (incoming, torch.zeros((tokens, 4)), None),
     )
     stand_in._steering_scale_views = MethodType(decoder.PreparedDecoder._steering_scale_views, stand_in)
+    live = tokens if live_tokens is None else live_tokens
     metadata = SimpleNamespace(
-        token_ids=torch.zeros(TOKENS, dtype=torch.int64), lengths=torch.tensor([TOKENS]),
-        live_counts=torch.tensor([TOKENS], dtype=torch.int32), steering_scale=None,
+        token_ids=torch.zeros(tokens, dtype=torch.int64), lengths=torch.tensor([live]),
+        live_counts=torch.tensor([live], dtype=torch.int32), steering_scale=None,
     )
     decoder.PreparedDecoder.__call__(stand_in, metadata, prepublished_raw_history=torch.zeros(1))
     return results[0]

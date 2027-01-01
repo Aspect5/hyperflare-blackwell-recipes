@@ -3,6 +3,7 @@
 
 """Projection ranges and stream dependencies in a single-rank BVT verification pass."""
 
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,9 +34,19 @@ def _weights(device="meta"):
 
 
 def test_mxfp8_prefetch_reuses_both_output_projections_and_all_their_scales():
-    attention = _weights(device="cpu")
+    from hyperflare_recipes.recipes.deepseek41.prepared_weights import _build_mxfp8_linear, _build_wo_projection
+
+    source = _weights(device="cpu")
+    matrices = (source["qkv_a"].weight, source["q_b"].weight, source["output"].wo_a, source["output"].wo_b)
+    names = ("qkv_a.weight", "q_b.weight", "output.wo_a", "output.wo_b")
+    views = {f"{name}.{key}": getattr(mat, key) for name, mat in zip(names, matrices, strict=True)
+             for key in ("values", "scale_mma")}
+    attention = {
+        "qkv_a": _build_mxfp8_linear(views, "qkv_a"),
+        "q_b": _build_mxfp8_linear(views, "q_b"),
+        "output": _build_wo_projection(views, "output"),
+    }
     early, late = prefetch._projection_ranges(attention)
-    matrices = (attention["qkv_a"].weight, attention["q_b"].weight, attention["output"].wo_a, attention["output"].wo_b)
     expected = tuple(t for mat in matrices for t in (mat.values, mat.scale_mma))
     assert [t.data_ptr() for t in early + late] == [t.data_ptr() for t in expected]
     assert all(t.is_contiguous() for t in early + late)
@@ -135,7 +146,7 @@ def _streams_and_weights(log, monkeypatch, layers, *, concurrent_query=False):
             log.launch(f"projection{index}")
             return source.tanh(), (None, None), selection, {}
 
-        layer.tokens = ROWS
+        layer.tokens = layer.experts.tokens
         layer.boundary = layer.pipelined_attn = layer.persistent_decode = None
         layer.pipelined_ffn = False
         layer.attention = SimpleNamespace(
@@ -169,7 +180,7 @@ def test_prefetch_joins_at_routed_output_and_keeps_forecast_parallel(streams, mo
     assert len(plans) == 3 and plans[0] is None
     assert all(not layer.concurrent_shared.defer_launch for layer in layers)
     try:
-        result = _run(layers, runtime, projection_prefetch=plans, hidden=WIDTH)
+        result = _run(layers, runtime, projection_prefetch=plans, hidden=WIDTH, tokens=ROWS)
         assert torch.isfinite(result).all()
         for i in range(3):
             assert f"request{i}" in streams.after(f"shared{i}")
@@ -187,6 +198,35 @@ def test_prefetch_joins_at_routed_output_and_keeps_forecast_parallel(streams, mo
                 assert plans[i][0].task.handle not in side_streams._EVENTS
                 assert plans[i][1].task.handle not in side_streams._EVENTS
         assert len([name for name, *_ in streams.nodes if name.startswith(("input-query-a", "b"))]) == 4
+    finally:
+        for pair in plans[1:]:
+            for hint in pair:
+                hint.task.close()
+
+
+def test_two_row_demand_only_decode_still_warms_both_outputs(streams, monkeypatch):
+    layers = _layers(streams, monkeypatch, 3, rows=2)
+    weights, runtime, _ = _streams_and_weights(streams, monkeypatch, layers)
+    for layer in layers:
+        layer.early_router = layer.split_mhc = False
+        layer.has_valid_tokens = True
+        layer.attention_hc = layer.ffn_hc = lambda x, residual, post, comb, **kwargs: (residual, post, comb, x)
+        rt = layer.experts.runtime
+        rt.config = replace(rt.config, predictor_mode="none")
+        rt.early_state = None
+    plans = prefetch.prepare_attention_prefetch(layers, weights, runtime, mode="decode")
+    assert len(plans) == len(layers)
+    try:
+        result = _run(layers, runtime, projection_prefetch=plans, hidden=WIDTH, tokens=2, live_tokens=1)
+        assert torch.isfinite(result).all()
+        assert not any(name.endswith((".mix", ".issue")) for name, *_ in streams.nodes)
+        for i in range(3):
+            assert f"request{i}" in streams.after(f"shared{i}")
+            assert streams.inputs(f"request{i}")[1].item() == 1
+            if i:
+                assert f"shared{i - 1}" in streams.after(f"input-query-a{i}")
+                assert f"query{i}" in streams.after(f"b{i}")
+                assert {f"input-query-a{i}", f"b{i}"} <= streams.after(f"routed{i}")
     finally:
         for pair in plans[1:]:
             for hint in pair:

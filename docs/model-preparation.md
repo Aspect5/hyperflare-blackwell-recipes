@@ -209,15 +209,18 @@ alongside universal `ignition` flags (`--max-concurrency`,
   layer's replacement rule also gives that expert a resident slot, the bytes
   are copied there on the GPU, so they cross the host link once. A guess never
   evicts a resident expert. A wrong guess keeps its temporary slot until its
-  copy lands, and the last layer waits for any that are left. An export with
-  an offloaded draft layer is refused.
+  copy lands, and the last layer waits for any that are left. Draft
+  layers cannot use the target's tiered directory in this configuration.
+  DSpark can still read cold expert values from mapped host memory with
+  [`--offload-draft-resident-experts`](models/deepseek.md).
 
   On single-GPU DeepSeek v4.1 BVT graphs with shared slots, `direct-one`
   can also estimate the running layer's routes before attention. This
   requires separate residual mixing and normalization steps, live row
-  counts and room for the full batch in one pass. Attention runs while
-  the predictor reads the mixing coefficients. The demand step waits
-  for the forecast after computing the exact routes.
+  counts and room for the full batch in one pass. Widths that use
+  demand alone skip the estimate. Attention runs while the predictor
+  reads the mixing coefficients. The demand step waits for the forecast
+  after computing the exact routes.
 
   On SM120, short BVT decode and verification graphs with shared slots
   issue demand before starting the shared expert. Its output projection

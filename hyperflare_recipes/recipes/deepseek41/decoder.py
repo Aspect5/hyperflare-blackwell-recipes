@@ -3466,6 +3466,18 @@ class _DeepSeekMoEScheduleRunner:
         return torch.add(routed, shared) if combine_output else (routed, shared)
 
 
+def _can_forecast_routes(expert_weights, tokens: int) -> bool:
+    """Skip the coefficient mix as well as the copy on demand-only graph widths."""
+    offload = getattr(expert_weights, "runtime", None)
+    if not getattr(expert_weights, "_is_bvt33", False) or getattr(offload, "early_state", None) is None:
+        return False
+    config = offload.config
+    if not 1 <= tokens <= min(16, config.max_decode_tokens) or tokens * config.top_k > config.s_active_decode:
+        return False
+    skip = getattr(offload, "skip_lookahead", None)
+    return skip is None or not skip(tokens)
+
+
 class PreparedLayer:
     hot_map = None
     steering = None
@@ -3943,15 +3955,11 @@ class PreparedLayer:
         # The shared direct-one directory can accept a forecast before this layer's attention.
         # Limit this to the ordinary TP1 path with enough staging for an entire decode step.
         expert_weights = getattr(getattr(weights, "experts", None), "experts", None)
-        offload = getattr(expert_weights, "runtime", None)
         local_forecast = (
             runtime is None
             and shard.world_size == 1
             and mode in ("decode", "verify")
-            and getattr(expert_weights, "_is_bvt33", False)
-            and getattr(offload, "early_state", None) is not None
-            and 1 <= tokens <= min(16, offload.config.max_decode_tokens)
-            and tokens * offload.config.top_k <= offload.config.s_active_decode
+            and _can_forecast_routes(expert_weights, tokens)
             and source.shape[-1] == 5120
             and getattr(metadata, "live_counts", None) is not None
             and weights.residual["hc_attn_fn"].dtype == torch.float32
@@ -11755,6 +11763,10 @@ class PreparedLayer:
                     handoff[0] = None
 
             prequant_kw["after_demand"] = start_shared
+            # Demand-only graphs also carry padding. Use the same live prefix
+            # as the exact router even when there is no forecast to join.
+            if getattr(self, "has_valid_tokens", False):
+                prequant_kw["num_valid_tokens"] = metadata.live_counts[:1]
         next_layer_mix = ()
         if early_router:
             # Demand is the first reader of the forecast's transfer record. Keep all transient

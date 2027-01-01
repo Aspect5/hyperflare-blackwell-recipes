@@ -45,7 +45,7 @@ class Streams:
 
 
 COEFFICIENTS, PREDICTION = 101, 202
-ROWS, WIDTH, TOP_K = 2, 64, 4
+ROWS, WIDTH, TOP_K = 8, 64, 4
 
 
 @pytest.fixture
@@ -86,9 +86,10 @@ def _mixer(log, layer, part):
         generator = torch.Generator().manual_seed(int(residual.abs().sum() * 64) % 2**31)
         with log.on(COEFFICIENTS):
             log.launch(f"{part}{layer}.coefficients", residual)
+        rows = residual.shape[0]
         return SimpleNamespace(
-            pre_out=torch.rand(ROWS, 4, generator=generator), post_out=torch.rand(ROWS, 4, generator=generator),
-            comb_out=torch.rand(ROWS, 4, 4, generator=generator),
+            pre_out=torch.rand(rows, 4, generator=generator), post_out=torch.rand(rows, 4, generator=generator),
+            comb_out=torch.rand(rows, 4, 4, generator=generator),
         )
 
     def finish_sinkhorn(pending, dependency):
@@ -101,26 +102,26 @@ def _mixer(log, layer, part):
     )
 
 
-def _experts(log, layer, layers, monkeypatch):
+def _experts(log, layer, layers, monkeypatch, rows=ROWS):
     from hyperflare_recipes.components.tiered_moe import experts as module, ops
 
     from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
     from tests.components.test_early_shared_slots import _prepare_layer
 
     def mix(residual, ffn, attention, pre, live, history, norm, estimate, index, eps):
-        assert live.item() == ROWS and eps == 1e-6
+        assert live.item() == rows and eps == 1e-6
         log.launch(f"{'next' if ffn is not None else 'same'}{index}.mix", residual,
                    *(() if ffn is None else (ffn,)), attention, pre, norm)
         estimate.copy_(residual.sum(1))
 
     def issue(*args, early_state, same_layer=False):
-        assert args[-1] == TOP_K and args[23].item() == ROWS
+        assert args[-1] == TOP_K and args[23].item() == rows
         target = args[27]
         log.launch(f"same{target}.issue" if same_layer else f"next{target - 1}.issue", args[22])
 
     def demand(meta, state, count, active, ids, weights, live, local_ids, local_weights, index, *args):
-        assert live.item() == ROWS
-        log.launch(f"request{index}", ids)
+        assert 0 <= live.item() <= rows
+        log.launch(f"request{index}", ids, live)
         local_ids.copy_(ids)
         local_weights.copy_(weights)
 
@@ -130,7 +131,7 @@ def _experts(log, layer, layers, monkeypatch):
     monkeypatch.setattr(module, "_op_bind_bvt33_hits", lambda *args: log.launch(f"experts{args[10]}"))
     for name in ("_op_wait_and_bind_bvt33", "_op_early_keep", "_op_early_publish"):
         monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
-    experts, _, _ = _prepare_layer(log.tmp_path, monkeypatch, layer, [], rows=ROWS, bvt=True)
+    experts, _, _ = _prepare_layer(log.tmp_path, monkeypatch, layer, [], rows=rows, bvt=True)
     runtime = experts.runtime
     runtime._state_reads = [torch.zeros(1) for _ in range(28)]
     runtime._pred_reads = [torch.zeros(1) for _ in range(4)]
@@ -143,7 +144,7 @@ def _experts(log, layer, layers, monkeypatch):
     return experts
 
 
-def _layers(log, monkeypatch, count):
+def _layers(log, monkeypatch, count, *, rows=ROWS):
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
 
     result = []
@@ -160,10 +161,10 @@ def _layers(log, monkeypatch, count):
             split_mhc=True, overlap_mhc_sublayer=True, boundary=None, engram=None, engram_side=None,
             engram_side_stage1=None, engram_side_stage2=None, has_image_mask=False, post=None,
             router_projection=lambda x: x[:, :TOP_K], router=lambda logits, **kwargs: SimpleNamespace(
-                ids=torch.arange(TOP_K).repeat(ROWS, 1), weights=torch.ones(ROWS, TOP_K), selected_logits=logits),
+                ids=torch.arange(TOP_K).repeat(rows, 1), weights=torch.ones(rows, TOP_K), selected_logits=logits),
             concurrent_shared=SimpleNamespace(
                 start=lambda x, anchors=(): x * 0.25, finish=lambda pending, routed: pending),
-            shared=SimpleNamespace(), experts=_experts(log, index, count, monkeypatch),
+            shared=SimpleNamespace(), experts=_experts(log, index, count, monkeypatch, rows),
             early_router=True, router_norm=torch.full((WIDTH,), index + 1.), router_eps=1e-6, prev_ffn_hc=None, attn_fused_mhc=None,
         )
         if index + 1 < count:
@@ -183,6 +184,23 @@ def _run(log, monkeypatch, count=3):
     return incoming
 
 
+def test_demand_only_widths_skip_forecast_preparation():
+    from hyperflare_recipes.recipes.deepseek41.decoder import _can_forecast_routes
+
+    cfg = SimpleNamespace(top_k=6, s_active_decode=96, max_decode_tokens=16)
+    runtime = SimpleNamespace(early_state=torch.zeros(2, 16), config=cfg)
+    weights = SimpleNamespace(_is_bvt33=True, runtime=runtime)
+    assert _can_forecast_routes(weights, 1) and _can_forecast_routes(weights, 16)
+    assert not _can_forecast_routes(weights, 17)
+    runtime.skip_lookahead = lambda tokens: tokens <= 4
+    assert all(not _can_forecast_routes(weights, t) for t in range(1, 5))
+    assert all(_can_forecast_routes(weights, t) for t in (5, 8, 16))
+    cfg.s_active_decode = 47
+    assert not _can_forecast_routes(weights, 8)
+    runtime.early_state = None
+    assert not _can_forecast_routes(weights, 5)
+
+
 def test_forecasts_do_not_delay_the_request(streams, monkeypatch):
     _run(streams, monkeypatch)
     for layer in range(3):
@@ -191,6 +209,7 @@ def test_forecasts_do_not_delay_the_request(streams, monkeypatch):
         assert not same & streams.after(f"attention{layer}")
         assert not {f"attention{layer}"} & streams.after(f"same{layer}.issue")
         assert same | {f"attention{layer}"} <= streams.after(f"request{layer}")
+        assert streams.inputs(f"request{layer}")[1].item() == ROWS
         assert torch.all(streams.inputs(f"same{layer}.mix")[-1] == layer + 1)
         assert f"attention{layer}.coefficients" in streams.after(f"same{layer}.mix")
         assert f"ffn{layer}.coefficients" not in streams.after(f"request{layer}")
