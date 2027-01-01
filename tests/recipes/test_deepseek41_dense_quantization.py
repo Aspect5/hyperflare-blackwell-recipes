@@ -239,8 +239,13 @@ def sm120_session():
     )
 
 
-@pytest.mark.parametrize("rows,groups,n,k", [(1, 1, 1792, 5120), (257, 8, 1024, 4096)])
-def test_prepared_e2m3_projection_traces_with_sm120_metadata(sm120_session, rows, groups, n, k):
+@pytest.mark.parametrize("rows,groups,n,k,pipelined", [
+    (1, 1, 1792, 5120, False),
+    (64, 1, 1792, 5120, True),
+    (128, 1, 1792, 5120, True),
+    (257, 8, 1024, 4096, False),
+])
+def test_prepared_e2m3_projection_traces_with_sm120_metadata(sm120_session, rows, groups, n, k, pipelined):
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -253,8 +258,18 @@ def test_prepared_e2m3_projection_traces_with_sm120_metadata(sm120_session, rows
         )
         projection = PreparedMXFP6Projection(source, weight, output, session=sm120_session, name="projection")
         projection.functional(session=sm120_session)
-        graph = make_fx(lambda x: projection(x))(source)
-        result = graph(source)
+        if pipelined:
+            # PreparedAttention.run_half passes fresh storage for each half of the prefill.
+            bases = tuple(source.new_empty(shape, dtype=dtype) for shape, dtype in projection.encoded_layout)
+            graph = make_fx(lambda x, *buffers: projection(x, encoded_bases=buffers))(source, *bases)
+            inputs = tuple(node for node in graph.graph.nodes if node.op == "placeholder")
+            quantize, = (node for node in graph.graph.nodes
+                         if node.target == torch.ops.b12x.mxfp8_dense_rows_prepared_bases.default)
+            assert quantize.args[:4] == inputs
+            result = graph(source, *bases)
+        else:
+            graph = make_fx(lambda x: projection(x))(source)
+            result = graph(source)
         assert result.shape == output.shape and result.stride() == output.stride()
         assert result.dtype == output.dtype
 

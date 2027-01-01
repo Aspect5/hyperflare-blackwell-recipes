@@ -152,13 +152,14 @@ class PreparedMXFP6Projection:
         self.output = self.encoded_bases = None
         return self
 
-    def __call__(self, source):
+    def __call__(self, source, *, encoded_bases=None):
         from b12x.quantization import mxfp8
         from hyperflare_recipes.components.linear import mxfp8_dense_bases
 
-        output, bases = self.output, self.encoded_bases
-        if output is None:
-            output = source.new_empty(self.output_shape)
+        output = self.output if self.output is not None else source.new_empty(self.output_shape)
+        # Pipelined prefill supplies separate MXFP8 buffers for each half.
+        bases = self.encoded_bases if encoded_bases is None else encoded_bases
+        if bases is None:
             bases = mxfp8_dense_bases(self.encoded_layout, source.device)
         mxfp8.quantize_dense_rows(source, *bases, plan=self.quantizer_plan)
         return run_mxfp6(bases[0], bases[2], *self.parts, output, plan=self.plan)
