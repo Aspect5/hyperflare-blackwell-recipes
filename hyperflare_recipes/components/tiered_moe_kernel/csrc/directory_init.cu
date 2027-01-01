@@ -1075,7 +1075,9 @@ __global__ void tiered_moe_init_varrate_kernel(
     dir_meta[1] = E;
     dir_meta[2] = avg_slab;
     dir_meta[3] = total_vram;
-    dir_meta[4] = total_ram_slots;
+    // A host tier that doesn't mirror the device experts is disjoint: readers test the sign.
+    const bool ram_disjoint = !full_resident && !ram_inclusive && bypass_base > 0 && bypass_cap > 0;
+    dir_meta[4] = ram_disjoint ? -total_ram_slots : total_ram_slots;
     dir_meta[5] = bypass_base;
     dir_meta[6] = bypass_cap;
     dir_meta[7] = 1;
@@ -1370,7 +1372,7 @@ __global__ void tiered_moe_init_canonicalize_ram_trellismx_kernel(
             && (dir_meta[12] == 0)
             && (*status_out == 0)
             && (ram_slot_format != nullptr)
-            && (dir_meta[4] > 0)
+            && (dir_meta[4] != 0)
             && (ld_acquire_sys_u32(&hdr->worker_state) == STATE_RUNNING);
         s_run = ok ? 1 : 0;
         s_err = 0;

@@ -5805,6 +5805,7 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         assert len(vram_only_l0) >= 8, f"expected >=8 hot VRAM-only experts, got {vram_only_l0}"
         assert len(ram_only_l0) >= 2, f"expected >=2 cold RAM-only experts, got {ram_only_l0}"
         assert disk_only == [], f"all non-VRAM experts must fit in disjoint RAM, left on disk: {disk_only}"
+        assert int(state[2][4].item()) < 0, "a negative host slot count marks a disjoint tier"
 
         # Drive 10 consecutive demand misses on cold RAM-only experts so admit_score exceeds
         # ADMIT_THRESHOLD (2). Every miss must stream HOST_TO_DEV -> bypass with ZERO DISK_TO_DEV
@@ -6825,8 +6826,13 @@ def test_varrate_disjoint_ram_preserves_vram_and_avoids_nvme_thrashing_cuda(kern
         control6.close()
 
 
-@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
-def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(kernel_mod, int8):
+@pytest.mark.parametrize(
+    "int8,rows,width",
+    # The tensor-core kernels need INT8 weights, two rows, and projection widths divisible by 32.
+    [(False, 1, 16), (True, 1, 16), (True, 2, 32)],
+    ids=["bf16", "int8", "int8-tensor-core"],
+)
+def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(kernel_mod, int8, rows, width):
     """The learned predictor must score and fetch a disk-only expert when a partial variable-rate
     host tier mirrors device memory, so that the two capacities add up to more than the layer."""
     from hyperflare_recipes.components.tiered_moe_offload import quantize_rowwise_int8_packed
@@ -6834,7 +6840,7 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
     device = torch.device("cuda:0")
     mod = kernel_mod
     compute_stream = torch.cuda.Stream(device=device)
-    L, E, H, D, R_in, E_dim, D_attn = 4, 64, 32, 32, 16, 16, 256
+    L, E, H, D, R_in, E_dim, D_attn = 4, 64, 32, 32, width, width, 256
     s_active = 4
     rate_list = [4096, 8192]
     num_rates = len(rate_list)
@@ -6909,7 +6915,8 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
         q_nvme_b[mirrored[0]] = 8.0
         logits = torch.zeros((2 * 8 * E + 4 * 8 * D + 2 * 8 * 512,), dtype=torch.float32, device=device)
         # Skipped kernels would leave these behind and send the stale winner to the transfer ring.
-        logits[8 * E + stale] = 10000.0
+        for row in range(rows):
+            logits[(8 + row) * E + stale] = 10000.0
         feat = torch.full((2, 8, D), 777.0, dtype=torch.bfloat16, device=device)
 
         cmds_before = len(worker.commands_seen)
@@ -6917,10 +6924,10 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_predict_shadow_recur_and_issue(
                 *state,
-                ones(1, H),
-                torch.tensor([[0, 1]], dtype=torch.int32, device=device),
-                torch.full((1, 2), 0.5, dtype=torch.float32, device=device),
-                torch.tensor([1], dtype=torch.int32, device=device),
+                ones(rows, H),
+                torch.tensor([[0, 1]] * rows, dtype=torch.int32, device=device),
+                torch.full((rows, 2), 0.5, dtype=torch.float32, device=device),
+                torch.tensor([rows], dtype=torch.int32, device=device),
                 feat, logits,
                 torch.zeros((8, D), dtype=torch.float32, device=device),
                 torch.zeros((L, 2, 8, D_attn), dtype=torch.float32, device=device),
@@ -6938,8 +6945,10 @@ def test_tiered_moe_cuda_varrate_shadow_recur_scores_mirrored_partial_host_tier(
         compute_stream.synchronize()
         worker.wait_idle()
 
-        assert (feat[1, 0] != 777.0).all(), "second-horizon features were not computed"
-        assert logits[8 * E : 9 * E].argmax().item() == target
+        assert int(state[2][4].item()) > 0, "a mirrored host tier is not disjoint"
+        assert (feat[1, :rows] != 777.0).all(), "second-horizon features were not computed"
+        for row in range(rows):
+            assert logits[(8 + row) * E : (9 + row) * E].argmax().item() == target
         fetched = [cmd[1] for cmd in worker.commands_seen[cmds_before:] if cmd[0] == OPCODE_DISK_TO_HOST]
         assert fetched == [target_layer * E + target]
     finally:

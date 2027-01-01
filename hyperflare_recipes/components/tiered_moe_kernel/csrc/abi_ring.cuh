@@ -317,8 +317,8 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 //   [5]=bypass_base, [6]=bypass_cap, [7]=step_clock, [8]=bypass_cursor,
 //   [9]=next_cookie, [10]=current_epoch, [11]=comp_cursors (lo32=demand, hi32=bg), [12]=full_resident_flag,
 //   [13]=vram_hits_stat, [14]=ram_hits_stat, [15]=nvme_misses_stat
-//   Note: is_varrate_disjoint_pool() relies on tiered_moe_init_varrate_kernel() setting
-//   vram_slot_byte_off[bypass_base] == vram_used_bytes and dir_meta[12] == full_resident_flag.
+//   [4] is negative when a partial variable-rate host tier is disjoint from device memory
+//   (see is_varrate_disjoint_pool). It is never negative when host memory holds every expert.
 // Per layer l (offset 16 + 4*l):
 //   [0]=vram_base, [1]=vram_cap, [2]=ram_base, [3]=ram_cap
 
@@ -390,23 +390,14 @@ __device__ __forceinline__ int64_t varrate_clean_ring(int64_t vr_cap, bool minim
     return minimal ? ((vr_cap >= 4) ? int64_t{1} : int64_t{0}) : varrate_excl_clean_ring(vr_cap);
 }
 
-// Exact zero-ABI detector for variable-rate disjoint RAM mode (`!ram_inclusive`):
-// `tiered_moe_init_varrate_kernel` sets `ram_inclusive = true` iff `host_pool_bytes >= vram_used_bytes`
-// and `max_ram_slots >= bypass_base`, in which case `vram_slot_byte_off[bypass_base] == vram_used_bytes`
-// and `dir_meta[4] >= bypass_base`.
+// True when a partial variable-rate host tier holds experts that device memory does not, instead of
+// mirroring it. tiered_moe_init_varrate_kernel decides this once and publishes it as the sign of
+// dir_meta[4], so every kernel can test it without reading the control header over PCIe.
 __device__ __forceinline__ bool is_varrate_disjoint_pool(
-    const ControlHeader* hdr,
     const int64_t* dir_meta,
     const int64_t* vram_slot_byte_off
 ) {
-    if (vram_slot_byte_off == nullptr || dir_meta[12] != 0) return false;
-    const int64_t bypass_base = dir_meta[5];
-    const int64_t bypass_cap = dir_meta[6];
-    const int64_t total_ram = dir_meta[4];
-    if (bypass_base <= 0 || bypass_cap <= 0 || total_ram <= 0) return false;
-    // The control header is host memory, so read it only when device metadata cannot decide.
-    return (total_ram < bypass_base)
-        || (hdr->host_pool_bytes < static_cast<uint64_t>(vram_slot_byte_off[bypass_base]));
+    return vram_slot_byte_off != nullptr && dir_meta[4] < 0;
 }
 
 struct VarrateDisjointFlags {
@@ -420,7 +411,6 @@ __device__ __forceinline__ bool is_exclusive_ram_layer(int64_t vcap, int64_t rca
 }
 
 __device__ __forceinline__ VarrateDisjointFlags query_varrate_disjoint_flags(
-    const ControlHeader* hdr,
     const int64_t* dir_meta,
     const int64_t* vram_slot_byte_off,
     int64_t vcap,
@@ -428,7 +418,7 @@ __device__ __forceinline__ VarrateDisjointFlags query_varrate_disjoint_flags(
     int E
 ) {
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const bool varrate_disjoint = is_varrate_disjoint_pool(hdr, dir_meta, vram_slot_byte_off);
+    const bool varrate_disjoint = is_varrate_disjoint_pool(dir_meta, vram_slot_byte_off);
     const bool varrate_full_fit = varrate_disjoint && (vcap + rcap > static_cast<int64_t>(E));
     const bool exclusive_ram = is_varrate_pool
         ? (varrate_disjoint && vcap > 0 && rcap > 0)
@@ -485,18 +475,14 @@ __device__ __forceinline__ bool layer_no_nvme_needed(
 }
 
 __device__ __forceinline__ bool layer_no_second_horizon_needed(
-    const uint8_t* control, const int64_t* dir_meta, const int64_t* vram_slot_byte_off, int layer, int E
+    const int64_t* dir_meta, const int64_t* vram_slot_byte_off, int layer, int E
 ) {
     const int64_t vcap = m_vram_cap(const_cast<int64_t*>(dir_meta), layer);
     const int64_t rcap = m_ram_cap(const_cast<int64_t*>(dir_meta), layer);
     // A calibrated second head can still prefetch host hits into device memory.
     if (rcap >= E) return vcap <= 0 || vcap >= E;
     if (rcap <= 0) return true;
-    // Every block runs this guard. Whether the tiers are disjoint, which can take a host read,
-    // only matters when their capacities would add up to more than the layer.
-    if (vram_slot_byte_off != nullptr && (vcap >= E || vcap + rcap <= E)) return vcap >= E;
-    const auto flags = query_varrate_disjoint_flags(
-        reinterpret_cast<const ControlHeader*>(control), dir_meta, vram_slot_byte_off, vcap, rcap, E);
+    const auto flags = query_varrate_disjoint_flags(dir_meta, vram_slot_byte_off, vcap, rcap, E);
     return layer_no_nvme_needed(vcap, rcap, E, vram_slot_byte_off != nullptr, flags.varrate_full_fit);
 }
 

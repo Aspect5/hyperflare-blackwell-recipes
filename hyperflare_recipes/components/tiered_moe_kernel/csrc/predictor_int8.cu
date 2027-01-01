@@ -1357,7 +1357,7 @@ __global__ void shadow_film_swiglu_gate_up_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -1475,7 +1475,7 @@ __global__ void shadow_swiglu_down_res_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -1586,7 +1586,7 @@ __global__ void score_horizons_dual_kernel(
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
     }
 
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
@@ -2321,7 +2321,7 @@ __global__ void shadow_film_swiglu_gate_up_mma_i8_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2430,7 +2430,7 @@ __global__ void shadow_swiglu_down_res_mma_i8_kernel(
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2524,7 +2524,7 @@ __global__ void score_horizons_dual_mma_i8_kernel(
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
-        if (layer_no_second_horizon_needed(control_raw, dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2725,7 +2725,7 @@ __global__ void issue_prefetch_kernel(
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
     const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
-        hdr, dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
+        dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
     const bool exclusive_ram = vr_flags.exclusive_ram;
