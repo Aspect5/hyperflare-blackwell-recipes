@@ -162,6 +162,17 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--offload-share-expert-slots`: with `--enable-offload` on a TrellisMX
     or BVT v4.1 checkpoint and one GPU, let resident expert slots move between layers. See
     [model preparation](../model-preparation.md).
+  - Use `--offload-draft-resident-experts N` with `--offload-draft-expert-counts PATH`
+    to keep the N most used of the 384 routed DSpark experts on the GPU.
+    The other experts use mapped host memory. This requires a TrellisMX or
+    BVT checkpoint on one SM120 GPU with `--enable-offload --offload-only`.
+    Supply a safetensors file with an integer `expert_counts` tensor shaped
+    `[3, 128]`, indexed by DSpark layer and checkpoint expert ID. Count
+    the draft steps that request each expert on a representative workload.
+    All layers share one ranking. A split layer needs at least three experts
+    on each side. Each mapped expert moves 16.875 MiB of values to host memory.
+    Scales stay on the GPU. Drafts that select a mapped expert read it over
+    PCIe, so a set that misses often can slow down draft generation.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
