@@ -15,6 +15,7 @@ from typing import Any
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.offload_placement import PlacementProfile
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
@@ -472,6 +473,29 @@ def _iter_layer_children(weights: Any, *, include_mtp: bool = False) -> Any:
 EARLY_STATE_WORDS = 16
 
 
+def _placement_tensors(
+    config: TieredMoeConfig, packer: TieredExpertExtentPacker,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Read the same placement on each rank after packing resolves expert sizes."""
+    if config.placement_profile is None:
+        return None
+    profile = PlacementProfile.read(config.placement_profile)
+    if profile.sha256 != config.placement_sha256:
+        raise ValueError("offload placement profile changed after parameter resolution")
+    if len(profile.layer_weights) != config.num_layers or len(profile.priority_order[0]) != config.num_experts:
+        raise ValueError("offload placement dimensions do not match the packed experts")
+    if profile.rate_sha256 is not None:
+        layout = packer.bvt33_layout or packer.trellis_layout
+        if layout is None:
+            raise ValueError("a size-specific placement requires packed TrellisMX or BVT33 experts")
+        profile.check_rates(layout.rate_bytes, [row.tolist() for row in packer.expert_rates_cpu],
+                            world_size=config.world_size)
+    return (
+        torch.tensor(profile.layer_weights, dtype=torch.float32, device="cpu"),
+        torch.tensor(profile.priority_order, dtype=torch.int32, device="cpu"),
+    )
+
+
 class TieredMoeRuntime:
     """Owns Helios AsyncTransfer pools, 3-tier GPU directory, predictors, and optional staging."""
 
@@ -492,6 +516,7 @@ class TieredMoeRuntime:
         dir_path, self.seg_paths, self.layout = packer.finalize()
         if dir_path is None:
             raise RuntimeError("TieredMoeRuntime requires a finalized directory.bin artifact")
+        placement = _placement_tensors(config, packer)
         self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
@@ -1075,6 +1100,8 @@ class TieredMoeRuntime:
                         else:
                             self.embed_pred_meta[el] = (1.0, 0.0, 0.0, 0, 0, 0.0)
 
+        if placement is not None:
+            layer_w_cpu, prio_cpu = placement
         self.layer_weights = persistent_copy(layer_w_cpu.to(device=self.device))
         self.priority_order = persistent_copy(prio_cpu.to(device=self.device))
         record_numeric_tensor(self.layer_weights)
@@ -2067,6 +2094,8 @@ class TieredMoeAttachment:
             extents_dir=extents_dir,
             predictor_mode=mode,
             predictor_weights_path=weights_path,
+            placement_profile=getattr(params, "placement_profile", None),
+            placement_sha256=getattr(params, "placement_sha256", None),
             s_active_decode=s_active_decode,
             s_active_prefill=s_active_prefill,
             max_decode_tokens=max_decode_tokens,
@@ -2124,6 +2153,8 @@ class TieredMoeAttachment:
         }
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if getattr(params, "placement_sha256", None) is not None:
+            fields["tiered_moe_placement_sha256"] = params.placement_sha256
         if getattr(params, "share_expert_slots", False):
             fields["tiered_moe_share_expert_slots"] = "1"
         return fields

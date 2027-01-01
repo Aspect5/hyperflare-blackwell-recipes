@@ -160,7 +160,7 @@ class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
     def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
         # The published priorities still place experts when startup falls back to per-layer slots.
         if self.share_expert_slots and self.predictor_mode == "auto":
-            return self.default_predictor_model is not None
+            return self.placement_profile is None and self.default_predictor_model is not None
         return super().uses_default_knapsack(world_size=world_size)
 
     def validate(self, context: ParameterContext) -> None:

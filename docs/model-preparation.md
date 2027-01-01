@@ -318,6 +318,33 @@ packed checkpoint, including both E4M3 atoms on one GPU or equal slices
 on multiple GPUs. It also checks that every priority row lists each expert
 once and that every layer has a positive share.
 
+Use `--offload-placement-profile placement.safetensors` to override startup
+placement independently of the predictor. The argument accepts a standalone
+table from `write_offload_placement`, a JSON recording from
+`hyperflare_recipes.components.offload_placement.usage_profile_json`, or a
+JSON placement fitted to the packed expert sizes. The manifest records
+the profile's SHA-256. Each rank checks the same file after packing.
+A resident deployment in a unified export records the identity and skips
+the table.
+
+For a known pool budget, fit a table from the packed rank's
+`extents_manifest.json` and `directory.bin`. Each line of the training and
+validation files is a JSON object with `sidecar_manifest_sha256`, a list
+of `prompt_sha256` hashes, the number of emitted `tokens`, and `counts`
+from `count_expert_steps` in layer order. Use disjoint prompts. For example,
+the following fit reserves 96 staging slots and two early copies.
+
+```sh
+.venv/bin/python scripts/fit_offload_placement.py --extents "$EXTENTS" \
+  --pool-bytes 85600000000 --bypass-slots 98 --train train.jsonl \
+  --heldout validation.jsonl --output placement.json
+```
+
+Pass `--offload-placement-profile placement.json` to the export. The fitter
+ranks experts by the bytes of requests that a fixed initial placement
+could serve. Its report counts static misses and excludes later evictions,
+overlap, and copy timing.
+
 A table without predictor tensors works with `--offload-predictor none`,
 `direct`, or `direct-one`. To keep a learned predictor, pass its checkpoint as
 `predictor=...`. The output keeps the predictor tensors and replaces the placement. Exports
