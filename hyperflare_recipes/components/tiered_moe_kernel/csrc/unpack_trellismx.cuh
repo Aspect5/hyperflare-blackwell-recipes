@@ -10,6 +10,8 @@
 // of K_tiles = hidden_size / 16 rows, and D concatenates d_0 .. d_{C-1}.
 #pragma once
 
+#include "sm120_l2.cuh"
+
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -26,6 +28,7 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
 ) {
     if (atoms_per_expert <= 1 || hidden_size <= 0 || nbytes <= 0) return;
 
+    const sm120_l2::EvictFirst slab;
     const int64_t C = static_cast<int64_t>(atoms_per_expert);
     const int64_t half_local_bytes = nbytes / 3;
     const int64_t atom_bytes = nbytes / C;
@@ -63,8 +66,8 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
                 const uint32_t k = chunk / c_32;
                 const uint32_t j = chunk - k * c_32;
                 const uint32_t src_base = j * atom_u4_32 + k * row_u4_32 + in_row;
-                dst_u4[idx] = __ldg(src_u4 + src_base);
-                dst_u4[half_local_u4_32 + idx] = __ldg(src_u4 + src_base + half_atom_u4_32);
+                dst_u4[idx] = slab.load(src_u4 + src_base);
+                dst_u4[half_local_u4_32 + idx] = slab.load(src_u4 + src_base + half_atom_u4_32);
             }
             // Concatenate Down atoms d_0 .. d_{C-1}.
             const uint32_t d_dst_base = 2u * half_local_u4_32;
@@ -72,7 +75,7 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
             for (uint32_t idx = static_cast<uint32_t>(start); idx < half_local_u4_32; idx += stride_32) {
                 const uint32_t j = idx / half_atom_u4_32;
                 const uint32_t off = idx - j * half_atom_u4_32;
-                dst_u4[d_dst_base + idx] = __ldg(src_u4 + j * atom_u4_32 + d_src_off + off);
+                dst_u4[d_dst_base + idx] = slab.load(src_u4 + j * atom_u4_32 + d_src_off + off);
             }
         } else {
             // Interleave Gate and Up across C atoms for each K-tile row.
@@ -82,8 +85,8 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
                 const int64_t k = chunk / C;
                 const int64_t j = chunk - k * C;
                 const int64_t src_base = j * atom_u4 + k * row_u4 + in_row;
-                dst_u4[idx] = __ldg(src_u4 + src_base);
-                dst_u4[half_local_u4 + idx] = __ldg(src_u4 + src_base + half_atom_u4);
+                dst_u4[idx] = slab.load(src_u4 + src_base);
+                dst_u4[half_local_u4 + idx] = slab.load(src_u4 + src_base + half_atom_u4);
             }
 
             // Concatenate Down atoms d_0 .. d_{C-1}.
@@ -91,7 +94,7 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
             for (int64_t idx = start; idx < half_local_u4; idx += stride) {
                 const int64_t j = idx / half_atom_u4;
                 const int64_t off = idx - j * half_atom_u4;
-                dst_u4[d_dst_base + idx] = __ldg(src_u4 + j * atom_u4 + 2 * half_atom_u4 + off);
+                dst_u4[d_dst_base + idx] = slab.load(src_u4 + j * atom_u4 + 2 * half_atom_u4 + off);
             }
         }
     } else {
@@ -108,15 +111,15 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
             const int64_t k = chunk / C;
             const int64_t j = chunk - k * C;
             const int64_t src_base = j * atom_u32 + k * row_u32 + in_row;
-            dst_u32[idx] = __ldg(src_u32 + src_base);
-            dst_u32[half_local_u32 + idx] = __ldg(src_u32 + src_base + half_atom_u32);
+            dst_u32[idx] = slab.load(src_u32 + src_base);
+            dst_u32[half_local_u32 + idx] = slab.load(src_u32 + src_base + half_atom_u32);
         }
 
         const int64_t d_dst_base = 2 * half_local_u32;
         for (int64_t idx = start; idx < half_local_u32; idx += stride) {
             const int64_t j = idx / half_atom_u32;
             const int64_t off = idx - j * half_atom_u32;
-            dst_u32[d_dst_base + idx] = __ldg(src_u32 + j * atom_u32 + 2 * half_atom_u32 + off);
+            dst_u32[d_dst_base + idx] = slab.load(src_u32 + j * atom_u32 + 2 * half_atom_u32 + off);
         }
     }
 }
@@ -134,11 +137,12 @@ __device__ __forceinline__ void copy_trellismx_slot_range(
         && ((reinterpret_cast<uintptr_t>(dst_ptr) & 15u) == 0u)
         && ((reinterpret_cast<uintptr_t>(src_ptr) & 15u) == 0u);
     if (aligned16) {
+        const sm120_l2::EvictFirst writeback;
         const int64_t v4 = nbytes >> 4;
         uint4* d4 = reinterpret_cast<uint4*>(dst_ptr);
         const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
         for (int64_t i = start; i < v4; i += stride) {
-            d4[i] = __ldg(s4 + i);
+            writeback.store(d4 + i, __ldg(s4 + i));
         }
     } else if (((reinterpret_cast<uintptr_t>(dst_ptr) & 3u) == 0u)
                && ((reinterpret_cast<uintptr_t>(src_ptr) & 3u) == 0u)) {

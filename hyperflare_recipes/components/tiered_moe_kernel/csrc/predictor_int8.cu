@@ -4,6 +4,7 @@
 #include "abi_ring.cuh"
 #include "early_copy.cuh"
 #include "kernels_decl.cuh"
+#include "sm120_l2.cuh"
 
 namespace tiered_moe {
 
@@ -52,14 +53,15 @@ __device__ __forceinline__ void mma_m16n8k32_i8_range(
     const uint32_t* a_r1 = (r1 < M) ? reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(r1) * w_stride) : nullptr;
     const uint32_t* b_r = (gid < n_tok) ? reinterpret_cast<const uint32_t*>(B + static_cast<size_t>(gid) * b_stride) : nullptr;
 
+    const sm120_l2::EvictLast weights;
     d0 = 0; d1 = 0; d2 = 0; d3 = 0;
     #pragma unroll 4
     for (int c = c_start; c < c_end; ++c) {
         const int k = c << 3;
-        uint32_t a0 = (a_r0 != nullptr) ? __ldg(a_r0 + k + tid_g) : 0u;
-        uint32_t a2 = (a_r0 != nullptr) ? __ldg(a_r0 + k + tid_g + 4) : 0u;
-        uint32_t a1 = (a_r1 != nullptr) ? __ldg(a_r1 + k + tid_g) : 0u;
-        uint32_t a3 = (a_r1 != nullptr) ? __ldg(a_r1 + k + tid_g + 4) : 0u;
+        uint32_t a0 = (a_r0 != nullptr) ? weights.load(a_r0 + k + tid_g) : 0u;
+        uint32_t a2 = (a_r0 != nullptr) ? weights.load(a_r0 + k + tid_g + 4) : 0u;
+        uint32_t a1 = (a_r1 != nullptr) ? weights.load(a_r1 + k + tid_g) : 0u;
+        uint32_t a3 = (a_r1 != nullptr) ? weights.load(a_r1 + k + tid_g + 4) : 0u;
         uint32_t b0 = (b_r != nullptr) ? b_r[k + tid_g] : 0u;
         uint32_t b1 = (b_r != nullptr) ? b_r[k + tid_g + 4] : 0u;
         asm volatile(
@@ -83,8 +85,9 @@ __device__ __forceinline__ void dot_i8_i8_dp4a_multi(
     const int n16 = K >> 4;
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) out[t] = 0;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n16; i += 32) {
-        int4 vb = b4[i];
+        int4 vb = weights.load(b4 + i);
         #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
             if (t < tc) {
@@ -152,9 +155,10 @@ __device__ __forceinline__ float dot_bf16_uint4(
     const uint4* b4 = reinterpret_cast<const uint4*>(b);
     const int n4 = H >> 3;
     float acc = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n4; i += stride) {
         uint4 va = a4[i];
-        uint4 vb = b4[i];
+        uint4 vb = weights.load(b4 + i);
         const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
         const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
         #pragma unroll
@@ -175,8 +179,9 @@ __device__ __forceinline__ float dot_f32_bf16_uint4(
     const uint4* b4 = reinterpret_cast<const uint4*>(b);
     const int n4 = H >> 3;
     float acc = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n4; i += stride) {
-        uint4 vb = b4[i];
+        uint4 vb = weights.load(b4 + i);
         const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
         const int base = i << 3;
         #pragma unroll
@@ -200,8 +205,9 @@ __device__ __forceinline__ void dot_f32_bf16_uint4_multi(
     const float4* a4 = reinterpret_cast<const float4*>(a_mat);
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) out[t] = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n4; i += 32) {
-        uint4 vb = b4[i];
+        uint4 vb = weights.load(b4 + i);
         const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
         float2 f0 = __bfloat1622float2(pb[0]);
         float2 f1 = __bfloat1622float2(pb[1]);
@@ -230,8 +236,9 @@ __device__ __forceinline__ void dot_bf16_uint4_multi(
     const int n4 = H >> 3;
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) out[t] = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n4; i += 32) {
-        uint4 vb = b4[i];
+        uint4 vb = weights.load(b4 + i);
         const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
         float2 fb0 = __bfloat1622float2(pb[0]);
         float2 fb1 = __bfloat1622float2(pb[1]);
@@ -277,8 +284,9 @@ __device__ __forceinline__ float dot_f32_i8_uint4_raw(
     const float4* a4 = reinterpret_cast<const float4*>(a);
     const int n8 = K >> 3;
     float acc = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n8; i += stride) {
-        uint2 vb = b2[i];
+        uint2 vb = weights.load(b2 + i);
         float4 q0 = unpack_i8x4(vb.x);
         float4 q1 = unpack_i8x4(vb.y);
         const int i2 = i << 1;
@@ -302,8 +310,9 @@ __device__ __forceinline__ void dot_f32_i8_uint4_raw_multi(
     const float4* a4 = reinterpret_cast<const float4*>(a_mat);
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) out[t] = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n8; i += 32) {
-        uint2 vb = b2[i];
+        uint2 vb = weights.load(b2 + i);
         float4 q0 = unpack_i8x4(vb.x);
         float4 q1 = unpack_i8x4(vb.y);
         const int i2 = i << 1;
@@ -330,8 +339,9 @@ __device__ __forceinline__ void dot_bf16_i8_uint4_raw_multi(
     const int n8 = K >> 3;
     #pragma unroll
     for (int t = 0; t < MAX_T; ++t) out[t] = 0.0f;
+    const sm120_l2::EvictLast weights;
     for (int i = lane; i < n8; i += 32) {
-        uint2 vb = b2[i];
+        uint2 vb = weights.load(b2 + i);
         float4 q0 = unpack_i8x4(vb.x);
         float4 q1 = unpack_i8x4(vb.y);
         #pragma unroll
@@ -363,18 +373,21 @@ template <>
 __device__ __forceinline__ float w_row_scale<__nv_bfloat16>(const __nv_bfloat16*, int) { return 1.0f; }
 template <>
 __device__ __forceinline__ float w_row_scale<int8_t>(const int8_t* row, int K) {
-    return *reinterpret_cast<const float*>(row + K);
+    return sm120_l2::EvictLast{}.load(reinterpret_cast<const float*>(row + K));
 }
 
 template <typename WType>
-__device__ __forceinline__ float w_elem_f32(const WType* row, int col, int K);
+__device__ __forceinline__ float w_elem_f32(
+    const sm120_l2::EvictLast& weights, const WType* row, int col, int K);
 template <>
-__device__ __forceinline__ float w_elem_f32<__nv_bfloat16>(const __nv_bfloat16* row, int col, int) {
+__device__ __forceinline__ float w_elem_f32<__nv_bfloat16>(
+    const sm120_l2::EvictLast&, const __nv_bfloat16* row, int col, int) {
     return __bfloat162float(row[col]);
 }
 template <>
-__device__ __forceinline__ float w_elem_f32<int8_t>(const int8_t* row, int col, int K) {
-    return static_cast<float>(row[col]) * (*reinterpret_cast<const float*>(row + K));
+__device__ __forceinline__ float w_elem_f32<int8_t>(
+    const sm120_l2::EvictLast& weights, const int8_t* row, int col, int K) {
+    return static_cast<float>(weights.load(row + col)) * weights.load(reinterpret_cast<const float*>(row + K));
 }
 
 template <typename WType>
@@ -712,12 +725,13 @@ __global__ void shadow_encode_lo_kernel(
     if (c < E_dim && lane < n_tok) {
         const size_t e_stride = w_row_stride<WType>(E_dim);
         const int t = lane;
+        const sm120_l2::EvictLast weights;
         float val = 0.0f;
         for (int k = 0; k < top_k; ++k) {
             int e = route_ids[t * top_k + k];
             float wk = route_weights[t * top_k + k];
             if (e >= 0 && e < E && wk != 0.0f) {
-                val += wk * w_elem_f32<WType>(e_emb + static_cast<size_t>(e) * e_stride, c, E_dim);
+                val += wk * w_elem_f32<WType>(weights, e_emb + static_cast<size_t>(e) * e_stride, c, E_dim);
             }
         }
         e_out[t * E_dim + c] = val;
@@ -1772,12 +1786,13 @@ __global__ void shadow_encode_lo_mma_i8_kernel(
         const int c = row_base + (tid & 15);
         if (c < E_dim) {
             const size_t e_stride = static_cast<size_t>(E_dim + 16);
+            const sm120_l2::EvictLast weights;
             float val = 0.0f;
             for (int k = 0; k < top_k; ++k) {
                 int e = route_ids[t * top_k + k];
                 float wk = route_weights[t * top_k + k];
                 if (e >= 0 && e < E && wk != 0.0f) {
-                    val += wk * w_elem_f32<int8_t>(e_emb + static_cast<size_t>(e) * e_stride, c, E_dim);
+                    val += wk * w_elem_f32<int8_t>(weights, e_emb + static_cast<size_t>(e) * e_stride, c, E_dim);
                 }
             }
             e_out[t * E_dim + c] = val;

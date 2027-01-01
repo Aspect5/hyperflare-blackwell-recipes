@@ -5,6 +5,8 @@
 // and _qweight_to_w4a8_n64_kernel (n64_repack == 1) directly from canonical multi-atom slabs.
 #pragma once
 
+#include "sm120_l2.cuh"
+
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <cstdint>
@@ -97,6 +99,7 @@ inline void validate_canonical_unpack_geometry(
 }
 
 __device__ __forceinline__ uint32_t load_canonical_w13_word(
+    const sm120_l2::EvictFirst& slab,
     const uint8_t* __restrict__ raw_slot_ptr,
     int32_t row,
     int32_t col,
@@ -112,10 +115,11 @@ __device__ __forceinline__ uint32_t load_canonical_w13_word(
     const int32_t local_row = half_row - atom_j * I_atom;
     const size_t base = static_cast<size_t>(atom_j) * atom_bytes + (is_gate ? b_half_atom : size_t{0});
     const uint32_t* words = reinterpret_cast<const uint32_t*>(raw_slot_ptr + base);
-    return __ldg(words + static_cast<size_t>(local_row) * static_cast<size_t>(w1_q_cols) + static_cast<size_t>(col));
+    return slab.load(words + static_cast<size_t>(local_row) * w1_q_cols + col);
 }
 
 __device__ __forceinline__ uint32_t load_canonical_w2_word(
+    const sm120_l2::EvictFirst& slab,
     const uint8_t* __restrict__ raw_slot_ptr,
     int32_t row,
     int32_t col,
@@ -127,7 +131,7 @@ __device__ __forceinline__ uint32_t load_canonical_w2_word(
     const int32_t local_col = col - atom_j * w2_q_cols_atom;
     const size_t base = static_cast<size_t>(atom_j) * atom_bytes + off_w2_in_atom;
     const uint32_t* words = reinterpret_cast<const uint32_t*>(raw_slot_ptr + base);
-    return __ldg(words + static_cast<size_t>(row) * static_cast<size_t>(w2_q_cols_atom) + static_cast<size_t>(local_col));
+    return slab.load(words + static_cast<size_t>(row) * w2_q_cols_atom + local_col);
 }
 
 __device__ __forceinline__ void decode_w4a8_rp_coords(
@@ -249,6 +253,7 @@ __device__ __forceinline__ void unpack_canonical_w4a8_slot_range(
     int64_t b_w2,
     int32_t canonical_presplit = 0
 ) {
+    const sm120_l2::EvictFirst slab;
     uint32_t* dst_w1 = reinterpret_cast<uint32_t*>(dst_w1_raw);
     uint32_t* dst_w2 = reinterpret_cast<uint32_t*>(dst_w2_raw);
     const int32_t I_local = atoms_per_expert * i_atom;
@@ -273,13 +278,13 @@ __device__ __forceinline__ void unpack_canonical_w4a8_slot_range(
                 const int32_t cgrp = col & 3;
                 const int32_t lo_cgrp = cgrp >> 1;
                 const uint32_t w_lo = load_canonical_w13_word(
-                    raw_slot_ptr, row, k32_base + lo_cgrp, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
+                    slab, raw_slot_ptr, row, k32_base + lo_cgrp, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
                 const uint32_t w_hi = load_canonical_w13_word(
-                    raw_slot_ptr, row, k32_base + lo_cgrp + 2, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
+                    slab, raw_slot_ptr, row, k32_base + lo_cgrp + 2, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
                 dst_w1[w] = pack_w4a8_canonical_presplit_word(w_lo, w_hi, cgrp);
             } else {
                 dst_w1[w] = load_canonical_w13_word(
-                    raw_slot_ptr, row, col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
+                    slab, raw_slot_ptr, row, col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom);
             }
         }
         for (int64_t w = start; w < w2_words; w += stride) {
@@ -291,13 +296,13 @@ __device__ __forceinline__ void unpack_canonical_w4a8_slot_range(
                 const int32_t cgrp = col & 3;
                 const int32_t lo_cgrp = cgrp >> 1;
                 const uint32_t w_lo = load_canonical_w2_word(
-                    raw_slot_ptr, row, k32_base + lo_cgrp, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
+                    slab, raw_slot_ptr, row, k32_base + lo_cgrp, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
                 const uint32_t w_hi = load_canonical_w2_word(
-                    raw_slot_ptr, row, k32_base + lo_cgrp + 2, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
+                    slab, raw_slot_ptr, row, k32_base + lo_cgrp + 2, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
                 dst_w2[w] = pack_w4a8_canonical_presplit_word(w_lo, w_hi, cgrp);
             } else {
                 dst_w2[w] = load_canonical_w2_word(
-                    raw_slot_ptr, row, col, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
+                    slab, raw_slot_ptr, row, col, w2_q_cols_atom, atom_bytes, off_w2_in_atom);
             }
         }
     } else {
@@ -327,18 +332,18 @@ __device__ __forceinline__ void unpack_canonical_w4a8_slot_range(
                 const int32_t hi_col = lo_col + 2;
                 const uint32_t w_lo = (row_in_bounds && lo_col < w1_q_cols)
                     ? load_canonical_w13_word(
-                          raw_slot_ptr, src_row, lo_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
+                          slab, raw_slot_ptr, src_row, lo_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
                     : 0u;
                 const uint32_t w_hi = (row_in_bounds && hi_col < w1_q_cols)
                     ? load_canonical_w13_word(
-                          raw_slot_ptr, src_row, hi_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
+                          slab, raw_slot_ptr, src_row, hi_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
                     : 0u;
                 dst_w1[w] = pack_w4a8_canonical_presplit_word(w_lo, w_hi, cgrp);
             } else {
                 const bool in_bounds = row_in_bounds && (src_col < w1_q_cols);
                 dst_w1[w] = in_bounds
                     ? load_canonical_w13_word(
-                          raw_slot_ptr, src_row, src_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
+                          slab, raw_slot_ptr, src_row, src_col, I_local, i_atom, w1_q_cols, atom_bytes, b_half_atom)
                     : 0u;
             }
         }
@@ -356,18 +361,18 @@ __device__ __forceinline__ void unpack_canonical_w4a8_slot_range(
                 const int32_t hi_col = lo_col + 2;
                 const uint32_t w_lo = (row_in_bounds && lo_col < w2_q_cols)
                     ? load_canonical_w2_word(
-                          raw_slot_ptr, dst_row, lo_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
+                          slab, raw_slot_ptr, dst_row, lo_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
                     : 0u;
                 const uint32_t w_hi = (row_in_bounds && hi_col < w2_q_cols)
                     ? load_canonical_w2_word(
-                          raw_slot_ptr, dst_row, hi_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
+                          slab, raw_slot_ptr, dst_row, hi_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
                     : 0u;
                 dst_w2[w] = pack_w4a8_canonical_presplit_word(w_lo, w_hi, cgrp);
             } else {
                 const bool in_bounds = row_in_bounds && (src_col < w2_q_cols);
                 dst_w2[w] = in_bounds
                     ? load_canonical_w2_word(
-                          raw_slot_ptr, dst_row, src_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
+                          slab, raw_slot_ptr, dst_row, src_col, w2_q_cols_atom, atom_bytes, off_w2_in_atom)
                     : 0u;
             }
         }

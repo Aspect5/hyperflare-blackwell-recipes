@@ -5,6 +5,7 @@
 #include "expert_pool.cuh"
 #include "early_copy.cuh"
 #include "kernels_decl.cuh"
+#include "sm120_l2.cuh"
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
 
@@ -1225,13 +1226,31 @@ __global__ void tiered_moe_wait_kernel(
     }
 }
 
-// 188-SM coalesced 16-byte (uint4) copy from DEVICE_POOL slots into shared contiguous b12x staging buffers.
-// Zero int64 divisions and zero inner-loop branches for full GDDR7 saturation (~1.6 TB/s).
+// A nonnegative completion ticket identifies a transfer even after the wait
+// retires it. Select once per plane and keep resident hits and staging stores
+// at normal priority. The next expert GEMM consumes the staging buffers.
+struct GatherTile {
+    int u;
+    int64_t start, stride;
+    bool cold;
+    sm120_l2::EvictFirst slab;
+
+    __device__ __forceinline__ void copy(uint4* staging, const uint4* src, int64_t count) const {
+        uint4* dst = staging + static_cast<int64_t>(u) * count;
+        if (sm120_l2::enabled && cold) {
+            for (int64_t i = start; i < count; i += stride) dst[i] = slab.load(src + i);
+        } else {
+            for (int64_t i = start; i < count; i += stride) dst[i] = __ldg(src + i);
+        }
+    }
+};
+
 __global__ void tiered_moe_gather_kernel(
     const uint8_t* __restrict__ device_pool,
     const int32_t* __restrict__ active_count_ptr,
     const int32_t* __restrict__ active_expert_ids,
     const int32_t* __restrict__ gather_src_slots,
+    const int32_t* __restrict__ wait_comp_slots,
     uint8_t* __restrict__ stg_w1,
     uint8_t* __restrict__ stg_w2,
     uint8_t* __restrict__ stg_w1s,
@@ -1305,20 +1324,11 @@ __global__ void tiered_moe_gather_kernel(
         const uint4* src = reinterpret_cast<const uint4*>(
             device_pool + static_cast<int64_t>(src_slot) * slab_bytes);
 
-        uint4* d1 = dst_w1 + static_cast<int64_t>(u) * v_w1;
-        for (int64_t i = start; i < v_w1; i += stride) d1[i] = __ldg(src + i);
-
-        const uint4* s2 = src + off_w2;
-        uint4* d2 = dst_w2 + static_cast<int64_t>(u) * v_w2;
-        for (int64_t i = start; i < v_w2; i += stride) d2[i] = __ldg(s2 + i);
-
-        const uint4* s1s = src + off_w1s;
-        uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
-        for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = __ldg(s1s + i);
-
-        const uint4* s2s = src + off_w2s;
-        uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
-        for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = __ldg(s2s + i);
+        const GatherTile tile{u, start, stride, sm120_l2::enabled && wait_comp_slots[u] >= 0};
+        tile.copy(dst_w1, src, v_w1);
+        tile.copy(dst_w2, src + off_w2, v_w2);
+        tile.copy(dst_w1s, src + off_w1s, v_w1s);
+        tile.copy(dst_w2s, src + off_w2s, v_w2s);
     }
 }
 
@@ -1332,6 +1342,7 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     const int32_t* __restrict__ active_count_ptr,
     const int32_t* __restrict__ active_expert_ids,
     const int32_t* __restrict__ gather_src_slots,
+    const int32_t* __restrict__ wait_comp_slots,
     uint8_t* __restrict__ stg_w1,
     uint8_t* __restrict__ stg_w2,
     uint8_t* __restrict__ stg_w1s,
@@ -1379,7 +1390,6 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     const int64_t v_w2s = b_w2s >> 4;
     const int64_t off_w2 = v_w1;
     const int64_t off_w1s = v_w1 + v_w2;
-    const int64_t off_w2s = off_w1s + v_w1s;
     const int64_t raw_sfb_off_u4 =
         (static_cast<int64_t>(atom_cfg.atoms_per_expert) * static_cast<int64_t>(atom_cfg.atom_bytes)) >> 4;
 
@@ -1413,21 +1423,10 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
         const uint4* src = reinterpret_cast<const uint4*>(slot_ptr);
         const bool needs_unpack = (!full_res) && (vram_slot_needs_unpack[src_slot] != 0);
 
+        const GatherTile tile{u, start, stride, sm120_l2::enabled && (needs_unpack || wait_comp_slots[u] >= 0)};
         if (!needs_unpack) {
-            uint4* d1 = dst_w1 + static_cast<int64_t>(u) * v_w1;
-            for (int64_t i = start; i < v_w1; i += stride) d1[i] = __ldg(src + i);
-
-            const uint4* s2 = src + off_w2;
-            uint4* d2 = dst_w2 + static_cast<int64_t>(u) * v_w2;
-            for (int64_t i = start; i < v_w2; i += stride) d2[i] = __ldg(s2 + i);
-
-            const uint4* s1s = src + off_w1s;
-            uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
-            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = __ldg(s1s + i);
-
-            const uint4* s2s = src + off_w2s;
-            uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
-            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = __ldg(s2s + i);
+            tile.copy(dst_w1, src, v_w1);
+            tile.copy(dst_w2, src + off_w2, v_w2);
         } else {
             unpack_canonical_w4a8_slot_range(
                 slot_ptr,
@@ -1436,15 +1435,10 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
                 start, stride,
                 atom_cfg.atoms_per_expert, atom_cfg.atom_bytes,
                 hidden_size, i_atom, n64_repack, b_w1, b_w2, canonical_presplit);
-
-            const uint4* s1s = src + raw_sfb_off_u4;
-            uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
-            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = __ldg(s1s + i);
-
-            const uint4* s2s = src + raw_sfb_off_u4 + v_w1s;
-            uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
-            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = __ldg(s2s + i);
         }
+        const uint4* scales = src + (needs_unpack ? raw_sfb_off_u4 : off_w1s);
+        tile.copy(dst_w1s, scales, v_w1s);
+        tile.copy(dst_w2s, scales + v_w1s, v_w2s);
     }
 }
 
@@ -1468,6 +1462,7 @@ __global__ void tiered_moe_writeback_unpacked_kernel(
 
     const int64_t v_w1 = b_w1 >> 4;
     const int64_t v_w2 = b_w2 >> 4;
+    const sm120_l2::EvictFirst writeback;
     const uint4* src_w1 = reinterpret_cast<const uint4*>(stg_w1);
     const uint4* src_w2 = reinterpret_cast<const uint4*>(stg_w2);
 
@@ -1485,11 +1480,15 @@ __global__ void tiered_moe_writeback_unpacked_kernel(
         uint4* dst = reinterpret_cast<uint4*>(device_pool + static_cast<int64_t>(src_slot) * slab_bytes);
 
         const uint4* s1 = src_w1 + static_cast<int64_t>(u) * v_w1;
-        for (int64_t i = start; i < v_w1; i += stride) dst[i] = __ldg(s1 + i);
+        for (int64_t i = start; i < v_w1; i += stride) {
+            writeback.store(dst + i, __ldg(s1 + i));
+        }
 
         uint4* dst2 = dst + v_w1;
         const uint4* s2 = src_w2 + static_cast<int64_t>(u) * v_w2;
-        for (int64_t i = start; i < v_w2; i += stride) dst2[i] = __ldg(s2 + i);
+        for (int64_t i = start; i < v_w2; i += stride) {
+            writeback.store(dst2 + i, __ldg(s2 + i));
+        }
     }
 }
 
@@ -1876,7 +1875,7 @@ void tiered_moe_wait_and_gather(
         tiered_moe_gather_kernel<<<752, 256, 0, stream>>>(
             device_pool.data_ptr<uint8_t>(),
             active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
-            gather_src_slots.data_ptr<int32_t>(),
+            gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
             reinterpret_cast<uint8_t*>(stg_w1.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2.data_ptr()),
             reinterpret_cast<uint8_t*>(stg_w1s.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2s.data_ptr()),
             stg_a1g.data_ptr<float>(), stg_w1a.data_ptr<float>(),
@@ -1891,7 +1890,7 @@ void tiered_moe_wait_and_gather(
             device_pool.data_ptr<uint8_t>(),
             v_unpk_ptr,
             active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
-            gather_src_slots.data_ptr<int32_t>(),
+            gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
             reinterpret_cast<uint8_t*>(stg_w1.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2.data_ptr()),
             reinterpret_cast<uint8_t*>(stg_w1s.data_ptr()), reinterpret_cast<uint8_t*>(stg_w2s.data_ptr()),
             stg_a1g.data_ptr<float>(), stg_w1a.data_ptr<float>(),
