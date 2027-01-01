@@ -30,6 +30,9 @@ class _Decode(torch.nn.Module):
         self.args = rows, predictor, atoms
         self.ordered = direct and 2 <= rows <= 8
 
+    def _experts(self, p):
+        """Let another weight format change the prepared experts."""
+
     def forward(self, source, ids, weights, valid, *, packed=None):
         rows, predictor, atoms = self.args
         p = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
@@ -64,6 +67,7 @@ class _Decode(torch.nn.Module):
         p._ordered_plan = self.ordered
         if self.ordered:
             p.staged = _State(workspace_nbytes=8192, plan=_State(handle=41))
+        self._experts(p)
         out, pending = p(
             source, ids, weights, num_valid_tokens=valid, defer_join=True, prequant_a_values=packed,
         )
