@@ -1057,6 +1057,17 @@ def test_the_report_requires_a_live_runtime_on_every_trellismx_layer(monkeypatch
         p8_attachments(weights)
 
 
+def _observe_p8_persistence(monkeypatch, copy, record):
+    """Observe both the loader's local imports and the packer's module-level bindings."""
+    from ignition.preparation import persistent, tensor_metadata
+    from hyperflare_recipes.components.tiered_moe import packer
+
+    monkeypatch.setattr(persistent, "persistent_copy", copy)
+    monkeypatch.setattr(tensor_metadata, "record_numeric_tensor", record)
+    monkeypatch.setattr(packer, "persistent_copy", copy)
+    monkeypatch.setattr(packer, "record_numeric_tensor", record)
+
+
 @pytest.mark.parametrize("compact_scales", [False, True])
 def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
     tmp_path, monkeypatch, compact_scales
@@ -1070,7 +1081,6 @@ def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
     from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
     from b12x.moe.fused_moe.trellismx_p8_runtime import GLM53_SERVING_OPTIONS
     from ignition.preparation import persistent as persistent_mod
-    from ignition.preparation import tensor_metadata as metadata_mod
 
     from hyperflare_recipes.recipes.glm53 import trellismx as glm53_tmx
 
@@ -1159,11 +1169,8 @@ def test_attach_p8_runtime_persists_all_retained_tensors_under_strict_transient(
             return copied
 
         monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: object())
-        monkeypatch.setattr(persistent_mod, "persistent_copy", fake_persistent_copy)
-        monkeypatch.setattr(
-            metadata_mod,
-            "record_numeric_tensor",
-            lambda t: recorded_ptrs.add(t.untyped_storage().data_ptr()),
+        _observe_p8_persistence(
+            monkeypatch, fake_persistent_copy, lambda t: recorded_ptrs.add(t.untyped_storage().data_ptr()),
         )
         monkeypatch.setattr(glm53_tmx, "p8_runtime", lambda *args, **kwargs: runtime)
         monkeypatch.setattr(glm53_tmx, "_p8_serving_options", lambda *, per_expert: runtime.options)
@@ -1487,7 +1494,6 @@ def test_attach_p8_runtime_persists_per_expert_csf_end_to_end_cpu(monkeypatch, c
     from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment, verify_trellismx_p8_attachment
     from b12x.moe.fused_moe.trellismx_p8_runtime import GLM53_PER_EXPERT_SERVING_OPTIONS
     from ignition.preparation import persistent as persistent_mod
-    from ignition.preparation import tensor_metadata as metadata_mod
 
     from hyperflare_recipes.recipes.glm53 import trellismx as glm53_tmx
 
@@ -1520,11 +1526,8 @@ def test_attach_p8_runtime_persists_per_expert_csf_end_to_end_cpu(monkeypatch, c
         return copied
 
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: object())
-    monkeypatch.setattr(persistent_mod, "persistent_copy", fake_persistent_copy)
-    monkeypatch.setattr(
-        metadata_mod,
-        "record_numeric_tensor",
-        lambda t: recorded_ptrs.add(t.untyped_storage().data_ptr()),
+    _observe_p8_persistence(
+        monkeypatch, fake_persistent_copy, lambda t: recorded_ptrs.add(t.untyped_storage().data_ptr()),
     )
 
     attached = glm53_tmx.attach_p8_runtime(
@@ -1575,7 +1578,6 @@ def test_persist_p8_runtime_handles_inline_csf_and_skips_copies_without_core_sto
 
     import torch
     from ignition.preparation import persistent as persistent_mod
-    from ignition.preparation import tensor_metadata as metadata_mod
 
     from hyperflare_recipes.components.tiered_moe.packer import (
         _view_persisted_storage,
@@ -1614,8 +1616,7 @@ def test_persist_p8_runtime_handles_inline_csf_and_skips_copies_without_core_sto
     copied_calls = []
     recorded = []
     monkeypatch.setattr(persistent_mod, "active_core_storage", lambda: None)
-    monkeypatch.setattr(persistent_mod, "persistent_copy", lambda t, **kw: copied_calls.append(t) or t.clone())
-    monkeypatch.setattr(metadata_mod, "record_numeric_tensor", lambda t: recorded.append(t))
+    _observe_p8_persistence(monkeypatch, lambda t, **kw: copied_calls.append(t) or t.clone(), recorded.append)
     assert persist_p8_runtime_fields(runtime, include_streams=True) is None
     assert copied_calls == []
     assert len(recorded) == 5

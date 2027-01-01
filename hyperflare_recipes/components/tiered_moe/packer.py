@@ -1355,13 +1355,31 @@ def _view_persisted_storage(base: torch.Tensor, tensor: torch.Tensor) -> torch.T
     return None
 
 
+def _persist_once(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a tensor in the core's persistent storage, copying only when it lies elsewhere.
+
+    During preparation b12x allocates kernel constants directly in persistent storage.
+    Another copy would leave the first one in every exported core without a reader.
+    """
+    from ignition.preparation.persistent import active_core_storage
+
+    regions = getattr(active_core_storage(), "persistent_regions", ())
+    if regions and tensor.numel():
+        start = tensor.data_ptr()
+        last = sum((size - 1) * step for size, step in zip(tensor.shape, tensor.stride(), strict=True))
+        end = start + (last + 1) * tensor.element_size()
+        if any(region.address <= start and end <= region.address + region.nbytes for region in regions):
+            return tensor
+    return persistent_copy(tensor)
+
+
 def persist_p8_runtime_fields(
     p8_rt: Any,
     *,
     include_streams: bool = False,
     return_storage_map: bool = False,
 ) -> dict[int, torch.Tensor] | None:
-    """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata.
+    """Keep P8 runtime tensors in CoreStorage and record metadata, reusing persistent constants.
 
     When ``active_core_storage()`` is absent, skips ``persistent_copy`` while still recording
     numeric tensor metadata. Supports inline CSF scale payloads, separate uniform K4 scale
@@ -1393,7 +1411,7 @@ def persist_p8_runtime_fields(
             if base is not None:
                 copied = _view_persisted_storage(base, tensor)
             if copied is None:
-                copied = persistent_copy(tensor)
+                copied = _persist_once(tensor)
                 if (
                     tensor.storage_offset() == 0
                     and tensor.is_contiguous()
