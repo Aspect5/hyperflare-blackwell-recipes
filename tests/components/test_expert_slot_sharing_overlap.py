@@ -4,7 +4,6 @@
 """Run the tiled TrellisMX kernels with shared slots on the host, with a simulated copy worker."""
 
 from pathlib import Path
-import re
 import shutil
 import subprocess
 
@@ -49,7 +48,8 @@ int __shfl_down_sync(uint32_t, int value, int distance) {
     block.arrive_and_wait();
     return taken;
 }
-void __trap() { std::puts("trap"); std::exit(3); }
+int sent = 0;
+void __trap() { std::printf("trap after %d copies\n", sent); std::exit(3); }
 int atomicOr(int* p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 struct ControlHeader { uint64_t ring_capacity, completion_slots, cmd_tail, cmd_head, host_pool_bytes; };
 uint64_t ld_acquire_sys_u64(const uint64_t* p) { return *p; }
@@ -59,7 +59,8 @@ void commit_ring_tail(ControlHeader*, uint64_t, uint64_t) {}
 """
 
 WORLD = r"""
-constexpr int L = LAYERS, E = 32, RATES = 2, TOP_K = 3, WAVE = WAVE_CAP, KEPT = 6, BYPASS = 16;
+constexpr int L = LAYERS, RATES = 2, WAVE = WAVE_CAP, KEPT = 6;
+constexpr int E = WAVE == 128 ? 384 : 32, TOP_K = WAVE == 128 ? 8 : 3, BYPASS = max(16, WAVE);
 constexpr int SLOTS = L * RATES * KEPT + BYPASS, GARBAGE = -7;
 int64_t dir_meta[16 + 4 * L + 4 * L * RATES];
 int32_t vram_slot[L * E], ram_slot[L * E], inflight_slot[L * E], inflight_is_bypass[L * E], inflight_comp[L * E];
@@ -78,7 +79,6 @@ struct Copy { int slot, idx, comp_slot; uint64_t cookie; };
 std::vector<Copy> copies;           // sent, not landed
 std::set<int> reading;              // slots read by the step in progress
 uint64_t next_cookie = 1;
-int sent = 0;
 
 Copy send(int idx, int slot) {
     CHECK(slot >= 0 && slot < SLOTS);
@@ -217,7 +217,18 @@ int step(int layer, const std::vector<int>& routes) {
     return sent - before;
 }
 
-int main() {
+int main(int argc, char**) {
+    if (WAVE == 128) {
+        // Each of 16 rows misses on eight distinct experts. Use the last bypass slot.
+        reset();
+        if (argc > 1) --dir_meta[6];
+        std::vector<int> routes;
+        for (int i = 0; i < WAVE; ++i) routes.push_back(KEPT + i);
+        CHECK(step(0, routes) == WAVE);
+        CHECK(cold_count == WAVE);
+        CHECK(wave_slots[WAVE - 1] == SLOTS - 1);
+        return 0;
+    }
     std::mt19937 rng(7);
     auto pick = [&](int n) { return int(rng() % n); };
 
@@ -260,7 +271,7 @@ def _between(text: str, start: str, end: str) -> str:
     return text[text.index(start):text.index(end, text.index(start))]
 
 
-@pytest.mark.parametrize("layers,wave_cap", [(3, 8), (3, 16), (1, 8), (1, 16)])
+@pytest.mark.parametrize("layers,wave_cap", [(3, 8), (3, 16), (1, 8), (1, 16), (3, 128)])
 def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path, layers, wave_cap):
     cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if cxx is None:
@@ -272,7 +283,7 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     atoms = _between(abi, "constexpr uint8_t RAM_FMT_RAW", "__device__ __forceinline__ bool comp_group_ready(")
     kernels = _between(planner, "// ==================== TrellisMX P8 Resident-First",
                        "__global__ void tiered_moe_add_bf16_if_active_kernel(")
-    kernels = re.sub(r"\b256\b", "THREADS", kernels)
+    kernels = kernels.replace("+= 256", "+= THREADS")
     pool = (csrc / "expert_pool.cuh").read_text().replace("#pragma once", "").replace("tiered_moe::expert_pool", "expert_pool")
     pool = "\n".join(line for line in pool.splitlines() if not line.startswith("#include"))
     program = tmp_path / "shared_overlap.cpp"
@@ -281,3 +292,7 @@ def test_shared_slots_are_never_read_or_reused_before_their_copy_lands(tmp_path,
     subprocess.run([cxx, "-std=c++20", "-O1", "-pthread", "-w", f"-DLAYERS={layers}", f"-DWAVE_CAP={wave_cap}", str(program), "-o", str(binary)], check=True)
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
+    if wave_cap == 128:
+        # Reject the short ring before submitting any of the wave's copies.
+        short = subprocess.run([str(binary), "short"], capture_output=True, text=True, timeout=30)
+        assert (short.returncode, short.stdout.strip()) == (3, "trap after 0 copies"), short.stderr

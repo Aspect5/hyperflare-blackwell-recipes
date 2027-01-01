@@ -4193,7 +4193,10 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
         rt = SimpleNamespace(
             stream_handle=0,
             is_trellis_p8=True,
-            layout=SimpleNamespace(atoms_per_expert=3, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
+            layout=SimpleNamespace(
+                atoms_per_expert=0 if cfg.share_expert_slots else 3,
+                atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False,
+            ),
             config=cfg,
             layer_scales=(lay,),
             horizons_for_layer=lambda _l: (-1, -1),
