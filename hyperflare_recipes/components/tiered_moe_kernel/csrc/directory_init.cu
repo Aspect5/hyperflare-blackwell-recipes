@@ -1609,8 +1609,8 @@ void tiered_moe_init_varrate(
 ) {
     TORCH_CHECK(share_expert_slots == 0 || share_expert_slots == 1,
                 "share_expert_slots must be zero or one");
-    TORCH_CHECK(!share_expert_slots || atoms_per_expert == 0,
-                "shared slots require single-extent experts");
+    TORCH_CHECK(!share_expert_slots || expert_pool::supported_layout(atoms_per_expert, needs_unpack),
+                "shared slots require single-extent Trellis or one or two zero-unpack BVT33 atoms");
     TORCH_CHECK(num_rates >= 1 && num_rates <= MAX_RATES, "num_rates out of range: ", num_rates);
     TORCH_CHECK(dir_meta.numel() >= static_cast<int64_t>(META_HEADER + 4 * L * (1 + num_rates)),
                 "dir_meta too small for varrate");

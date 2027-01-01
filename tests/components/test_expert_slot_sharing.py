@@ -217,3 +217,46 @@ def test_runtime_rejects_sharing_for_fixed_size_slabs(tmp_path):
         TieredMoeRuntime(
             config, packer, router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path, core_storage=None,
         )
+
+
+@pytest.mark.parametrize("bvt33,share,expected", [(True, True, 1), (True, False, 0), (False, True, 0)])
+def test_only_bvt_leaves_shared_copies_to_the_bind_kernel(monkeypatch, bvt33, share, expected):
+    """BVT33 runs resident experts before its bind kernel waits, so the demand kernel must not wait first."""
+    from hyperflare_recipes.components.tiered_moe import experts as experts_mod
+
+    calls = []
+    monkeypatch.setattr(experts_mod, "_op_demand_and_remap", lambda *args: calls.append(args))
+    tensor = torch.zeros((1,), dtype=torch.int64)
+    experts = experts_mod.PreparedTieredRoutedExperts.__new__(experts_mod.PreparedTieredRoutedExperts)
+    experts.runtime = SimpleNamespace(
+        config=SimpleNamespace(num_experts=8, predictor_mode="none", share_expert_slots=share),
+        vram_slot_byte_off=tensor, ram_slot_byte_off=tensor, expert_rate_all=tensor, rate_bytes=tensor, num_rates=6,
+        dir_meta=tensor, _state_reads=[], active_count=tensor, _active_reads=[], cache_dir="")
+    for name, value in {
+        "_is_functional": True, "is_tiled_prefill": False, "_use_direct_pool_prefill": False, "_is_bvt33": bvt33, "_is_trellis_p8": not bvt33,
+        "_shared_defer": experts_mod._shared_defer(bvt33, experts.runtime.config), "staged": object(), "_layer_handle": 0,
+        "s_active": 8, "_atoms_per_expert": 2, "_atom_bytes": 0, "_sfb_bytes": 0,
+    }.items():
+        setattr(experts, name, value)
+    monkeypatch.setattr(type(experts), "can_split_demand", True, raising=False)
+    experts.launch_demand(torch.zeros((1, 2), dtype=torch.int32), torch.ones((1, 2)))
+    assert calls[0][-3:] == (6, 1, expected)
+
+
+def test_bvt_bind_kernel_gets_the_slot_directory(monkeypatch):
+    """The bind kernel publishes shared slots, so it needs the directory and both slots' tickets."""
+    from hyperflare_recipes.components.tiered_moe import ops
+
+    seen = []
+    kernels = SimpleNamespace(
+        tiered_moe_wait_and_bind_bvt33=lambda *args: seen.append(args),
+        tiered_moe_demand_and_remap=lambda *args: seen.append(args))
+    monkeypatch.setattr(ops, "_kernel_mod", lambda _: kernels)
+    state = [torch.full((1,), i) for i in range(28)]
+    active = [torch.zeros((1,)) for _ in range(6)]
+    t = torch.zeros((1,))
+    ops._op_wait_and_bind_bvt33(t, state, t, active, t, t, t, t, t, t, t, t, 0, 8, "", None, None, 1)
+    assert seen[0][-4] == 1
+    assert [int(x) for x in seen[0][-3:]] == [13, 16, 20]
+    ops._op_demand_and_remap(t, state, t, active, t, t, None, t, t, 0, 8, 8, -1, -1, "", 2, 0, 0, t, t, t, t, 6, 1, 1)
+    assert seen[1][-3:] == (6, 1, 1)

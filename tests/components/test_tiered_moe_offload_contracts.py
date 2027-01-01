@@ -3514,6 +3514,7 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts.is_tiled_prefill = False
         experts._use_direct_pool_decode = False
         experts._slab_bytes = 128
+        experts._shared_defer = 0
         experts.tokens = 2
         experts._has_tl_dma = True
         experts._layer_handle = 0

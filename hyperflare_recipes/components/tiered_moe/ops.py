@@ -147,6 +147,7 @@ def _op_demand_and_remap(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
     direct_p8_mode: int = 0,
+    shared_defer: int = 0,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
@@ -164,7 +165,7 @@ def _op_demand_and_remap(
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
         atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
-        num_rates, direct_p8_mode,
+        num_rates, direct_p8_mode, shared_defer,
     )
 
 
@@ -174,7 +175,7 @@ def _fake_demand_and_remap(
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
-    num_rates=1, direct_p8_mode=0,
+    num_rates=1, direct_p8_mode=0, shared_defer=0,
 ) -> None:
     pass
 
@@ -1384,6 +1385,7 @@ def _op_wait_and_bind_bvt33(
         w1_offsets_1, w2_offsets_1,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _wait_n_cmds_read(active_reads),
         misses_only,
+        state_reads[13], state_reads[16], state_reads[20],
     )
 
 

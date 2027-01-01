@@ -98,7 +98,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("direct_p8_mode") = 0);
+        py::arg("direct_p8_mode") = 0,
+        py::arg("shared_defer") = 0);
 
     m.def(
         "tiered_moe_demand_and_wait", &tiered_moe::tiered_moe_demand_and_wait,
@@ -368,7 +369,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("inflight_n_cmds") = c10::nullopt,
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
         py::arg("wait_n_cmds") = c10::nullopt,
-        py::arg("misses_only") = 0);
+        py::arg("misses_only") = 0,
+        py::arg("vram_last_use") = c10::nullopt,
+        py::arg("vram_slot_cookie") = c10::nullopt,
+        py::arg("ram_slot_cookie") = c10::nullopt);
 
     m.def(
         "tiered_moe_prefill_plan", &tiered_moe::tiered_moe_prefill_plan,

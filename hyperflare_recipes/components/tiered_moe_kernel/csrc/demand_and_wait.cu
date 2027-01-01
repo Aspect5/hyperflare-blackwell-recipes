@@ -51,6 +51,43 @@ __device__ __forceinline__ void invalidate_failed_transfer(
     }
 }
 
+// Shared slots have a complete, immutable host mirror. Even for two atoms the
+// transfer is one contiguous HOST_TO_DEV command. Retire it in demand or in
+// the BVT33 binder, never both. A retained slot changes owner only on success.
+__device__ __forceinline__ void finish_shared_copy(
+    ControlHeader* hdr, uint64_t* comp, uint32_t comp_slots, bool is_dev,
+    const int64_t* meta, int idx, int e, int u, int s, int64_t expected,
+    int32_t* vram_slot, const int32_t* ram_slot,
+    int32_t* vram_owner, const int32_t* ram_owner,
+    int32_t* vram_slot_comp, const uint64_t* vram_slot_cookie,
+    int32_t* ram_slot_comp, const uint64_t* ram_slot_cookie,
+    uint8_t* vram_slot_n_cmds, uint8_t* ram_slot_n_cmds,
+    int32_t* wait_comp_slots, uint64_t* wait_cookies, uint8_t* wait_n_cmds
+) {
+    const int r = ram_slot[idx];
+    const int cs = wait_comp_slots[u];
+    const uint64_t ck = wait_cookies[u];
+    if (s < 0 || s >= meta[3] || r < 0 || r >= meta[4] ||
+        vram_owner[s] != -1 || vram_slot[idx] >= 0 || ram_owner[r] != e ||
+        !expert_pool::matches(s, expected, meta[3], r, meta[4], ram_slot[idx],
+            cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
+            ram_slot_comp[r], ram_slot_cookie[r]) ||
+        (wait_n_cmds && wait_n_cmds[u] != 1) ||
+        (vram_slot_n_cmds && vram_slot_n_cmds[s] != 1) ||
+        (ram_slot_n_cmds && ram_slot_n_cmds[r] != 1) ||
+        !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs), 1, ck, is_dev)) __trap();
+    vram_slot_comp[s] = ram_slot_comp[r] = -1;
+    if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 0;
+    if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 0;
+    if (s < meta[5]) {
+        vram_owner[s] = idx;
+        vram_slot[idx] = s;
+    }
+    wait_comp_slots[u] = -1;
+    wait_cookies[u] = 0;
+    if (wait_n_cmds) wait_n_cmds[u] = 0;
+}
+
 // ==================== Kernel 2: Parallel 256-Thread Demand Miss Resolution, Remap & Active List ====================
 // Runs immediately after router top-k so Layer l demand misses begin DMA/NVMe transfer
 // in a single batched ring doorbell before any concurrent lookahead predictor runs.
@@ -105,7 +142,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int32_t* expert_rate_all = nullptr,
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
-    int direct_p8_mode = 0
+    int direct_p8_mode = 0,
+    int shared_defer = 0
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -383,13 +421,16 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 uint32_t ticket = 0;
                 uint64_t cookie = 0;
                 uint8_t commands = 1;
+                // Shared BVT33 slots hold native data. The generic Trellis
+                // transfer helper would mark two raw atoms for unpacking.
                 if (!submit_expert_host_to_dev(
                         hdr, s_ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
                         tail, head, dir_meta, atom_cfg,
                         idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], true,
-                        ram_slot_format, vram_slot_needs_unpack, ticket, cookie, commands,
+                        ram_slot_format, nullptr, ticket, cookie, commands,
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) __trap();
                 gather_src_slots[u] = s;
+                if (shared_defer) inflight_slot[idx] = s;
                 wait_comp_slots[u] = ticket;
                 wait_cookies[u] = cookie;
                 if (wait_n_cmds) wait_n_cmds[u] = commands;
@@ -401,34 +442,22 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             dir_meta[14] += s_M;
             commit_ring_tail(hdr, s_ring_cap, tail);
         }
+        // Pass 1 reads only entries with a negative ticket. The binder runs
+        // on the same stream and consumes the live tickets before pass 2.
+        if (shared_defer) return;
         __syncthreads();
         for (int m = tid; m < s_M; m += 256) {
             const int entry = s_miss_u[m];
             const int e = entry % SMEM_CAP;
             const int u = s_exp_to_loc[e];
             const int idx = first + e;
-            const int s = gather_src_slots[u], r = ram_slot[idx];
-            const int cs = wait_comp_slots[u];
-            const uint64_t ck = wait_cookies[u];
             const int reserved = expert_pool::reserved(entry, SMEM_CAP);
             const int64_t expected = reserved >= 0 ? reserved : dir_meta[5] + m;
-            if (s < 0 || s >= dir_meta[3] || r < 0 || r >= dir_meta[4] ||
-                vram_owner[s] != -1 || vram_slot[idx] >= 0 ||
-                !expert_pool::matches(s, expected, dir_meta[3], r, dir_meta[4], ram_slot[idx],
-                    cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
-                    ram_slot_comp[r], ram_slot_cookie[r]) ||
-                !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs),
-                                   read_n_cmds(wait_n_cmds, u), ck, is_dev)) __trap();
-            vram_slot_comp[s] = ram_slot_comp[r] = -1;
-            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 0;
-            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 0;
-            if (reserved >= 0) {
-                vram_owner[s] = idx;
-                vram_slot[idx] = s;
-            }
-            wait_comp_slots[u] = -1;
-            wait_cookies[u] = 0;
-            if (wait_n_cmds) wait_n_cmds[u] = 0;
+            finish_shared_copy(hdr, comp, comp_slots, is_dev, dir_meta,
+                idx, e, u, gather_src_slots[u], expected, vram_slot, ram_slot,
+                vram_owner, ram_owner, vram_slot_comp, vram_slot_cookie,
+                ram_slot_comp, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds,
+                wait_comp_slots, wait_cookies, wait_n_cmds);
         }
         return;
     }
@@ -1461,7 +1490,8 @@ static void launch_demand_and_remap_impl(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    int direct_p8_mode
+    int direct_p8_mode,
+    int shared_defer = 0
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_demand_and_remap",
@@ -1505,7 +1535,7 @@ static void launch_demand_and_remap_impl(
         ram_slot_byte_off.has_value() ? ram_slot_byte_off->data_ptr<int64_t>() : nullptr,
         expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr,
         rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr,
-        num_rates, direct_p8_mode);
+        num_rates, direct_p8_mode, shared_defer);
 }
 
 void tiered_moe_demand_and_remap(
@@ -1539,8 +1569,12 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    int direct_p8_mode
+    int direct_p8_mode,
+    int shared_defer
 ) {
+    TORCH_CHECK(shared_defer == 0 || (shared_defer == 1 && direct_p8_mode &&
+                vram_slot_byte_off && ram_slot_byte_off && expert_rate_all && rate_bytes),
+                "shared_defer requires direct variable-rate BVT33 demand");
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
         vram_slot, ram_slot,
@@ -1556,7 +1590,7 @@ void tiered_moe_demand_and_remap(
         vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_inflight_n_cmds,
         ram_slot_format, vram_slot_needs_unpack, wait_n_cmds,
         atoms_per_expert, atom_bytes, sfb_bytes, comp_slot_expected,
-        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, direct_p8_mode);
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, direct_p8_mode, shared_defer);
 }
 
 void tiered_moe_demand_and_wait(
@@ -2532,9 +2566,9 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
     const int32_t* active_count_ptr,
     const int32_t* active_expert_ids,
     int32_t* gather_src_slots,
-    const int32_t* wait_comp_slots,
-    const uint64_t* wait_cookies,
-    const uint8_t* wait_n_cmds,
+    int32_t* wait_comp_slots,
+    uint64_t* wait_cookies,
+    uint8_t* wait_n_cmds,
     const int64_t* vram_slot_byte_off,
     const int32_t* expert_rate_all,
     const int64_t* rate_w1_bytes,
@@ -2543,7 +2577,10 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
     int64_t* w2_offsets_0,
     int64_t* w1_offsets_1,
     int64_t* w2_offsets_1,
-    int layer, int E, int misses_only
+    int layer, int E, int misses_only,
+    const uint64_t* vram_last_use,
+    const uint64_t* vram_slot_cookie,
+    const uint64_t* ram_slot_cookie
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -2566,6 +2603,7 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
     if (tid >= U) return;
 
     const bool full_res = (dir_meta[12] != 0);
+    const bool shared_slots = vram_last_use && expert_pool::active(dir_meta, vram_last_use);
     const int64_t slab_bytes = dir_meta[2];
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     const bool is_dev = full_res ? false : is_dev_completions(hdr, dev_comp);
@@ -2576,9 +2614,21 @@ __global__ void tiered_moe_wait_and_bind_bvt33_kernel(
         const int e = active_expert_ids[u];
         const int idx = layer * E + e;
         const int32_t cs = full_res ? -1 : wait_comp_slots[u];
-        bool waited_miss = false;
-        if (cs >= 0) {
-            waited_miss = true;
+        // Cache the pass mask before retiring the shared ticket. An already
+        // resident expert must not contribute to the second pass.
+        const bool waited_miss = cs >= 0;
+        if (shared_slots) {
+            if (waited_miss) {
+                finish_shared_copy(hdr, comp, comp_slots, is_dev, dir_meta,
+                    idx, e, u, gather_src_slots[u], inflight_slot[idx], vram_slot, ram_slot,
+                    vram_owner, ram_owner, vram_slot_comp, vram_slot_cookie,
+                    ram_slot_comp, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds,
+                    wait_comp_slots, wait_cookies, wait_n_cmds);
+                inflight_slot[idx] = -1;
+            } else if (inflight_slot[idx] >= 0) {
+                __trap();  // A pending copy cannot be treated as a hit.
+            }
+        } else if (waited_miss) {
             if (!wait_cookie_group(
                     hdr, comp, comp_slots, static_cast<uint32_t>(cs),
                     read_n_cmds(wait_n_cmds, u), wait_cookies[u], is_dev)) {
@@ -2709,8 +2759,24 @@ void tiered_moe_wait_and_bind_bvt33(
     c10::optional<torch::Tensor> inflight_n_cmds,
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
     c10::optional<torch::Tensor> wait_n_cmds,
-    int misses_only
+    int misses_only,
+    c10::optional<torch::Tensor> vram_last_use,
+    c10::optional<torch::Tensor> vram_slot_cookie,
+    c10::optional<torch::Tensor> ram_slot_cookie
 ) {
+    TORCH_CHECK(vram_last_use.has_value() == vram_slot_cookie.has_value() &&
+                vram_last_use.has_value() == ram_slot_cookie.has_value(),
+                "tiered_moe_wait_and_bind_bvt33: pass the shared directory and both slot cookies together");
+    if (vram_last_use) {
+        auto check = [&](const torch::Tensor& t, const torch::Tensor& owners) {
+            TORCH_CHECK(t.is_cuda() && t.device() == dir_meta.device() && t.is_contiguous() &&
+                        t.scalar_type() == torch::kInt64 && t.numel() >= owners.numel(),
+                        "tiered_moe_wait_and_bind_bvt33: invalid shared directory or slot cookies");
+        };
+        check(*vram_last_use, vram_owner);
+        check(*vram_slot_cookie, vram_owner);
+        check(*ram_slot_cookie, ram_owner);
+    }
     TORCH_CHECK(
         w1_offsets_1.has_value() == w2_offsets_1.has_value(),
         "tiered_moe_wait_and_bind_bvt33: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
@@ -2726,7 +2792,7 @@ void tiered_moe_wait_and_bind_bvt33(
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
-    const uint8_t* w_ncmds_ptr = wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* w_ncmds_ptr = wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr;
 
     auto stream = c10::cuda::getCurrentCUDAStream();
     tiered_moe_wait_and_bind_bvt33_kernel<<<1, 128, 0, stream>>>(
@@ -2751,7 +2817,10 @@ void tiered_moe_wait_and_bind_bvt33(
         w2_offsets_0.data_ptr<int64_t>(),
         w1_offsets_1.has_value() ? w1_offsets_1->data_ptr<int64_t>() : nullptr,
         w2_offsets_1.has_value() ? w2_offsets_1->data_ptr<int64_t>() : nullptr,
-        layer, E, misses_only);
+        layer, E, misses_only,
+        vram_last_use ? reinterpret_cast<const uint64_t*>(vram_last_use->data_ptr<int64_t>()) : nullptr,
+        vram_slot_cookie ? reinterpret_cast<const uint64_t*>(vram_slot_cookie->data_ptr<int64_t>()) : nullptr,
+        ram_slot_cookie ? reinterpret_cast<const uint64_t*>(ram_slot_cookie->data_ptr<int64_t>()) : nullptr);
 }
 
 // Mask active_expert_ids to [0 .. U-1] with valid transfers (gather_src_slots[u] >= 0),

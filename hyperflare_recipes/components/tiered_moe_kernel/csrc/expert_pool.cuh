@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Single-extent Trellis experts with a complete host copy can trade device
-// slots across layers without a writeback. The directory has one producer.
+// Trellis and zero-unpack BVT33 experts with a complete host copy can
+// trade device slots without a writeback. The directory has one producer.
 // All offers and reservations are temporary until the matching copy retires.
 #include <cstdint>
 #include <cmath>
@@ -27,6 +27,12 @@ constexpr int max_decode_rows = 64;
 constexpr int count_scale = 256;
 constexpr int32_t unseen = INT32_MIN;
 constexpr int32_t seed = -32 * count_scale;
+
+// Legacy single-extent Trellis passes atoms=0 even when its default
+// needs_unpack argument is set. BVT33 stores both atoms in one RAM extent.
+POOL_INLINE bool supported_layout(int atoms, int needs_unpack) {
+    return atoms == 0 || ((atoms == 1 || atoms == 2) && needs_unpack == 0);
+}
 
 POOL_INLINE bool active(const int64_t* meta, const uint64_t* directory) {
     return meta[5] > 0 && meta[6] > 0 && meta[12] == 0 &&
@@ -114,7 +120,7 @@ __device__ __forceinline__ void initialize(
 ) {
     const int layers = int(meta[0]), experts = int(meta[1]);
     const int64_t persistent = meta[5];
-    if (atoms || meta[12] || meta[4] != meta[0] * experts ||
+    if (!supported_layout(atoms, 0) || meta[12] || meta[4] != meta[0] * experts ||
         meta[6] < rates + 1 || meta[6] < active_max || !persistent ||
         persistent > (INT32_MAX - experts) / SMEM_CAP || meta[4] > INT32_MAX) return;
     for (int i = 0; i < meta[4]; ++i) {

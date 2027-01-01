@@ -117,7 +117,8 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> expert_rate_all = c10::nullopt,
     c10::optional<torch::Tensor> rate_bytes = c10::nullopt,
     int num_rates = 1,
-    int direct_p8_mode = 0
+    int direct_p8_mode = 0,
+    int shared_defer = 0
 );
 
 void tiered_moe_demand_and_wait(
@@ -251,7 +252,10 @@ void tiered_moe_wait_and_bind_bvt33(
     c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
     c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
-    int misses_only = 0
+    int misses_only = 0,
+    c10::optional<torch::Tensor> vram_last_use = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_cookie = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_cookie = c10::nullopt
 );
 
 void prematerialize_trellis_unpack_kernels();

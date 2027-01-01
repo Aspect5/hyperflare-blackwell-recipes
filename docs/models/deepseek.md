@@ -150,7 +150,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
   - `--offload-share-expert-slots`: with `--enable-offload` on a TrellisMX
-    checkpoint and one GPU, let resident expert slots move between layers. See
+    or BVT v4.1 checkpoint and one GPU, let resident expert slots move between layers. See
     [model preparation](../model-preparation.md).
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.

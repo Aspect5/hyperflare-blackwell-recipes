@@ -95,6 +95,8 @@ class _SlowWorker(_VarRateHostTransferWorker):
 
 
 class _Harness:
+    init_args: dict[str, int] = {}
+
     def __init__(self, mod, share: bool):
         self.mod, self.share, self.device = mod, share, torch.device("cuda:0")
         self.stream = torch.cuda.Stream(device=self.device)
@@ -125,7 +127,7 @@ class _Harness:
                 *self.state[:3], layer_weights, order, self.rates, self.rate_bytes, self.vram_off, self.ram_off,
                 *self.state[3:], status, LAYERS, EXPERTS, len(RATE_BYTES),
                 LAYERS * EXPERTS, LAYERS * EXPERTS, ACTIVE, ACTIVE,
-                *self.canon, comp_slot_expected=self.expected, share_expert_slots=int(share))
+                *self.canon, comp_slot_expected=self.expected, share_expert_slots=int(share), **self.init_args)
         self.stream.synchronize()
         self.worker.wait_idle()
         assert status.item() == 0

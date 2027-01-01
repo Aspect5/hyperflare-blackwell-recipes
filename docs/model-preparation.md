@@ -173,7 +173,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
   performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
   `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
-  TrellisMX only, default off) lets resident slots of equal size move
+  TrellisMX and BVT v4.1, default off) lets resident slots of equal size move
   between layers by the recent rounds that used them and turns off lookahead
   copies, so `--offload-predictor auto` selects `none`. An explicit `learned`
   or `direct` still runs its kernels, and `learned` still takes memory, but
