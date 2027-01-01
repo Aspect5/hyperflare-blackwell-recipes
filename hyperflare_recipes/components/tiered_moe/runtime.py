@@ -1773,6 +1773,7 @@ class TieredMoeAttachment:
         world_size: int = 1,
         lcm_shards: int | None = None,
         include_mtp: bool = False,
+        partly_filled_decode_tokens: int = 0,
     ) -> TieredMoeAttachment:
         use_rank_subdir = world_size > 1 or (lcm_shards is not None and lcm_shards > 1)
         needs_extents = params is not None and (
@@ -1886,6 +1887,7 @@ class TieredMoeAttachment:
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
             share_expert_slots=share_expert_slots,
+            partly_filled_decode_tokens=partly_filled_decode_tokens,
         )
         return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
 

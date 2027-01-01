@@ -59,7 +59,10 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
 
     plan = SimpleNamespace(scratch_specs=lambda: specs(16),
         request=lambda **kwargs: SimpleNamespace(**kwargs))
+    launch_override = object() if a4_prefill else None
+
     def plan_execution(**kwargs):
+        assert ("override" in kwargs) is a4_prefill and kwargs.get("override") is launch_override
         assert kwargs["invocation"]["a4_prefill"] is a4_prefill
         assert kwargs["invocation"]["tuning_route_source"] == "b12x"
         assert kwargs["invocation"]["tuning_route_pattern"] == moe.TUNING_WORKLOAD_VERSION
@@ -84,7 +87,7 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
     monkeypatch.setattr(moe_fixtures, "benchmark_resource", resource)
     operator = moe.PreparedRoutedExperts(source, experts, ids, weights, output,
         session=session, name="prefill.layer0.experts", workspace=workspace,
-        router_plan=router_plan, a4_prefill=a4_prefill)
+        router_plan=router_plan, a4_prefill=a4_prefill, launch_override=launch_override)
     if storage == "arena":
         arena.freeze()
     assert operator.scratch is None

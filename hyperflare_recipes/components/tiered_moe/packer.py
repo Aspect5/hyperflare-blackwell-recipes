@@ -1181,6 +1181,8 @@ class TieredMoeConfig:
     checkpoint_key: str | None = None
     include_mtp: bool = False
     share_expert_slots: bool = False
+    # A decode row capacity that most rounds only partly fill, or 0. Kernel selection times full capacities.
+    partly_filled_decode_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.predictor_mode not in ("learned", "direct", "direct-one", "none"):
@@ -1224,6 +1226,8 @@ class TieredMoeConfig:
             raise ValueError("early copies with shared slots do not support an offloaded draft layer")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
+        if self.partly_filled_decode_tokens < 0:
+            raise ValueError("partly_filled_decode_tokens must be non-negative")
 
     @property
     def router_score_code(self) -> int:
@@ -1782,6 +1786,19 @@ class OffloadedBvt33Layer:
 
     def bind_runtime(self, runtime: TieredMoeRuntime) -> None:
         object.__setattr__(self, "_runtime", runtime)
+
+    def launch_override(self, tokens: int):
+        """Keep per-route decoding in the capacity that most rounds only partly fill.
+
+        FlashInfer times each capacity with every row in use, where the two kernels are close
+        and grouped decoding can win. Per-route decoding costs less when most rows are unused.
+        """
+        runtime = self.runtime
+        if runtime is None or tokens != getattr(runtime.config, "partly_filled_decode_tokens", 0):
+            return None
+        from b12x.moe._shared.p8.bvt33.tuning import Bvt33LaunchConfig
+
+        return Bvt33LaunchConfig(arm="dec_n16", use_noalloc=True)
 
     def prepare_pool(self, device_pool: torch.Tensor) -> tuple[fused_moe.PreparedExperts, ...]:
         """Attach one native projection pair per source rank to the same live slots."""

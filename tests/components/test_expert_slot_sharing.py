@@ -147,11 +147,12 @@ def test_only_a_tagged_directory_with_resident_and_bypass_slots_is_shared(rule):
     assert rule(("active", 10, 4, 1), ("active", 10, 4, 0), ("active", 0, 4, 1), ("active", 10, 0, 1)) == [1, 0, 0, 0]
 
 
-def _attachment(tmp_path, lcm_shards=None, **kwargs):
+def _attachment(tmp_path, lcm_shards=None, partly_filled_decode_tokens=0, **kwargs):
     return TieredMoeAttachment.configure(
         _DeepSeek41OffloadParameters(enabled=True, predictor_mode="none", **kwargs),
         model_tag="qwen38", num_layers=4, num_experts=8, hidden_size=64, intermediate_size=32, top_k=2,
         kernel_cache=tmp_path, s_active_decode=16, s_active_prefill=32, lcm_shards=lcm_shards,
+        partly_filled_decode_tokens=partly_filled_decode_tokens,
     )
 
 
@@ -161,6 +162,13 @@ def test_sharing_is_off_by_default_and_changes_the_export_identity(tmp_path):
     assert "tiered_moe_share_expert_slots" not in default.identity_fields()
     assert shared.config.share_expert_slots is True
     assert shared.identity_fields() == {**default.identity_fields(), "tiered_moe_share_expert_slots": "1"}
+
+
+def test_partly_filled_capacity_reaches_the_runtime_config(tmp_path):
+    assert _attachment(tmp_path).config.partly_filled_decode_tokens == 0
+    assert _attachment(tmp_path, partly_filled_decode_tokens=6).config.partly_filled_decode_tokens == 6
+    with pytest.raises(ValueError, match="partly_filled_decode_tokens"):
+        _attachment(tmp_path, partly_filled_decode_tokens=-1)
 
 
 def test_sharing_requires_offload():

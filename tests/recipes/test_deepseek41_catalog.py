@@ -141,6 +141,7 @@ def test_single_request_minimum_survival_prepares_one_row_capacity_for_one_reque
     assert {(forward.source.batch == 1, forward.options["minimum_survival"]) for forward in rounds} == {
         (True, minimum), (False, 0.)}
     assert all(forward.source.width == 6 for forward in rounds if forward.source.batch == 1)
+    assert (default.partly_filled_decode_tokens, config.partly_filled_decode_tokens) == (0, 6)
 
 
 def test_single_request_minimum_survival_is_off_by_default_and_recorded_only_when_set():

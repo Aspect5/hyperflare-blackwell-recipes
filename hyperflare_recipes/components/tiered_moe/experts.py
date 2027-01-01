@@ -782,8 +782,10 @@ class PreparedTieredRoutedExperts:
                 self._example_local_weights = torch.full(
                     (self.tokens, self.top_k), 1.0 / self.top_k, dtype=torch.float32, device=source.device,
                 )
+            launch_override = None
             if isinstance(lay, OffloadedBvt33Layer):
                 halves = runtime.bvt33_layer_experts[layer]
+                launch_override = lay.launch_override(self.tokens)
                 staged_weights = halves[0]
                 if len(halves) == 2:
                     self._other_half = PreparedRoutedExperts(
@@ -792,6 +794,7 @@ class PreparedTieredRoutedExperts:
                         workspace=workspace, router_plan=None, a4_prefill=False,
                         a4_prefill_terms=None, reserve_sms=reserve_sms,
                         exact_reserve_sms=exact_reserve_sms, prequant_mxfp8=False,
+                        launch_override=launch_override,
                     )
             elif self._has_size_classes:
                 staged_weights = runtime.trellis_layer_experts[layer]
@@ -816,6 +819,7 @@ class PreparedTieredRoutedExperts:
                 reserve_sms=reserve_sms,
                 exact_reserve_sms=exact_reserve_sms,
                 prequant_mxfp8=False if self._has_size_classes else prequant_mxfp8,
+                launch_override=launch_override,
             )
             if not self._has_size_classes:
                 stg_w1 = getattr(runtime, "stg_w1", None)

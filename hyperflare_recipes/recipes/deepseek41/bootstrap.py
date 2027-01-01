@@ -1261,6 +1261,12 @@ class PreparationConfig(BasePreparationConfig):
         return tuple(shape for shape in shapes if shape[0] != 1 or shape[1] == widest)
 
     @property
+    def partly_filled_decode_tokens(self):
+        if self.parameters.single_request_min_survival is None:
+            return 0
+        return next(tokens for batch, tokens in self.packed_speculative_shapes if batch == 1)
+
+    @property
     def packed_speculative_depth_shapes(self):
         return _packed_speculative_depth_shapes(self.max_active, self.speculative_widths,
             self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
@@ -3519,6 +3525,7 @@ def _prepare_rank_impl(
             rank=shard.rank,
             world_size=shard.world_size,
             lcm_shards=lcm_shards,
+            partly_filled_decode_tokens=config.partly_filled_decode_tokens,
         )
         weights = load_prepared_model_weights(
             importer,
@@ -3641,6 +3648,7 @@ def _prepare_rank_impl(
             rank=shard.rank,
             world_size=shard.world_size,
             lcm_shards=lcm_shards,
+            partly_filled_decode_tokens=config.partly_filled_decode_tokens,
         )
         if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
             progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")

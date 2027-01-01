@@ -589,7 +589,7 @@ class PreparedRoutedExperts:
                  exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
                  moe_asym_csf: bool = False, prequant_mxfp8: bool = False,
-                 weight_pack: str | None = None):
+                 weight_pack: str | None = None, launch_override=None):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
@@ -765,6 +765,7 @@ class PreparedRoutedExperts:
             capacity=fused_moe.ExecutionCapacity(**capacity_kwargs),
             scale_expansion=self.scale_plan, invocation=invocation, routing=routing,
             activation_mode=activation_mode,
+            **({} if launch_override is None else {"override": launch_override}),
         )
         self.supports_a4_prequant = bool(
             isinstance(experts, fused_moe.PreparedExperts)

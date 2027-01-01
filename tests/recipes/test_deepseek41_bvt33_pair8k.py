@@ -473,6 +473,25 @@ def test_bvt33_does_not_shadow_existing_trellismx_sidecars(tmp_path):
     assert resolved is not None and not resolved.is_bvt33 and resolved.root_dir == tp1_dir
 
 
+@pytest.mark.parametrize(("partly_filled", "tokens", "pinned"), [(0, 6, False), (6, 3, False), (6, 6, True)])
+def test_bvt33_partly_filled_capacity_keeps_per_route_decoding(partly_filled, tokens, pinned):
+    from types import SimpleNamespace
+
+    tuning = pytest.importorskip("b12x.moe._shared.p8.bvt33.tuning")
+    layer = OffloadedBvt33Layer.__new__(OffloadedBvt33Layer)
+    assert layer.launch_override(tokens) is None
+    layer.bind_runtime(SimpleNamespace(config=SimpleNamespace(partly_filled_decode_tokens=partly_filled)))
+    override = layer.launch_override(tokens)
+    assert (override is not None) == pinned
+    if pinned:
+        query = tuning.Bvt33Query(
+            backend=tuning.BVT33_BACKEND, package="test", options="test", num_experts=384, hidden_size=5120,
+            intermediate_size=2304, top_k=6, num_tokens=tokens, tile_layout="hyb_n32k64",
+        )
+        tuning._validate_bvt33_config(query, override, None)
+        assert override == tuning.BVT33_TUNING.default_config(query, None)
+
+
 def test_bvt33_wait_and_bind_passes_part_offsets_by_keyword(monkeypatch):
     from types import SimpleNamespace
     import hyperflare_recipes.components.tiered_moe.experts as experts_mod
@@ -495,7 +514,15 @@ def test_bvt33_wait_and_bind_passes_part_offsets_by_keyword(monkeypatch):
         def __call__(self, *ca, **ckw):
             return torch.zeros((2, 64), dtype=torch.bfloat16)
 
-    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: _StubExperts())
+    prepared: list[dict[str, object]] = []
+
+    def prepare(*_args, **kwargs):
+        prepared.append(kwargs)
+        return _StubExperts()
+
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", prepare)
+    override = object()
+    monkeypatch.setattr(OffloadedBvt33Layer, "launch_override", lambda _self, tokens: override if tokens == 2 else None)
 
     E = 8
     part_offsets = torch.zeros((4, E), dtype=torch.int64)
@@ -563,6 +590,7 @@ def test_bvt33_wait_and_bind_passes_part_offsets_by_keyword(monkeypatch):
         x, rt, 0, ids, wts, out, session=None, name="bvt33_kw", workspace=None,
     )
     assert op.binding is None
+    assert [kwargs["launch_override"] for kwargs in prepared] == [override, override]
     op._is_functional = True
     op(x, ids, wts)
     assert len(recorded) == 1
