@@ -308,7 +308,8 @@ void launch_trellis_unpack_active(
     int atoms_per_expert,
     int hidden_size,
     int enable_ram_writeback,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    bool use_pdl = false
 );
 
 void tiered_moe_trellis_tiled_plan(

@@ -9,7 +9,13 @@
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
 
+#include <c10/cuda/CUDAException.h>
 #include <atomic>
+#include <mutex>
+
+#ifndef FLARE_SM120_PDL
+#define FLARE_SM120_PDL 0
+#endif
 
 namespace tiered_moe {
 
@@ -1151,6 +1157,75 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
 // ==================== Kernel 4: Wait on Pending Demand Cookies & Coalesced 188-SM uint4 Gather / Unpack ====================
 
+// Configure both ends before enqueueing a cookie wait. Loading or configuring
+// kernels afterward can stall the host thread that drives concurrent DMA.
+template <auto Producer, auto... Consumers>
+static bool prepare_gather_pdl(int device) {
+#if FLARE_SM120_PDL && CUDART_VERSION >= 13000
+    static std::once_flag configured[64];
+    static bool enabled[64]{};
+    if (device < 0 || device >= 64) return false;
+    std::call_once(configured[device], [device] {
+        // These entry points share a translation unit. Check the virtual
+        // target too, in case the driver JITs PTX built without the wait.
+        cudaFuncAttributes attr{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, Producer));
+        if (attr.binaryVersion < 120 || attr.ptxVersion < 120) return;
+        auto set_carveout = [](auto kernel) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 50));
+        };
+        set_carveout(Producer);
+        (set_carveout(Consumers), ...);
+        enabled[device] = true;
+    });
+    return enabled[device];
+#else
+    return false;
+#endif
+}
+
+// The producer keeps its ordinary stream dependency. Only the immediately
+// following gather can overlap its retirement.
+template <typename Kernel, typename... Args>
+static void launch_gather(bool use_pdl, cudaStream_t stream, int blocks, Kernel kernel, Args... args) {
+#if FLARE_SM120_PDL && CUDART_VERSION >= 13000
+    if (use_pdl) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t config{};
+        config.gridDim = dim3(blocks);
+        config.blockDim = dim3(256);
+        config.stream = stream;
+        config.attrs = &attr;
+        config.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args..., true));
+        return;
+    }
+#endif
+    kernel<<<blocks, 256, 0, stream>>>(args..., false);
+}
+
+// A const-restrict input can become an LDG.E.CONSTANT hoisted above
+// ACQBULK. Keep the original read-only loads in ordinary builds only.
+#if FLARE_SM120_PDL && CUDART_VERSION >= 13000 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+constexpr bool kGatherPdl = true;
+template <typename T> using GatherInput = const T*;
+#else
+constexpr bool kGatherPdl = false;
+template <typename T> using GatherInput = const T* __restrict__;
+#endif
+
+// PREEXIT allows scheduling. ACQBULK supplies visibility of all producer
+// writes, including failure invalidation, before any consumer reads them.
+__device__ __forceinline__ void signal_gather(int use_pdl) {
+    if (kGatherPdl && use_pdl) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+__device__ __forceinline__ void wait_for_producer(int use_pdl) {
+    if (kGatherPdl && use_pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+
 __global__ void tiered_moe_wait_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1175,7 +1250,7 @@ __global__ void tiered_moe_wait_kernel(
     const int32_t* wait_comp_slots,
     const uint64_t* wait_cookies,
     const uint8_t* wait_n_cmds,
-    int layer, int E
+    int layer, int E, int use_pdl
 ) {
     if (blockIdx.x != 0) return;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
@@ -1233,6 +1308,7 @@ __global__ void tiered_moe_wait_kernel(
             }
         }
     }
+    signal_gather(use_pdl);
 }
 
 // A nonnegative completion ticket identifies a transfer even after the wait
@@ -1255,10 +1331,10 @@ struct GatherTile {
 };
 
 __global__ void tiered_moe_gather_kernel(
-    const uint8_t* __restrict__ device_pool,
-    const int32_t* __restrict__ active_count_ptr,
+    GatherInput<uint8_t> device_pool,
+    GatherInput<int32_t> active_count_ptr,
     const int32_t* __restrict__ active_expert_ids,
-    const int32_t* __restrict__ gather_src_slots,
+    GatherInput<int32_t> gather_src_slots,
     const int32_t* __restrict__ wait_comp_slots,
     uint8_t* __restrict__ stg_w1,
     uint8_t* __restrict__ stg_w2,
@@ -1273,8 +1349,10 @@ __global__ void tiered_moe_gather_kernel(
     const float* __restrict__ layer_a2g,
     const float* __restrict__ layer_w2a,
     int64_t slab_bytes,
-    int64_t b_w1, int64_t b_w2, int64_t b_w1s, int64_t b_w2s
+    int64_t b_w1, int64_t b_w2, int64_t b_w1s, int64_t b_w2s,
+    int use_pdl
 ) {
+    wait_for_producer(use_pdl);
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
@@ -1345,12 +1423,12 @@ __global__ void tiered_moe_gather_kernel(
 // misses (`vram_slot_needs_unpack[src_slot] != 0`) unpack raw MXFP4 atoms directly into
 // `stg_w1[u]`/`stg_w2[u]` and copy SFB into `stg_w1s[u]`/`stg_w2s[u]` with zero redundant copy.
 __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
-    const int64_t* __restrict__ dir_meta,
-    const uint8_t* __restrict__ device_pool,
+    GatherInput<int64_t> dir_meta,
+    GatherInput<uint8_t> device_pool,
     const uint8_t* __restrict__ vram_slot_needs_unpack,
-    const int32_t* __restrict__ active_count_ptr,
+    GatherInput<int32_t> active_count_ptr,
     const int32_t* __restrict__ active_expert_ids,
-    const int32_t* __restrict__ gather_src_slots,
+    GatherInput<int32_t> gather_src_slots,
     const int32_t* __restrict__ wait_comp_slots,
     uint8_t* __restrict__ stg_w1,
     uint8_t* __restrict__ stg_w2,
@@ -1370,8 +1448,10 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     int32_t hidden_size,
     int32_t i_atom,
     int32_t n64_repack,
-    int32_t canonical_presplit
+    int32_t canonical_presplit,
+    int use_pdl
 ) {
+    wait_for_producer(use_pdl);
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
@@ -1824,21 +1904,13 @@ void tiered_moe_wait_and_gather(
 ) {
     // Materialize post-wait kernels before tiered_moe_wait_kernel launches so
     // CUDA lazy module loading cannot serialize against the concurrent host DMA stream.
-    static uint64_t gather_loaded_mask = 0;
-    int cur_dev = 0;
-    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
-        const uint64_t bit = uint64_t{1} << cur_dev;
-        if ((gather_loaded_mask & bit) == 0) {
-            cudaFuncAttributes attr{};
-            bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_gather_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_gather_or_unpack_w4a8_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_writeback_unpacked_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_clear_unpacked_flags_kernel) == cudaSuccess);
-            if (ok) {
-                gather_loaded_mask |= bit;
-            }
-        }
-    }
+    static std::atomic<uint64_t> gather_loaded_mask{0};
+    prematerialize_kernels_once(
+        gather_loaded_mask,
+        tiered_moe_gather_kernel,
+        tiered_moe_gather_or_unpack_w4a8_kernel,
+        tiered_moe_writeback_unpacked_kernel,
+        tiered_moe_clear_unpacked_flags_kernel);
     auto stream = c10::cuda::getCurrentCUDAStream();
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_wait_and_gather");
@@ -1861,6 +1933,9 @@ void tiered_moe_wait_and_gather(
             "tiered_moe_wait_and_gather: SFB bytes (", b_w1s, " + ", b_w2s,
             ") must be non-negative 16-byte multiples within sfb_bytes (", sfb_bytes, ")");
     }
+    const bool use_pdl = prepare_gather_pdl<
+        tiered_moe_wait_kernel, tiered_moe_gather_kernel, tiered_moe_gather_or_unpack_w4a8_kernel>(
+        stream.device_index());
     tiered_moe_wait_kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
@@ -1878,10 +1953,10 @@ void tiered_moe_wait_and_gather(
         gather_src_slots.data_ptr<int32_t>(),
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
         wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr,
-        layer, E);
+        layer, E, use_pdl);
 
     if (atoms_per_expert <= 0) {
-        tiered_moe_gather_kernel<<<752, 256, 0, stream>>>(
+        launch_gather(use_pdl, stream, 752, tiered_moe_gather_kernel,
             device_pool.data_ptr<uint8_t>(),
             active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
             gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
@@ -1894,7 +1969,7 @@ void tiered_moe_wait_and_gather(
             slab_bytes, b_w1, b_w2, b_w1s, b_w2s);
     } else {
         uint8_t* v_unpk_ptr = vram_slot_needs_unpack->data_ptr<uint8_t>();
-        tiered_moe_gather_or_unpack_w4a8_kernel<<<752, 256, 0, stream>>>(
+        launch_gather(use_pdl, stream, 752, tiered_moe_gather_or_unpack_w4a8_kernel,
             dir_meta.data_ptr<int64_t>(),
             device_pool.data_ptr<uint8_t>(),
             v_unpk_ptr,
@@ -1962,7 +2037,7 @@ void tiered_moe_wait_only(
         gather_src_slots.has_value() ? gather_src_slots->data_ptr<int32_t>() : nullptr,
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
         wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr,
-        layer, E);
+        layer, E, /*use_pdl=*/false);
 }
 
 // Zero-copy TrellisMX P8 wait + 64-bit u32 stream-base pointer binder.
@@ -1998,7 +2073,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
     const int64_t* rate_bytes,
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
-    int layer, int E
+    int layer, int E, int use_pdl
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -2098,6 +2173,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
         layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
         layer_w2_base[e] = base_u32 + 2 * proj_u32;
     }
+    signal_gather(use_pdl);
 }
 
 // Helper: collect active indices `u` whose VRAM slot has `vram_slot_needs_unpack != 0` into
@@ -2106,7 +2182,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
 // one parallel `__syncthreads_or` pass when `K == 0` (100% canonical steady state).
 __device__ __forceinline__ int collect_trellismx_unpack_slots(
     const uint8_t* __restrict__ vram_slot_needs_unpack,
-    const int32_t* __restrict__ gather_src_slots,
+    GatherInput<int32_t> gather_src_slots,
     int u_lim,
     int max_items,
     int32_t* s_u_list,
@@ -2151,13 +2227,13 @@ __device__ __forceinline__ int collect_trellismx_unpack_slots(
 // writeback), preventing any inter-CTA race on prologue flag reads.
 __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
     const uint8_t* __restrict__ control_raw,
-    const int64_t* __restrict__ dir_meta,
-    const uint8_t* __restrict__ device_pool,
+    GatherInput<int64_t> dir_meta,
+    GatherInput<uint8_t> device_pool,
     uint8_t* __restrict__ unpack_scratch,
     const uint8_t* __restrict__ vram_slot_needs_unpack,
-    const int32_t* __restrict__ active_count_ptr,
+    GatherInput<int32_t> active_count_ptr,
     const int32_t* __restrict__ active_expert_ids,
-    const int32_t* __restrict__ gather_src_slots,
+    GatherInput<int32_t> gather_src_slots,
     const int64_t* __restrict__ vram_slot_byte_off,
     const int32_t* __restrict__ expert_rate_all,
     const int64_t* __restrict__ rate_bytes,
@@ -2166,9 +2242,11 @@ __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
     int scratch_slots,
     int64_t scratch_stride_bytes,
     int atoms_per_expert,
-    int hidden_size
+    int hidden_size,
+    int use_pdl
 ) {
     (void)control_raw;
+    wait_for_producer(use_pdl);
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const int U = *active_count_ptr;
     if (U <= 0) return;
@@ -2468,7 +2546,8 @@ void launch_trellis_unpack_active(
     int atoms_per_expert,
     int hidden_size,
     int enable_ram_writeback,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    bool use_pdl
 ) {
     if (atoms_per_expert <= 1) return;
     uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
@@ -2490,7 +2569,7 @@ void launch_trellis_unpack_active(
     auto stream = c10::cuda::getCurrentCUDAStream();
     CanonicalAtomConfig atom_cfg{atoms_per_expert, 0u, 0u};
 
-    tiered_moe_unpack_trellismx_phase1_kernel<<<grid_blocks, 256, 0, stream>>>(
+    launch_gather(use_pdl, stream, grid_blocks, tiered_moe_unpack_trellismx_phase1_kernel,
         control.data_ptr<uint8_t>(),
         dir_meta.data_ptr<int64_t>(),
         device_pool->data_ptr<uint8_t>(),
@@ -2607,6 +2686,9 @@ void tiered_moe_wait_and_bind_p8(
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream();
+    const bool use_pdl = atoms_per_expert > 1 && prepare_gather_pdl<
+        tiered_moe_wait_and_bind_p8_kernel, tiered_moe_unpack_trellismx_phase1_kernel>(
+        stream.device_index());
     tiered_moe_wait_and_bind_p8_kernel<<<1, 128, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
@@ -2626,7 +2708,7 @@ void tiered_moe_wait_and_bind_p8(
         rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(),
         layer_w2_base.data_ptr<int64_t>(),
-        layer, E);
+        layer, E, use_pdl);
 
     if (atoms_per_expert > 1) {
         launch_trellis_unpack_active(
@@ -2640,7 +2722,7 @@ void tiered_moe_wait_and_bind_p8(
             expert_rate_all, rate_bytes,
             device_pool, unpack_scratch,
             layer, E, atoms_per_expert, hidden_size, enable_ram_writeback,
-            comp_slot_expected);
+            comp_slot_expected, use_pdl);
     }
 }
 
