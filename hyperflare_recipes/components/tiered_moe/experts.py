@@ -234,7 +234,13 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
+        # Shared slots keep repeated misses on the tiled path as well. That path computes the
+        # resident experts while the misses are copied, so wider decode steps stay on it.
+        if (
+            runtime.config.predictor_mode == "none"
+            and self._is_trellis_p8
+            and not getattr(runtime.config, "share_expert_slots", False)
+        ):
             # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
             # batch whose worst-case active experts fit within s_active_decode runs in a single pass
             # instead of falling into multi-wave tiled prefill.
