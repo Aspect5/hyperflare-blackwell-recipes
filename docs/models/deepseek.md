@@ -74,6 +74,23 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--dense-quant-profile b4_rest6` changes model outputs. On SM120 and
+    SM121, a TP1 BVT export can repack eight projections in each of the 40
+    target layers. The default keeps checkpoint precision. Re-export fresh
+    weights when changing the profile.
+    - `attn.wo_b` uses NVFP4 with one FP32 power-of-two gain per matrix.
+      Each group of 16 inputs uses the first E4M3 scale that minimizes
+      squared reconstruction error among 12 candidates.
+    - `attn.wq_a`, `attn.wkv`, `attn.wq_b`, the eight groups of
+      `attn.wo_a` and `ffn.shared_experts.{w1,w2,w3}` use packed E2M3.
+      Each group of 32 inputs keeps its source UE8M0 exponent plus six.
+      Both formats round to nearest with ties to even. The projections
+      use MXFP8 activations, including the input to Output B.
+    - Routed BVT atoms, the router, indexers, Engram, vocabulary head
+      and draft layers retain their existing preparation. Cross-TP
+      weight sharing and prepared-weight rebuild are unsupported for
+      this profile. GPU qualification remains open in
+      [docs/TODO.txt](../TODO.txt).
   - `--engram-quantization {fp8,nvfp4}`: selects the Engram embedding table
     encoding prepared into the core (default `fp8`, 188.8 GiB). Passing `nvfp4`
     re-quantizes Engram tables during preparation to `NVFP4_E4M3_GLOBAL`

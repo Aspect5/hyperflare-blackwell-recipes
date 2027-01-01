@@ -32,6 +32,7 @@ from hyperflare_recipes.components.linear import (
     ensure_persistent_flags,
     pack_persistent_flags,
 )
+from hyperflare_recipes.components.mxfp6 import PreparedMXFP6Projection, run_mxfp6
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
@@ -130,6 +131,11 @@ def _run_shared_expert(
             from b12x.quantization import mxfp8
 
             mxfp8.quantize_dense_rows(value, *bases, plan=plan_from_handle(quantizers[index]))
+            if scale_kinds[index] == 6:
+                run_mxfp6(
+                    bases[0], bases[2], weights[index], scales[index], output, plan=plan_from_handle(plans[index]),
+                )
+                return
             gemm.mxfp8_mm_bases(
                 bases[0],
                 bases[2],
@@ -829,6 +835,11 @@ class ConcurrentSharedExpert:
                 kind = "fused_act_nvfp4" if projection.recipe == "nvfp4" else "fused_act_mxfp8"
                 self.bound_encoded.extend(projection.encoded_bases)
                 self.quantizers[index] = projection.act_plan.handle
+            elif isinstance(projection, PreparedMXFP6Projection):
+                values, scales = projection.parts
+                gain, activation_scale, kind = None, None, "mxfp6"
+                self.bound_encoded.extend(projection.encoded_bases)
+                self.quantizers[index] = projection.quantizer_plan.handle
             elif isinstance(projection, QuantizedProjection):
                 values, scales, gain, fp4 = _weight_parts(projection.weight)
                 if scales.dtype == torch.float8_e8m0fnu:
@@ -848,7 +859,8 @@ class ConcurrentSharedExpert:
             self.gains.append(gain)
             self.activation_scales.append(activation_scale)
             self.scale_kinds.append(
-                ("none", "multiplier", "reciprocal", "block_fp8", "fused_act_nvfp4", "fused_act_mxfp8").index(kind)
+                ("none", "multiplier", "reciprocal", "block_fp8", "fused_act_nvfp4", "fused_act_mxfp8",
+                 "mxfp6").index(kind)
             )
             self.encoding_offsets.append(len(self.bound_encoded))
             for main_plan in self.parallel_plans:

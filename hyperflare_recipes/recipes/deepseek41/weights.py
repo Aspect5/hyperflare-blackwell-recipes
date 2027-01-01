@@ -427,7 +427,7 @@ class ModelWeights:
              row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
              tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, dense_quant_profile=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -443,6 +443,7 @@ class ModelWeights:
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
                                  trellismx_source=trellismx_source,
+                                 dense_quant_profile=dense_quant_profile,
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
@@ -540,11 +541,13 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     _bvt_source = None
+    dense_quant_profile = None
 
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 dense_quant_profile=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
@@ -555,6 +558,12 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
 
         self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
+        if dense_quant_profile is not None:
+            if dense_quant_profile != "b4_rest6":
+                raise ValueError(f"unknown dense_quant_profile {dense_quant_profile!r}")
+            if self._bvt_source is None or shard.world_size != 1 or (lcm_shards or 1) != 1:
+                raise ValueError("b4_rest6 requires TP1 BVT weights without cross-TP sharing")
+        self.dense_quant_profile = dense_quant_profile
         if self.config.is_exl3 or self._bvt_source is not None:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:
@@ -1075,11 +1084,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             cache[layer] = rep
         return rep
 
-    def load_layer(self, layer, *, draft=False):
-        prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
+    def _load_attention_projections(self, layer, attn, first, last, *, draft):
         text, shard = self.config.text, self.shard
-        attn = prefix + ".attn"
-        first, last = shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
         groups = first * 1024, last * 1024
         prepack_attn = not draft and layer in getattr(self, "_contiguous_attn_layers", ())
@@ -1121,14 +1127,25 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         else:
             q_b = self.load_linear_group((attn + ".wq_b",), **qb_kw)
             output = self.load_attention_output(attn, groups, **wo_kw)
-        result = {
-            "qkv_a": qkv_a,
-            "q_b": q_b,
-            "output": output,
+        return {"qkv_a": qkv_a, "q_b": q_b, "output": output}
+
+    def load_layer(self, layer, *, draft=False):
+        prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
+        text, shard = self.config.text, self.shard
+        attn = prefix + ".attn"
+        first, last = shard.padded_partition(8)
+        shared = None
+        if not draft and self.dense_quant_profile == "b4_rest6":
+            from .dense_quantization import load_b4_rest6
+
+            result, shared = load_b4_rest6(self, layer)
+        else:
+            result = self._load_attention_projections(layer, attn, first, last, draft=draft)
+        result.update({
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
-        }
+        })
         if not draft and layer in text["kv_source_layer_ids"]:
             ratio = text["compress_ratios"][layer]
             result["compressor"] = {
@@ -1210,13 +1227,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 layer=layer,
                 draft=draft,
             )
-        shared_down = (
-            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
-            if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
-            else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
-        )
-        shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
-            row_ranges=(interval, interval)), shared_down)
+        if shared is None:
+            shared_down = (
+                self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
+                if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
+                else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
+            )
+            shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
+                row_ranges=(interval, interval)), shared_down)
         expert_trellis = None
         if getattr(self.config, "is_exl3", False):
             rep = getattr(experts, "representation", None)

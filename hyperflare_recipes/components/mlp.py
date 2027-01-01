@@ -17,6 +17,7 @@ from hyperflare_recipes.components.dense_epilogues import (
     supports_fused_swiglu_down,
 )
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.mxfp6 import MXFP6LinearWeight, PreparedMXFP6Projection
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tuning import declare
 
@@ -55,7 +56,7 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False, examples=None):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
         if source.ndim != 2 or intermediate.ndim != 2:
@@ -71,6 +72,13 @@ class PreparedMLP:
         def projection(input, weight, out, suffix, bias, *, preencoded=None, allow_strided_a=False):
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
 
+            if isinstance(weight, MXFP6LinearWeight):
+                if bias is not None or preencoded is not None:
+                    raise ValueError("E2M3 MLP projections require unbiased BF16 inputs")
+                return PreparedMXFP6Projection(
+                    input, weight, out, session=session, name=f"{name}.{suffix}",
+                    examples=examples, example_role=f"mlp.{suffix}",
+                )
             if isinstance(weight, BlockFP8Weight):
                 if bias is not None or preencoded is not None:
                     raise ValueError("block-FP8 MLP projections do not support bias or preencoded MXFP8 inputs")

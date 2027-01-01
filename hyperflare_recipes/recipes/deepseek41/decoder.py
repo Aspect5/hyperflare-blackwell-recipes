@@ -6046,6 +6046,7 @@ class PreparedLayer:
                 swiglu_limit=text["swiglu_limit"],
                 round_silu=False,
                 activation_mode="auto",
+                examples=examples,
             )
             rows = s.ffn_hc.normalized.shape[0]
             use_split_down = False

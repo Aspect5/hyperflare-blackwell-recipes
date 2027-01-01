@@ -277,6 +277,19 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
+    dense_quant_profile: str | None = param(
+        None,
+        flag="--dense-quant-profile",
+        choices=("b4_rest6",),
+        manifest_key="dense_quant_profile",
+        dict_key="dense_quant_profile",
+        scope=ParameterScope.TARGET_WEIGHT,
+        group="advanced options",
+        default_label="checkpoint precision",
+        help="pack target Output B as NVFP4 and the other attention and shared MLP projections as E2M3 "
+             "for TP1 BVT checkpoints, preserving routed experts",
+        status_label=lambda v: f"dense {v}" if v is not None else None,
+    )
     engram_quantization: str = param(
         "fp8",
         flag="--engram-quantization",
@@ -485,6 +498,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if self.dense_quant_profile not in (None, "b4_rest6"):
+            raise ValueError(f"unknown dense_quant_profile {self.dense_quant_profile!r}")
         if self.engram_quantization not in ("fp8", "nvfp4"):
             raise ValueError(
                 f"engram_quantization must be 'fp8' or 'nvfp4', got {self.engram_quantization!r}"
@@ -744,6 +759,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 2)
+        if self.dense_quant_profile is not None:
+            sizes = tuple(size for size in sizes if size == 1)
         if self.engram_quantization == "nvfp4" and context.gpus:
             eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
             if not eligible_gpus:
@@ -817,6 +834,12 @@ class DeepSeek41Parameters(RecipeParameters):
                     "--engram-quantization nvfp4 requires ignition EngramInputs.allocate("
                     "..., heads=, packed_fp4=, scale_bytes=)"
                 )
+        if self.dense_quant_profile is not None:
+            world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if world not in (None, 1) or context.lcm_shards not in (None, 1) or _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError("--dense-quant-profile b4_rest6 requires a TP1 BVT checkpoint")
+            if context.gpus and not any(gpu.capability in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--dense-quant-profile b4_rest6 requires SM120 or SM121")
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -1340,6 +1363,8 @@ class DeepSeek41Parameters(RecipeParameters):
             except OSError as exc:
                 raise UsageError(f"failed to read --engram-presharded file {engram_manifest}: {exc}") from exc
             entries.append(("deepseek41.engram_presharded_sha256", ParameterScope.TARGET_WEIGHT, engram_digest))
+        if self.dense_quant_profile is None:
+            entries = [item for item in entries if item[0] != "dense_quant_profile"]
         # Omit default fp8 so pre-PR FP8 cores remain compatible with --reuse-weights and combine;
         # non-default nvfp4 is emitted under TARGET_WEIGHT so --reuse-weights never mixes encodings.
         entries = [item for item in entries if item[0] != "engram_quantization"]
@@ -1364,6 +1389,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         result = super().to_dict(context)
+        if self.dense_quant_profile is None:
+            result.pop("dense_quant_profile", None)
         dcp_world = (
             self.tensor_parallel
             if self.tensor_parallel is not None
@@ -1482,6 +1509,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         )
         if bvt_src is not None:
             bvt_tp_degree = int(bvt_src.tp_degree)
+    if plan.parameters.dense_quant_profile is not None:
+        if bvt_tp_degree is None or plan.world_size != 1 or any(
+            gpu.capability not in ((12, 0), (12, 1)) for gpu in plan.gpus
+        ):
+            raise UsageError("--dense-quant-profile b4_rest6 requires TP1 BVT on SM120 or SM121")
     tmx_source = (
         None
         if (is_exl3 or bvt_tp_degree is not None)
@@ -1552,6 +1584,8 @@ def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support --engram-presharded")
     if plan.parameters.trellismx_duo_layout is not None:
         raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support --trellismx-duo-layout")
+    if plan.parameters.dense_quant_profile is not None:
+        raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support --dense-quant-profile")
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )

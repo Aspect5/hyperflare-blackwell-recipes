@@ -3741,6 +3741,7 @@ def _prepare_rank_impl(
             )
             weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                         dspark=config.dspark and not config.is_dfly2,
+                                        dense_quant_profile=config.parameters.dense_quant_profile,
                                         confidence=config.draft_tokens > 0 and not config.is_dfly2,
                                         expert_scale_compression=config.expert_scale_compression,
                                         draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
@@ -4219,6 +4220,8 @@ def _prepare_rank_impl(
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
+        if config.parameters.dense_quant_profile is not None:
+            tuning_payload["dense_quant_profile"] = config.parameters.dense_quant_profile
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -4234,6 +4237,8 @@ def _prepare_rank_impl(
             **tiered.identity_fields(),
             **build_forward_namespace(weights, policy, engram_quantization=config.engram_quantization),
         }
+        if config.parameters.dense_quant_profile is not None:
+            forward_ns["dense_quant_profile"] = config.parameters.dense_quant_profile
         if config.dcp_degree > 1:
             forward_ns["dcp_degree"] = config.dcp_degree
         session = RecordedPreparationSession(
@@ -5011,6 +5016,8 @@ def _prepare_rank_impl(
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
         "engram_quantization": config.engram_quantization,
+        **({"dense_quant_profile": config.parameters.dense_quant_profile}
+           if config.parameters.dense_quant_profile is not None else {}),
         "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * tables.row_bytes
                                for ordinal in range(len(tables.sources))),
         "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,

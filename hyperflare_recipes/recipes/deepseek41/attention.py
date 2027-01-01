@@ -64,6 +64,7 @@ from hyperflare_recipes.components.mxfp4_indexer import (
     supports_mxfp4_request_ids,
     supports_wide_mxfp4_indexer,
 )
+from hyperflare_recipes.components.mxfp6 import MXFP6LinearWeight, PreparedMXFP6Projection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.projection_overlap import (
     ConcurrentAttentionAux,
@@ -81,6 +82,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
+from .dense_quantization import B4Rest6OutputWeights, round_output_b_input
 from .dcp import (
     DCP_BLOCK_SIZE,
     DCP_GATHER_INDEXED_PAGE_SIZE,
@@ -2848,6 +2850,43 @@ def _commit_window(Staged, Window, State, Starts, Lengths, STRIDE: tl.constexpr,
     tl.store(Window + row.to(tl.int64) * STRIDE + ((start + token) % 128) * 528 + offset, value, valid)
 
 
+class PreparedB4Rest6OutputProjection:
+    """Run inverse RoPE, eight W6A8 groups, then the NVFP4 output matrix."""
+
+    def __init__(self, source, weights, output, *, session, name, workspace, angles, examples):
+        self.angles = angles
+        mid = declaration_tensor(
+            examples, "attention.wo_a.output", (source.shape[0], weights.wo_a.out_features),
+            torch.bfloat16, source.device,
+        )
+        self.wo_a = PreparedMXFP6Projection(
+            source.flatten(1), weights.wo_a, mid, session=session, name=name + ".wo_a",
+            examples=examples, example_role="attention.wo_a",
+        )
+        self.wo_b = QuantizedProjection(
+            mid, weights.wo_b, output, session=session, name=name + ".wo_b",
+            workspace=workspace, activation_mode="a16",
+        )
+        self.plan = self.wo_b.plan
+
+    def functional(self, *, session):
+        self.wo_a.functional(session=session)
+        self.wo_b.functional(session=session)
+        return self
+
+    def supports_prequantized(self):
+        return False
+
+    def supports_split_wo_ab(self, *, prequantized=False):
+        return False
+
+    def __call__(self, source, *, positions=None, cos_sin_cache=None, pad_rows=None, weights=None):
+        if self.angles is not None:
+            source = source.clone()
+            self.angles.apply(source, cos_sin_cache, inverse=True)
+        return self.wo_b(round_output_b_input(self.wo_a(source.flatten(1))))
+
+
 class PreparedBF16GroupedOutputProjection:
     """BF16 grouped low-rank attention output projection with inverse RoPE."""
 
@@ -3534,6 +3573,12 @@ class PreparedAttention:
             ("qkv_a", weights["qkv_a"], source[:prefix_tokens], scratch.projected[:prefix_tokens]),
             ("q_b", q_b_weight, scratch.query_low[:prefix_tokens], query_buf.view(prefix_tokens, -1)),
         ):
+            if isinstance(w, MXFP6LinearWeight):
+                self.projections[key] = PreparedMXFP6Projection(
+                    values, w, out, session=session, name=f"{name}.{key}",
+                    examples=examples, example_role=f"attention.{key}",
+                )
+                continue
             if isinstance(w, torch.Tensor):
                 self.projections[key] = UnquantizedProjection(values, w, out, session=session, name=f"{name}.{key}")
                 continue
@@ -3588,6 +3633,11 @@ class PreparedAttention:
             for packed in (getattr(output_weight, "wo_a", None), getattr(output_weight, "wo_b", None)):
                 if packed is not None and getattr(packed, "values", None) is not None:
                     record_numeric_tensor(packed.values)
+        elif isinstance(output_weight, B4Rest6OutputWeights):
+            self.output_projection = PreparedB4Rest6OutputProjection(
+                attended_buf, output_weight, scratch.output[:mla_tokens], session=session,
+                name=name + ".output", workspace=workspace, angles=self.angles, examples=examples,
+            )
         elif isinstance(output_weight, dict):
             self.output_projection = PreparedBF16GroupedOutputProjection(
                 attended_buf, output_weight, scratch.output[:mla_tokens],
@@ -4365,6 +4415,8 @@ class PreparedAttention:
                 result.append(self.index_query.quantizer_plan)
             result.extend(selector.plan for selector in self.selectors)
         result.append(self.attention.plan)
+        if isinstance(self.output_projection, PreparedB4Rest6OutputProjection):
+            result.extend((self.output_projection.wo_a.quantizer_plan, self.output_projection.wo_a.plan))
         if self.output_projection is not None:
             result.append(self.output_projection.plan)
         return tuple(plan for plan in result if plan is not None)
