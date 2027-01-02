@@ -740,6 +740,8 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
     is_exl3: bool = False
+    bvt_tp_degree: int | None = None
+    bvt_manifest_sha256: str | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -991,14 +993,31 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
-        has_trellismx = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        if self.bvt_tp_degree is not None or self.bvt_manifest_sha256 is not None:
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
+            if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
+                raise ValueError("DeepSeek V4.1 BVT checkpoints do not support TrellisMX sidecars")
+        has_trellismx_sidecar = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        has_trellismx = (
+            has_trellismx_sidecar
+            or self.bvt_tp_degree is not None
+            or self.bvt_manifest_sha256 is not None
+        )
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 6) if self.is_exl3
+                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
                 else (
-                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                    else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    (1, 2, 3, 6) if self.is_exl3
+                    else (
+                        (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                        else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    )
                 )
             )
         )
@@ -1034,7 +1053,7 @@ class PreparationConfig(BasePreparationConfig):
             validate_trellismx_duo_layout(
                 trellismx_duo_layout=duo_layout,
                 world_size=len(self.devices),
-                trellismx=has_trellismx,
+                trellismx=has_trellismx_sidecar,
                 is_exl3=self.is_exl3,
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
@@ -2162,6 +2181,13 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         raise ValueError(
             f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
         )
+    if getattr(config, "bvt_tp_degree", None) is not None or getattr(config, "bvt_manifest_sha256", None) is not None:
+        raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
+    cfg_path = Path(snapshot).resolve() / "config.json"
+    if cfg_path.is_file():
+        qcfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("quantization_config")
+        if isinstance(qcfg, dict) and qcfg.get("quant_method") == "bvt":
+            raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -2895,6 +2921,7 @@ def _resolve_resident_canonical_offload_params(
     tmx_source: object | None,
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
     is_exl3: bool = False,
+    is_bvt: bool = False,
     tuning_replica: object | None = None,
 ) -> TieredMoeOffloadParameters:
     """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
@@ -2909,6 +2936,7 @@ def _resolve_resident_canonical_offload_params(
         or offload_params.enabled
         or offload_params.extents_dir is not None
         or is_exl3
+        or is_bvt
         or tmx_source is not None
         or lcm_shards is None
         or int(lcm_shards) <= 1
@@ -2932,6 +2960,7 @@ def _preparation_identity_payload(
     world_size: int,
     expert_scale_compression: str | None = None,
     trellismx_manifest_sha256: str | None = None,
+    bvt_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
     engram_presharded_sha256: str | None = None,
@@ -2949,6 +2978,8 @@ def _preparation_identity_payload(
         payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
         payload["trellismx_manifest_sha256"] = trellismx_manifest_sha256
+    if bvt_manifest_sha256 is not None:
+        payload["bvt_manifest_sha256"] = bvt_manifest_sha256
     if dfly_identity is not None:
         payload["speculative_method"] = "dfly2"
         payload["dfly2"] = dfly_identity
@@ -3155,10 +3186,10 @@ def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
-                               offload_params, is_exl3, tmx_source, vision):
+                               offload_params, is_exl3, tmx_source, vision, is_bvt=False):
     """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
     if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
-            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None or is_bvt):
         return (), None
     decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
     vision_scratch_pool = core_storage.scratch_pool() if vision else None
@@ -3497,6 +3528,9 @@ def _prepare_rank_impl(
     manifest = None
     metadata_path = None
     is_exl3 = config.is_exl3
+    bvt_manifest_sha256 = config.bvt_manifest_sha256
+    bvt_source = None
+    is_bvt = config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
     tmx_source = None
     dfly_identity = None
     offload_params = config.tiered_moe_offload
@@ -3594,9 +3628,31 @@ def _prepare_rank_impl(
                     "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
                 )
             _preflight_exl3_engram_tables(metadata_path, manifest)
+        else:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+            from .config import TEXT_GEOMETRY
+
+            bvt_source = detect_bvt_checkpoint(
+                manifest.snapshot,
+                expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
+                expected_ranks=(int(shard.rank),),
+                world_size=shard.world_size,
+            )
+            if bvt_source is not None:
+                if bvt_manifest_sha256 is None:
+                    bvt_manifest_sha256 = bvt_source.manifest_sha256
+                if is_sm103(device):
+                    raise ValueError(
+                        "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if config.tiered_moe_offload.uses_shared_extents:
+                    raise ValueError(
+                        "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                    )
+        is_bvt = bvt_source is not None or is_bvt
         tmx_source = (
             None
-            if is_exl3
+            if (is_exl3 or is_bvt)
             else (
                 config.trellismx_source
                 if config.trellismx_source is not None
@@ -3638,6 +3694,7 @@ def _prepare_rank_impl(
                 tmx_source=tmx_source,
                 device_capability=lambda: torch.cuda.get_device_capability(device),
                 is_exl3=is_exl3,
+                is_bvt=is_bvt,
                 tuning_replica=config.tuning_replica,
             )
         tiered = TieredMoeAttachment.configure(
@@ -4124,7 +4181,7 @@ def _prepare_rank_impl(
             offload_enabled=tiered.enabled,
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
-            trellismx=tmx_source is not None,
+            trellismx=(tmx_source is not None or is_bvt),
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4145,6 +4202,7 @@ def _prepare_rank_impl(
                 world_size=shard.world_size,
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+                bvt_manifest_sha256=bvt_manifest_sha256,
                 dfly_identity=dfly_identity,
                 steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
                 engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
@@ -4259,7 +4317,8 @@ def _prepare_rank_impl(
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
-            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source,
+            vision=has_vision, is_bvt=is_bvt,
         )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
@@ -4692,7 +4751,9 @@ def _prepare_rank_impl(
             release_unused()
             torch.cuda.empty_cache()
 
-        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
+            is_bvt and not config.tiered_moe_offload.enabled
+        )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,
