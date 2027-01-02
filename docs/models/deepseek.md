@@ -165,9 +165,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
-  - `--steering-sidecar PATH`: removes a layer direction from attention and
-    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
-    (unsupported on reference SM103 preparation).
+  - `--steering-sidecar PATH`: removes a rank-1 direction or schema-v2 subspace
+    (`basis`, optional oblique `read_basis`, and per-direction `strength`)
+    scaled per request by `core_parameters.steering_scale` in `[0, 1]`. SM120
+    and SM121 deployments steer attention and shared-expert outputs
+    (`steer_shared_expert`); SM103 reference deployments steer attention and
+    combined routed-and-shared FFN outputs (`steer_ffn`) and fuse eligible
+    schema-v2 decode sites into the SM103 PDL shifted-mHC seam.
   - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
     mapping each Engram layer and canonical LCM bucket to pre-sharded
     `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`
@@ -208,19 +212,22 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     in-place prefill Engram residual mixing.
   - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
     fuses WO projection, lagged mHC residual updates, router, shared expert,
-    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, or 3-stage
-    PDL TrellisMX P8), PCIe Lamport tile AllReduce, and next-layer pre-attention
+    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, single-launch
+    BVT33 `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
+    checkpoints, or 3-stage PDL TrellisMX P8 including `bvt32_h128` fallback),
+    PCIe Lamport tile AllReduce, and next-layer pre-attention
     normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
     `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
-    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
-    and disabled on SM103, SM121, RoCE, and tiered offload profiles.
-  - *TrellisMX on one GPU:* A TP1 deployment with SM120 PCIe host
-    offload keeps the DSpark Markov embedding on the GPU. The single-GPU
-    sampler reads it directly without row staging. Budget 63.125 MiB of device
-    memory for the BF16 table. In a package shared with wider TP deployments,
-    only the TP1 deployment changes: the others keep the table in host memory,
-    and all of them record the same draft weight layout. Export fresh weights
-    when changing placement.
+    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX / standalone BVT
+    (`TP=1..4`) profiles, and disabled on SM103, SM121, RoCE, and tiered offload
+    profiles. Standalone BVT checkpoints auto-detect from `config.json` +
+    `bvt_manifest.json`, pin TP world size to `tp_degree`, and currently reject
+    SM103, `--enable-offload`, and `--offload-extents-dir` fail-closed.
+  - *TrellisMX on one GPU.* With SM120 PCIe offload, the TP1 sampler reads
+    the 63.125 MiB BF16 DSpark Markov embedding directly from GPU memory.
+    Wider deployments in the same package keep the table in host memory.
+    All deployments record the same draft weight layout. Export fresh
+    weights when changing placement.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments. TP1, TP2, and TP3 share
@@ -234,6 +241,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
     and TP3 resident profiles, and apply per-half resident Engram projection
     (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **SM103 GB300 reference preparation:** `SM103Config` (built programmatically
+  by `plan_deepseek41_sm103_config` with per-layer `min_slots_by_layer` floors
+  or loaded from JSON) supports lossless inline 1-bit CSF scale packing across
+  `legacy_csf`, `csf_32x2_v1`, and native UE8M0 checkpoints (`inline_csf=True`),
+  contiguous 8 KiB (`128x128`) TMA weight tiling (`tiled_weights=True`), and
+  zero-trimmed host-backed dynamic HBM expert cache slabs
+  (`zero_trim_hbm_cache=True`) that warm-fill from `host_tier` at boot while
+  retaining persistent HBM `csf_scales`.
 - **Integrated GPU preparation memory (`SM121` / unified memory):** On
   integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
   (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2
