@@ -211,8 +211,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   The temporary slots hold one decode pass or two consecutive prefill
   waves. A smaller limit can leave more of the device pool for persistent
   experts. It can also add passes and change floating-point reduction order.
-  With 128 slots and six routes per token, `--offload-staging-limit 96` still
-  fits 16 rows in one demand-only decode pass. A limit of 16 sends that batch
+  With 128 slots and six routes per token on a TrellisMX P8 checkpoint
+  (where demand-only decode widens `max_decode_tokens` up to
+  `s_active_decode // top_k`), `--offload-staging-limit 96` still fits
+  16 rows in one demand-only decode pass; standard MXFP4 checkpoints keep
+  `max_decode_tokens = 8` and tile at 9+ rows. A limit of 16 sends that batch
   through tiled execution. Other constraints such as predictor width can
   select tiled execution even when all routes fit. The limit preserves
   checkpoint precision and request concurrency.

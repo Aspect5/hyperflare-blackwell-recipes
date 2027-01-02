@@ -1152,8 +1152,6 @@ class TieredMoeConfig:
             raise ValueError(f"num_experts must be in [1, {MAX_SUPPORTED_EXPERTS}], got {self.num_experts}")
         if self.s_active_decode <= 0 or self.s_active_prefill <= 0:
             raise ValueError("staging capacities must be positive")
-        if self.s_active_max > 256:
-            raise ValueError("staging capacity must not exceed 256")
         if self.staging_limit is not None:
             # Keep room for one token's routes and two nonempty prefill waves.
             minimum = max(2, self.top_k)
@@ -1161,6 +1159,8 @@ class TieredMoeConfig:
                 raise ValueError(f"--offload-staging-limit must be an integer from {minimum} to 256")
             object.__setattr__(self, "s_active_decode", min(self.s_active_decode, self.staging_limit))
             object.__setattr__(self, "s_active_prefill", min(self.s_active_prefill, self.staging_limit))
+        if self.s_active_max > 256:
+            raise ValueError("staging capacity must not exceed 256")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
 

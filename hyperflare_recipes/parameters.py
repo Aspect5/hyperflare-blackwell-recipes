@@ -706,10 +706,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
         manifest_key="offload_staging_limit",
         dict_key="offload_staging_limit",
         scope=ParameterScope.DEPLOYMENT,
-        help="cap the recipe's decode and prefill expert staging slots per rank. Smaller limits can "
-             "leave more device memory for persistent experts and require more passes per layer",
+        help="cap the recipe's decode and prefill expert staging slots per rank (integer in "
+             "max(2, top_k)..256). Smaller limits can leave more device memory for persistent "
+             "experts and require more passes per layer",
     )
     offloaded_expert_bytes: int = 0
+    min_staging_limit: int = 2
     default_predictor_model: str | None = None
     default_multi_gpu_predictor: str | None = None
     default_max_concurrency: int = 4
@@ -897,6 +899,9 @@ class TieredMoeOffloadParameters(ParameterGroup):
             and self.default_multi_gpu_predictor == "none"
         )
 
+    def minimum_staging_limit(self, context: ParameterContext) -> int:
+        return max(2, self.min_staging_limit)
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.offload_only and not self.enabled:
@@ -921,6 +926,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
+        minimum_staging = self.minimum_staging_limit(context)
+        if self.staging_limit is not None and self.staging_limit < minimum_staging:
+            raise UsageError(
+                f"--offload-staging-limit must be an integer from {minimum_staging} to 256"
+            )
         root = context.root
         if self.offload_max_concurrency is not None:
             from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule

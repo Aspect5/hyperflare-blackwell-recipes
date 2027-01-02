@@ -1733,6 +1733,13 @@ class TieredMoeAttachment:
         )
         if not needs_extents:
             return cls(params)
+        if params.enabled and params.staging_limit is not None:
+            minimum_staging = max(2, top_k)
+            if type(params.staging_limit) is not int or not minimum_staging <= params.staging_limit <= 256:
+                from ignition.errors import UsageError
+                raise UsageError(
+                    f"--offload-staging-limit must be an integer from {minimum_staging} to 256"
+                )
         if not external_experts and cls._manifest_has_preencoded_mxfp4_csf(manifest):
             if params.enabled:
                 raise ValueError("tiered MoE offload does not support pre-encoded MXFP4 CSF checkpoints")

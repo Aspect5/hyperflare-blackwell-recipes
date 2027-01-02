@@ -8,9 +8,13 @@ from dataclasses import replace
 
 import pytest
 
+from hyperflare_recipes.components.tiered_moe.packer import TieredMoeConfig
 from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as deepseek
+from hyperflare_recipes.recipes.glm53.recipe import RECIPE as glm53
+from hyperflare_recipes.recipes.glm54.recipe import RECIPE as glm54
+from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE as qwen4_35b
 from hyperflare_recipes.recipes.qwen38.recipe import RECIPE as qwen
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope
@@ -96,10 +100,65 @@ def test_invalid_staging_limit_is_rejected(limit):
         TieredMoeOffloadParameters(enabled=True, staging_limit=limit).validate(ParameterContext())
 
 
-def test_staging_limit_requires_offload_and_room_for_one_route(tmp_path):
+def test_staging_limit_requires_offload_and_room_for_one_route(tmp_path, monkeypatch):
     group = TieredMoeOffloadParameters(staging_limit=5)
     with pytest.raises(UsageError, match="requires --enable-offload"):
         group.validate(ParameterContext())
-    with pytest.raises(ValueError, match="from 6 to 256"):
-        _attach(replace(group, enabled=True), tmp_path)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("configure() must validate staging_limit before hashing or downloading")
+
+    monkeypatch.setattr(TieredMoeAttachment, "_resolve_checkpoint_key", classmethod(_boom))
+    monkeypatch.setattr("hyperflare_recipes.components.tiered_moe.runtime.resolve_predictor_weights", _boom)
+    with pytest.raises(UsageError, match="from 6 to 256"):
+        _attach(replace(group, enabled=True, predictor_mode="auto"), tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_tiered_moe_config_rejects_bool_and_caps_before_256_check(tmp_path):
+    base = {
+        "num_layers": 2,
+        "num_experts": 384,
+        "hidden_size": 5120,
+        "intermediate_size": 1152,
+        "top_k": 6,
+        "extents_dir": tmp_path,
+        "predictor_mode": "none",
+        "predictor_weights_path": None,
+    }
+    with pytest.raises(ValueError, match="from 6 to 256"):
+        TieredMoeConfig(**base, staging_limit=True)
+    cfg = TieredMoeConfig(**base, s_active_decode=300, s_active_prefill=300, staging_limit=64)
+    assert (cfg.s_active_decode, cfg.s_active_prefill, cfg.s_active_max) == (64, 64, 64)
+
+
+@pytest.mark.parametrize(
+    "recipe,top_k",
+    [
+        (deepseek, 6),
+        (glm53, 8),
+        (glm54, 8),
+        (qwen, 10),
+        (qwen4_35b, 8),
+    ],
+    ids=["deepseek", "glm53", "glm54", "qwen", "qwen4_35b"],
+)
+def test_validate_rejects_staging_limit_below_recipe_top_k(recipe, top_k):
+    defaults = recipe.parameters
+    context = ParameterContext(
+        recipe=recipe,
+        command="export",
+        checkpoint=recipe.checkpoints[0],
+        world_size=2,
+        root=defaults,
+        defaults=defaults,
+    )
+    parser = argparse.ArgumentParser()
+    defaults.add_arguments(parser, context)
+    args = ["--enable-offload", "--offload-predictor", "none", "--offload-staging-limit", str(top_k - 1)]
+    params = defaults.resolve(parser.parse_args(args), None, "", context)
+    with pytest.raises(UsageError, match=f"from {top_k} to 256"):
+        params.validate(replace(context, root=params))
+    ok_args = ["--enable-offload", "--offload-predictor", "none", "--offload-staging-limit", str(top_k)]
+    ok_params = defaults.resolve(parser.parse_args(ok_args), None, "", context)
+    ok_params.validate(replace(context, root=ok_params))
