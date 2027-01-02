@@ -2029,7 +2029,11 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
         fc1_b = torch.zeros((R,), dtype=torch.bfloat16, device=device)
         fc2_w = torch.zeros((E, R), dtype=torch.bfloat16, device=device)
         fc2_b = torch.full((E,), -5.0, dtype=torch.bfloat16, device=device)
-        for e in range(400, 410):
+        # Completed bypass copies stay pinned. Give each replay fresh slots
+        # and leave eight eligible experts for the final full batch.
+        free_slots_per_replay = [0] + [1] * 8 + [8]
+        hot_experts = range(400, 400 + sum(free_slots_per_replay))
+        for e in hot_experts:
             fc2_b[e] = 8.0
         w_router_zero = torch.zeros((E, H), dtype=torch.bfloat16, device=device)
 
@@ -2039,36 +2043,58 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                0, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
+                0, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, len(hot_experts),
             )
         compute_stream.synchronize()
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before
 
-        # 2. Layer 1 with synthetic saturation `active_inflight = 20` (>= nvme_cap=20) -> 0 commands!
-        struct.pack_into("<Q", worker.host_buf, 248, 20)
-        cmds_before = len(worker.commands_seen)
-        with torch.cuda.stream(compute_stream):
+        def prefetch():
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
+                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, len(hot_experts),
             )
+
+        # Saturate the queue before the first eligible layer.
+        struct.pack_into("<Q", worker.host_buf, 248, 20)
+        with torch.cuda.stream(compute_stream):
+            prefetch()
         compute_stream.synchronize()
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before, "saturated NVMe queue must pause speculative prefetch"
 
-        # 3. Clear saturation (`active_inflight = 0`) -> high-confidence predictions issue DISK_TO_DEV!
+        # A single graph must stop before the first copy, partway through a
+        # batch and at its normal limit as temporary slots become available.
         struct.pack_into("<Q", worker.host_buf, 248, 0)
-        with torch.cuda.stream(compute_stream):
-            mod.tiered_moe_embed_prefetch(
-                *state, h_in, nv, feat_scratch, logits_scratch,
-                fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
-            )
-        compute_stream.synchronize()
-        worker.wait_idle()
-        assert len(worker.commands_seen) > cmds_before
+        base, capacity, step = state[2][5:8].tolist()
+        assert capacity == s_active and step > 0
+        pins = state[15][base : base + capacity]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=compute_stream):
+            prefetch()
+
+        first = 0
+        for free in free_slots_per_replay:
+            with torch.cuda.stream(compute_stream):
+                pins.fill_(step)
+                pins[first : first + free].zero_()
+                graph.replay()
+            compute_stream.synchronize()
+            worker.wait_idle()
+            copies = worker.commands_seen[cmds_before:]
+            assert len(copies) == free
+            assert {offset for _, _, _, offset in copies} == {
+                slot * slab_bytes for slot in range(base + first, base + first + free)
+            }
+            for opcode, expert, _, offset in copies:
+                assert opcode == OPCODE_DISK_TO_DEV
+                assert expert - E in hot_experts
+                slot = offset // slab_bytes
+                assert state[5][expert].item() == slot
+                assert torch.equal(device_pool[slot].cpu(), disk_slabs[expert])
+            cmds_before += free
+            first += free
     finally:
         worker.stop()
         control.close()
